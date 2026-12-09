@@ -4,37 +4,29 @@
 
 # Allura Memory
 
-**Shared memory for people and AI, with sources, review, and clear access rules.**
+**Shared memory for teams and their AI assistants.**
 
-Allura helps you keep useful knowledge across projects and AI chats. Save the source, have a person review a proposed fact, and let the right people and AI tools find it later. When something changes, Allura keeps the history.
+Your support handbook changes the return window from 14 days to 30. Both numbers are still in the chat history. Which one should an assistant give the next customer?
 
-You host Allura on systems you control. It is a memory service with a web dashboard—not a chatbot or a replacement for your AI tools.
+Allura gives your team a shared record of the decision. A teammate saves the source, a second person checks the exact wording, and assistants with permission to search that workspace can look up the approved version in a fresh conversation. You host Allura on systems you control.
 
-[How it works](#how-it-works) · [What you can do](#what-you-can-do) · [For developers](#for-developers) · [Project status](#project-status)
+![Allura Memories dashboard with the updated 30-day return window open and marked Pending](public/readme/dashboard-memory.png)
 
-> **Beta 2: ready to begin bounded story development, not a finished product or production release.** Use **`beta-v2`**. The pinned developer toolchain, locked packages and selected upstream source checkouts are prepared. The inherited full database lane is incomplete; hosted CI and real-user acceptance are not claimed green. `main`, `beta` and the older hosted service are separate targets.
+*In this sample support workspace, the old and new return windows appear together. The new note is marked Pending. A reviewer must approve it before assistants can find it as approved knowledge.*
 
-## Beta 2 scope
+[Follow the review](#why-choose-allura) · [Set up a local instance](#run-the-service-or-connect-an-ai-tool) · [Beta 2 status](#project-status)
 
-- **Local first:** the product must work without Cloudflare. Cloud deployment is an option, not a requirement for home use.
-- **Two current human users:** personal/home and business workspaces, explicit sharing, and no silent merging of spaces. Qualification for at least 150 users remains a future requirement, not a proven capacity or concurrency claim.
-- **Preserve the existing UX:** retain Allura's dashboard, navigation, history and brand while fixing the failed paths. Ordinary users should not need CLI commands, JSON or internal IDs for normal dashboard tasks.
-- **RuVector-first reuse:** qualify existing storage, retrieval and UI components rather than regenerate everything. PostgreSQL remains the authority for records, permissions, review and history.
-- **Keep human review:** selecting a source does not grant authority to act on it. If no eligible independent human reviewer is available, a proposal remains pending.
-- **Notion is a plan backup only:** it is not an application dependency, runtime connector or permission authority.
+<a id="why-use-it"></a>
 
-## Why use it?
+## Why choose Allura?
 
-AI chats can lose context. Team notes can get out of date. A saved answer may not be a checked fact.
+Choose Allura when several people or assistants need to use the same decision and someone needs to stand behind the answer. Chat history can tell you what someone said. A tool permission can tell you what an agent may do. With Allura, you can also see **which wording your team approved for reuse, what source supports it, and where that approval applies.**
 
-Allura gives that knowledge a home where you can ask:
+![Allura review queue showing the proposed return window, the full source note, and the reviewer’s reason for approval](public/readme/dashboard-review.png)
 
-- **Where did this come from?** See the linked source.
-- **Who checked it?** See the review decision.
-- **Who can use it?** Access is checked for each workspace and action.
-- **What changed?** Follow the earlier versions.
+*The reviewer can read exactly what the next assistant will find. Here, “30 days” applies to unused items and the clock starts at delivery. Both details matter when a customer asks about a return.*
 
-It is built for both personal work and teams. A workspace keeps its own knowledge and access rules.
+In the December 1, 2026 local beta pilot, a contributor submitted a note, a separate reviewer approved its wording, and an authorized assistant retrieved that version in a fresh chat. A device with capture-only access could still inspect its own notes and was denied access to approved search. The two screenshots above use fictional data in the dashboard components from that pilot.
 
 ## How it works
 
@@ -46,12 +38,6 @@ It is built for both personal work and teams. A workspace keeps its own knowledg
 2. **Review a change.** A proposal links a claim to its evidence. A different, authorized person can approve it, reject it, or ask for more evidence.
 3. **Reuse approved knowledge.** People and AI tools search the records they are allowed to read. Raw evidence remains separate from approved knowledge.
 4. **Keep the history.** Corrections create new versions rather than silently replacing the old record.
-
-### A simple example
-
-Your team changes its return policy. An AI helper saves the source note. A reviewer checks the proposed policy against that source and approves it. Other allowed helpers can then find the approved policy. If the policy changes again, its history shows what changed and why.
-
-Allura tracks sources and decisions. It does **not** promise that every source, review, or AI answer is correct.
 
 ## What you can do
 
@@ -163,7 +149,20 @@ PostgreSQL holds the lasting records, review state, and version history. RuVecto
 
 ## Project status
 
-**Developer preparation completed:** the `beta-v2` setup commit was pushed with upstream tracking verified. A separate clean coding checkout has all 19 direct package pins installed with the lockfile unchanged, plus verified public model/scanner caches. Six pinned upstream source checkouts are prepared separately. The first bounded story is **V2-E01-S01**; preparation does not mark that story complete.
+Beta 2 is in development. Use the `beta-v2` branch for this source baseline. The dashboard pilot described above ran on a separate local build. Full database qualification, hosted CI, and real-user acceptance remain open for this baseline.
+
+### Beta 2 scope
+
+- **Local first:** the product must work without Cloudflare. Cloud deployment is an option, not a requirement for home use.
+- **Two current human users:** personal/home and business workspaces, explicit sharing, and no silent merging of spaces. Qualification for at least 150 users remains a future requirement, not a proven capacity or concurrency claim.
+- **Preserve the existing UX:** retain Allura's dashboard, navigation, history and brand while fixing the failed paths. Ordinary users should not need CLI commands, JSON or internal IDs for normal dashboard tasks.
+- **RuVector-first reuse:** qualify existing storage, retrieval and UI components rather than regenerate everything. PostgreSQL remains the authority for records, permissions, review and history.
+- **Keep human review:** selecting a source does not grant authority to act on it. If no eligible independent human reviewer is available, a proposal remains pending.
+- **Notion is a plan backup only:** it is not an application dependency, runtime connector or permission authority.
+
+### November 6 source baseline
+
+**Developer preparation completed:** the `beta-v2` setup commit was pushed with upstream tracking verified. A separate clean coding checkout has all 19 direct package pins installed with the lockfile unchanged, plus verified public model/scanner caches. Six pinned upstream source checkouts are prepared separately. The November 6 plan identified **V2-E01-S01** as its first bounded story.
 
 **Existing evidence, not a new full acceptance run:** the canonical unit lane passed 221 cases across 33 suites. Toolchain, typecheck, lint, native RuVector, offline model and headless-browser prerequisite checks passed. The full database lane exited unsuccessfully: its first two completed reports contain 322 passing cases, but the required third-batch completion report is missing. This inherited failure remains open; partial results are not a green baseline.
 
