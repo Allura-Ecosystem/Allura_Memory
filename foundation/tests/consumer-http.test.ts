@@ -29,6 +29,7 @@ test('real MCP initialization and five tools preserve capture replay independent
  const proposal=await submitProposal(f.app,f.identities.machine,f.scope,{summary:args.content,assertionKind:'observation',evidenceIds:[String(receipt.event_id)]});
  const decision=await fetch(new URL(`/api/review/decision${endpoint.search}`,endpoint),{method:'POST',headers:{'content-type':'application/json',Origin:'https://consumer.invalid','Sec-Fetch-Site':'same-origin','Cf-Access-Jwt-Assertion':f.jwt('reviewer')},body:JSON.stringify({proposalId:proposal.id,reviewedProposalVersion:1,decision:'approve',rationale:'Independent signed fixture decision',evidenceIds:[receipt.event_id],operationKey:randomUUID()})});expect(decision.status).toBe(200);
  const approved=await decision.json() as {semantic_version_id:string};await captureIndex(f.app,f.identities.machine,f.scope,'semantic',approved.semantic_version_id,await loadLocalEmbedder());
+ expect((await captureIndex(f.app,f.identities.machine,f.scope,'event',String(receipt.event_id),await loadLocalEmbedder())).state).toBe('succeeded');
  const second=new Client({name:'second-real-session',version:'0.1.0'});await second.connect(new StreamableHTTPClientTransport(endpoint,{requestInit:{headers:{Authorization:`Bearer ${token}`}}}));
  try{expect(data(await second.callTool({name:'memory_get',arguments:{id:approved.semantic_version_id}}))).toMatchObject({content:args.content,id:approved.semantic_version_id,lifecycle:'current'});expect((data(await second.callTool({name:'memory_list',arguments:{}})).items as unknown[]).length).toBe(1);}finally{await second.close();}
  await expect(client.callTool({name:'memory_delete',arguments:{memoryId:approved.semantic_version_id,expectedHeadRevision:1,reason:'Not authorized',operationKey:'deny-delete'}})).rejects.toMatchObject({code:403});
@@ -61,9 +62,13 @@ test('real consumer readback distinguishes receipt evidence preview empty search
   expect(receipt).toMatchObject({persistence:'succeeded',proposal:'not_generated',promotion:'not_requested'});
   expect(await sdk.get({id:String(receipt.receipt_id),kind:'receipt'})).toEqual(receipt);
   const empty=await sdk.search({query:content});expect(empty).toMatchObject({results:[],outcome:'succeeded',degraded:false});
-  const evidence=await sdk.search({query:content,status:'all'});expect(evidence).toMatchObject({outcome:'succeeded',degraded:false});
+  const evidence=await sdk.search({query:content,status:'all'});expect(evidence).toMatchObject({outcome:'partial',degraded:true});
   const hit=(evidence.results as Record<string,unknown>[]).find(row=>row.id===receipt.event_id);
   expect(hit).toMatchObject({kind:'evidence',approval:'unapproved',content:content.slice(0,256),contentTruncated:true});
+  expect((await captureIndex(f.app,f.identities.machine,f.scope,'event',String(receipt.event_id),await loadLocalEmbedder())).state).toBe('succeeded');
+  const indexed=await sdk.search({query:content,status:'all'});
+  expect(indexed).toMatchObject({outcome:'succeeded',degraded:false});
+  expect((indexed.results as Record<string,unknown>[]).find(row=>row.id===receipt.event_id)).toMatchObject({kind:'evidence',approval:'unapproved',scoreKind:'cosine_similarity'});
   for(const id of [String(receipt.event_id),String(receipt.receipt_id),randomUUID()]){await expect(sdk.get({id})).rejects.toMatchObject({outcome:'not_found',message:'not_found'});}
   await expect(sdk.get({id:String(receipt.event_id),kind:'receipt'})).rejects.toMatchObject({outcome:'not_found'});
   await expect(sdk.invoke('memory_get',{id:receipt.event_id,kind:'evidence'})).rejects.toMatchObject({outcome:'invalid'});
