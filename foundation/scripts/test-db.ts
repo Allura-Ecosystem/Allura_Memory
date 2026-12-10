@@ -479,6 +479,7 @@ export async function runDbTests(url: string) {
       "index current scope and raw source entitlement deny before provider work",
       "index replay validates model identity and vector failure never reports ready",
       "embedding failure uses equivalent scoped lexical fallback with truthful stores",
+      "coverage read failure rolls back only the vector path and preserves lexical fallback",
       "index lease fencing concurrency retries and batch drain persist actual vectors",
       "index revocation after embedding cannot publish and search rechecks lifecycle",
       "indexed foreign workspace sentinel is excluded from native and fallback paths",
@@ -537,6 +538,12 @@ export async function runDbTests(url: string) {
       "MCP boundary rejects authority overrides foreign scope and alternate REST capture",
       "MCP schemas reject null enum values and array coercion without invoking alternate semantics",
       "composed gateway shares admission across MCP and API and cancels stalled bodies"
+    ]
+  },
+  {
+    "requiredFile": "./tests/older-recall.test.ts",
+    "requiredCases": [
+      "older approved versions and owned evidence remain visible past the recency cutoff"
     ]
   },
   {

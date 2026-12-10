@@ -32,6 +32,9 @@ beforeAll(async()=>{
  expect(release.inputs[migration]).toBe(createHash('sha256').update(migrationBytes).digest('hex'));expect(await readFile(join(directory,migration))).toEqual(migrationBytes);
  const listMigration='migrations/034-work-plane-list.sql',listBytes=await readFile(new URL('../'+listMigration,import.meta.url));expect(release.inputs[listMigration]).toBe(createHash('sha256').update(listBytes).digest('hex'));expect(await readFile(join(directory,listMigration))).toEqual(listBytes);
  const createMigration='migrations/035-work-plane-create.sql',createBytes=await readFile(new URL('../'+createMigration,import.meta.url));expect(release.inputs[createMigration]).toBe(createHash('sha256').update(createBytes).digest('hex'));expect(await readFile(join(directory,createMigration))).toEqual(createBytes);
+ const nearestMigration='migrations/050-retrieval-nearest.sql',nearestBytes=await readFile(new URL('../'+nearestMigration,import.meta.url));
+ expect(release.inputs[nearestMigration]).toBe(createHash('sha256').update(nearestBytes).digest('hex'));
+ expect(await readFile(join(directory,nearestMigration))).toEqual(nearestBytes);
  environment={PATH:[dirname(node.stdout.toString().trim()),dirname(process.execPath),process.env.PATH].join(':'),HOME:directory,TMPDIR:tmpdir(),BUN_INSTALL_CACHE_DIR:join(tmpdir(),'allura-core-dependency-cache')};
  const offlineCache=process.env.ALLURA_TEST_OFFLINE_PACKAGE_CACHE;
  if(offlineCache){
@@ -126,7 +129,7 @@ test('packed recovery backs up and restores without a source checkout or git pro
    const destination=await createRecoveryTarget();targets.push(destination);await restoreRecovery(destination,manifestPath);const restored=new SQL(await recoveryConnection(destination));connections.push(restored);const [row]=await restored.unsafe('SELECT value FROM public.package_witness');
    console.log(JSON.stringify({marker:row.value,migrations:manifest.migrations.length,releaseProvenance:true}));
   }finally{for(const connection of connections){await connection.close();}for(const target of targets.reverse()){await closeRecoveryTarget(target);}await rm(output,{recursive:true,force:true});}
- `],{PATH:environment.PATH!,HOME:directory,TMPDIR:tmpdir(),DOCKER_HOST:dockerHost});expect(result.exit).toBe(0);expect(JSON.parse(result.stdout)).toEqual({marker:'packed archive selected exactly',migrations:35,releaseProvenance:true});
+ `],{PATH:environment.PATH!,HOME:directory,TMPDIR:tmpdir(),DOCKER_HOST:dockerHost});expect(result.exit).toBe(0);expect(JSON.parse(result.stdout)).toEqual({marker:'packed archive selected exactly',migrations:36,releaseProvenance:true});
 },120000);
 test('packed dashboard serves integrity bound browser assets without granting anonymous content',async()=>{
  await start();try{const base=new URL('/dashboard',endpoint),shell=await fetch(base);expect(shell.status).toBe(200);expect(shell.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");expect(shell.headers.get('cache-control')).toBe('no-store');const html=await shell.text();expect(html).toContain('/assets/app.js');expect(html).not.toContain(f.scope.groupId);

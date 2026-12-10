@@ -73,7 +73,7 @@ test('run revision nine create upgrade preserves genuine revision eight historie
     const semantics = async () => Promise.all(['events','semantic_versions','proposal_state'].map(async t => [...await fx.owner.unsafe(`SELECT to_jsonb(t)::text AS row FROM allura.${t} t ORDER BY 1`)]));
     const semanticBefore = await semantics();
     const before=await snapshot(),migrationBefore=[...await f.owner`SELECT version,digest FROM allura.schema_migrations ORDER BY version`];await migrate(f.owner);expect(await snapshot()).toEqual(before);expect([...await f.owner`SELECT version,digest FROM allura.schema_migrations WHERE version<=34 ORDER BY version`]).toEqual(migrationBefore);expect(await f.owner`SELECT revision FROM allura.run_definitions WHERE revision=9`).toHaveLength(0);
-    expect((await f.owner`SELECT count(*)::int AS n FROM allura.schema_migrations`)[0].n).toBe(35);
+    expect((await f.owner`SELECT count(*)::int AS n FROM allura.schema_migrations`)[0].n).toBe(36);
     console.log(JSON.stringify({revisionEightMigration:{pin,tables,before,after:await snapshot()}}));
     const identity=authenticateHuman({assertion:f.jwt('author')},f.humanConfig),reviewer=authenticateHuman({assertion:f.jwt('reviewer')},f.humanConfig),canceller=authenticateHuman({assertion:f.jwt('curator')},f.humanConfig);
     for(const h of history) {
