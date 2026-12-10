@@ -11,7 +11,16 @@
     {"path":"artifacts/enterprise-dashboard/screenshots/portfolio-refresh/desktop-memories.png","sha256":"9ba17086780b0341dc10c63c0730b7cce9fa00daca72ea47b95bad207b0a3c0c"},
     {"path":"artifacts/enterprise-dashboard/screenshots/portfolio-refresh/desktop-graph.png","sha256":"5be00c7e0bb5159114997aaebc871885523b62529c3aea926e14adeaab2f3d28"},
     {"path":"artifacts/enterprise-dashboard/screenshots/graph-list-phone.png","sha256":"f8dddf6a21580804bf32c85526dd0e614a175815da7e7a8a813dbd0dfc751f3d"},
-    {"path":"docs/design/command-center/operator-surface-contract.md","sha256":"f05bf91ed5fdd69ae56c82c0cfd4eaa67847f1f9f9f84d8dd1cea0b897692c13"},
+    {"path":"docs/design/command-center/operator-surface-contract.md","sha256":"529d136a1f66ac623ad66b2efe304f0800e3de89c6313c4c0e41b4b0374651a7"},
     {"path":"public/brand/allura-lettermark-al-figma.png","sha256":"3efad65702375e9eea2cd48586f3aae89d338720186e372ee50fa11d47262156"}
+  ],
+  "amendments": [
+    {
+      "path": "docs/design/command-center/operator-surface-contract.md",
+      "previous": {"commit":"d86727dafba9ac65752d84427754ec2f757ad4f2","sha256":"f05bf91ed5fdd69ae56c82c0cfd4eaa67847f1f9f9f84d8dd1cea0b897692c13"},
+      "adopted": {"commit":"cc64f34c6578d2d5104ced9426475562699974b1","sha256":"529d136a1f66ac623ad66b2efe304f0800e3de89c6313c4c0e41b4b0374651a7"},
+      "baselineCommit": "104db5d744cbe19a7a0d79586bf2e294924e0f16",
+      "reason": "Reconcile the inherited stale pin with the already adopted Bahari grouped-task document amendment present at baseline; preserve original sourceHead and all other references, without new design or human acceptance."
+    }
   ]
 }
