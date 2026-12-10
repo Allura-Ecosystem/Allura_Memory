@@ -1,0 +1,19 @@
+--- a/release.py
++++ b/release.py
+@@ -15,2 +15,3 @@
++from pilot_serving_mounts import serving_state_mounts
+ from devices import snapshot
+ import clone_probe
+@@ -171,3 +172,4 @@
+-    def app_options(dbcid, environment):
++    def app_options(dbcid, environment, *, migration=False):
++        mounts = ["--volume", str(newstate) + ":/state"] if migration else serving_state_mounts(newstate)
+         return ["--network", "container:" + dbcid, "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+-                "--tmpfs", "/tmp:mode=1777", "--volume", str(newstate) + ":/state", *flags(environment)]
++                "--tmpfs", "/tmp:mode=1777", *mounts, *flags(environment)]
+@@ -258,4 +260,4 @@
+         dbcid = database(db + "-" + runid, False)
+-        migrated = json.loads(dc("run", "--rm", "--pull=never", *labels, *app_options(dbcid, operator),
++        migrated = json.loads(dc("run", "--rm", "--pull=never", *labels, *app_options(dbcid, operator, migration=True),
+                                  package["image"], "src/local-identity-init.ts", "upgrade-approved-search",
+                                  "/state/config.json", env=operator, timeout=90))
