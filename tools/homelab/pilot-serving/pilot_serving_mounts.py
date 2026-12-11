@@ -1,9 +1,11 @@
 """Docker bind mounts for a prepared, quiescent local-identity installation."""
 
 import argparse
+import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 
@@ -34,18 +36,58 @@ def serving_state_mounts(state: Path) -> list[str]:
 
 
 POLICY_PATH = "/run/allura-session-policy.js"
+POLICY_SHA256 = "847225ae642183e17721b9df16ceae54e6752a4b271d4df102becd193ad67f56"
+POLICY_MAX_BYTES = 65536
+
+# Docker stores this verifier and the reviewer's digest in its command. It executes
+# the verified buffer, so replacing the mounted file cannot change executed bytes.
+POLICY_VERIFIER = """
+import {createHash} from 'node:crypto';
+import {openSync, closeSync, fstatSync, readSync, constants} from 'node:fs';
+try {
+    const fd = openSync(process.argv[1], constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let bytes;
+    try {
+        const file = fstatSync(fd);
+        if (!file.isFile() || file.size > MAX_BYTES) throw new Error();
+        const buffer = Buffer.alloc(file.size + 1);
+        if (readSync(fd, buffer) !== file.size) throw new Error();
+        bytes = buffer.subarray(0, file.size);
+    } finally {
+        closeSync(fd);
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== 'EXPECTED_DIGEST') throw new Error();
+    const child = Bun.spawnSync([process.execPath, 'run', '-', process.argv[2]], {
+        stdin: bytes, stdout: 'inherit', stderr: 'inherit',
+    });
+    process.exitCode = child.exitCode ?? 1;
+} catch {
+    console.error('Reviewed session policy unavailable. Keep the dashboard and ingress stopped.');
+    process.exitCode = 1;
+}
+""".replace("EXPECTED_DIGEST", POLICY_SHA256).replace("MAX_BYTES", str(POLICY_MAX_BYTES))
 
 
 def policy_mounts() -> list[str]:
     source = Path(__file__).resolve().with_name("session-policy.js")
-    if not source.is_file() or ":" in str(source):
-        raise ValueError("Expected the repository-owned session policy")
-    return ["--volume", f"{source}:{POLICY_PATH}:ro"]
+    if "," in str(source):
+        raise ValueError("Invalid session policy mount path")
+    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as policy:
+        if not stat.S_ISREG(os.fstat(policy.fileno()).st_mode):
+            raise ValueError("Expected a regular session policy file")
+        digest = hashlib.sha256(policy.read(POLICY_MAX_BYTES + 1)).hexdigest()
+    if digest != POLICY_SHA256:
+        raise ValueError("Session policy differs from the reviewed revision")
+    return ["--mount", f"type=bind,source={source},target={POLICY_PATH},readonly"]
+
+
+def verified_policy_command(mode: str) -> list[str]:
+    return ["/usr/local/bin/bun", "-e", POLICY_VERIFIER, "--", POLICY_PATH, mode]
 
 
 def gated_server_command(command: list[str]) -> list[str]:
-    return ["-ec", f'/usr/local/bin/bun {POLICY_PATH} verify && exec /usr/local/bin/bun "$@"',
-            "allura-session-policy", *command]
+    verify = shlex.join(verified_policy_command("verify"))
+    return ["-ec", verify + ' && exec /usr/local/bin/bun "$@"', "allura-session-policy", *command]
 
 
 def run_session_policy(state: Path, image: str, database_container: str, *, apply: bool = False,
@@ -68,10 +110,11 @@ def run_session_policy(state: Path, image: str, database_container: str, *, appl
         if not env.get(key):
             raise ValueError("Missing credential for the selected policy operation")
         options.extend(["--env", key])
+    runtime, *arguments = verified_policy_command("apply" if apply else "verify")
     subprocess.run([*engine, "run", "--rm", "--pull=never", "--network", "container:" + database_container,
                     "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                     "--tmpfs", "/tmp:mode=1777", *options, *policy_mounts(),
-                    "--entrypoint", "/usr/local/bin/bun", image, POLICY_PATH, "apply" if apply else "verify"],
+                    "--entrypoint", runtime, image, *arguments],
                    env=env, check=True, timeout=60, stdout=subprocess.DEVNULL)
 
 
