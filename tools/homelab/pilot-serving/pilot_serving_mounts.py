@@ -36,7 +36,7 @@ def serving_state_mounts(state: Path) -> list[str]:
 
 
 POLICY_PATH = "/run/allura-session-policy.js"
-POLICY_SHA256 = "847225ae642183e17721b9df16ceae54e6752a4b271d4df102becd193ad67f56"
+POLICY_SHA256 = "c384fe677c5bd36eab2b5b31e8bcccf6bf44033674f6764b181eb99923344cc9"
 POLICY_MAX_BYTES = 65536
 
 # Docker stores this verifier and the reviewer's digest in its command. It executes
