@@ -89,8 +89,9 @@ test('DB orchestration executes every canonical case once in three exact native 
       expect(executions.filter(file => file === suite.requiredFile)).toHaveLength(1);
     }
     const batches = result.rows.filter(row => row.lane === 'restricted-postgres-batch');
-    expect(batches.map(row => row.files)).toEqual([canonicalSuites.slice(0, 11), canonicalSuites.slice(11, 42), canonicalSuites.slice(42)].map(batch => batch.map(suite => suite.requiredFile)));
-    expect(batches.map(row => [row.batch, row.files.length, row.pass])).toEqual([[1, 11, 87], [2, 31, 235], [3, 21, 106]]);
+    expect(batches.map(row => row.files)).toEqual([canonicalSuites.slice(0, 11), canonicalSuites.slice(11, 45), canonicalSuites.slice(45)].map(batch => batch.map(suite => suite.requiredFile)));
+    expect(batches.map(row => [row.batch, row.files.length, row.pass])).toEqual([[1, 11, 87], [2, 34, 254], [3, 18, 87]]);
+    expect(batches[1]!.files.slice(-3)).toEqual(['./tests/consumer-pack.test.ts', './tests/recovery.test.ts', './tests/core-release.test.ts']);
     expect(batches.every(row => row.timeoutMs === 240000)).toBe(true);
     expect(readdirSync(join(root, 'retained', readdirSync(join(root, 'retained'))[0]!)).sort()).toEqual(['batch-1.xml', 'batch-2.xml', 'batch-3.xml']);
     expect(result.rows.at(-1)).toEqual(result.aggregates[0]);
