@@ -751,7 +751,9 @@ export async function runDbTests(url: string) {
   ]
 }
 ];
-  const batches = [suites.slice(0, 11), suites.slice(11, 42), suites.slice(42)].map(batch => batch.map(suite => suite.requiredFile));
+  // Keep the three package and recovery suites together at the end of batch two.
+  // This leaves the third batch room for the real lease and expiry waits.
+  const batches = [suites.slice(0, 11), suites.slice(11, 45), suites.slice(45)].map(batch => batch.map(suite => suite.requiredFile));
   await runDbBatches({ suites, batches, timeoutMs: 240000, minAssertions: 40,
     env: { ALLURA_DISPOSABLE_DB: 'owned-test-container', ALLURA_DISPOSABLE_DB_URL: url },
     retainReports: process.env.ALLURA_TEST_REPORT_DIRECTORY,
