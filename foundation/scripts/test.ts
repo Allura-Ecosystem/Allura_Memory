@@ -235,6 +235,7 @@ const suites = [{requiredFile:'./tests/core-release-integrity.test.ts',minAssert
  'required runner rejects failed cases even when all required names pass',
  'required runner rejects nonzero child exit after all required cases pass',
  'required runner rejects empty files and zero assertion passes',
+ 'native reporter accepts hosted metadata without counting it as execution evidence',
  'required runner preserves numeric suffixes and XML special names through native reports',
  'required runner rejects missing malformed ambiguous and unexpected native report structure',
  'required runner rejects malformed XML encoding and external declarations',

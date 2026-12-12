@@ -40,7 +40,7 @@ function parse(xml: string): Element {
       testsuites: ['name', 'tests', 'assertions', 'failures', 'skipped', 'time'],
       testsuite: ['name', 'file', 'tests', 'assertions', 'failures', 'skipped', 'time', 'hostname'],
       testcase: ['name', 'classname', 'time', 'file', 'line', 'assertions'],
-      failure: ['type'], skipped: [],
+      properties: [], property: ['name', 'value'], failure: ['type'], skipped: [],
     };
     const expected = fields[tag];
     valid(expected && Object.keys(attrs).length === expected.length && expected.every(key => Object.hasOwn(attrs, key)));
@@ -98,7 +98,18 @@ export async function readBunReports(path: string, requiredFiles: string[]) {
   const passedCases = new Set<string>();
   const seen = new Set<string>();
   let pass = 0, fail = 0, skip = 0, assertions = 0;
-  for (const entry of suite.children) {
+  // Bun adds GitHub run/commit metadata before the cases when those variables
+  // are present. Metadata supplies no execution, identity or assertion counts.
+  let entries = suite.children;
+  if (entries[0]?.tag === 'properties') {
+    const metadata = entries[0].children;
+    const names = metadata.map(row => row.attrs.name);
+    valid(metadata.length > 0 && metadata.length <= 2 && new Set(names).size === names.length);
+    valid(metadata.every(row => row.tag === 'property' && row.children.length === 0 &&
+      (row.attrs.name === 'ci' || row.attrs.name === 'commit') && row.attrs.value !== ''));
+    entries = entries.slice(1);
+  }
+  for (const entry of entries) {
     valid(entry.tag === 'testcase' && entry.attrs.file === file && entry.attrs.classname === '' && entry.attrs.name !== undefined);
     const name = entry.attrs.name!;
     valid(!seen.has(name)); seen.add(name);

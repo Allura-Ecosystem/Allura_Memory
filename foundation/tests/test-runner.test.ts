@@ -1,3 +1,4 @@
+import { readBunReport } from '../src/test-runner.ts';
 import { expect, test } from 'bun:test';
 import { readdirSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -707,6 +708,36 @@ test('required runner rejects empty files and zero assertion passes', async () =
     expect(zero.missingCases).toEqual([]);
     expect(zero.runnerExit).toBe(0);
   });
+});
+
+test('native reporter accepts hosted metadata without counting it as execution evidence', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'allura-hosted-report-'));
+  const file = 'example.test.ts', report = join(root, 'results.xml');
+  try {
+    await writeFile(join(root, file), "import { test, expect } from 'bun:test'; test('witness', () => expect(1).toBe(1));");
+    const result = Bun.spawnSync([process.execPath, 'test', '--reporter=junit', '--reporter-outfile', report, file], {
+      cwd: root, env: { ...process.env, GITHUB_ACTIONS: 'true', GITHUB_SERVER_URL: 'https://github.com',
+        GITHUB_REPOSITORY: 'example/project', GITHUB_RUN_ID: '1234', GITHUB_SHA: 'a'.repeat(40) },
+    });
+    expect(result.exitCode).toBe(0);
+    const xml = await readFile(report, 'utf8');
+    expect(xml).toContain('name="ci"');
+    expect(xml).toContain('name="commit"');
+    const row = await readBunReport(report, file);
+    expect([...row.passedCases]).toEqual(['witness']);
+    expect([row.pass, row.fail, row.skip, row.assertions]).toEqual([1, 0, 0, 1]);
+    for (const forged of [
+      xml.replace('name="commit"', 'name="ci"'),
+      xml.replace('name="commit"', 'name="assertions"'),
+      xml.replace('</properties>', '<testcase name="forged" classname="" time="0" file="example.test.ts" line="1" assertions="1"/></properties>'),
+      xml.replace('</testsuite>', '<properties/></testsuite>'),
+      xml.replace(/<testcase[^>]+\/>/, ''),
+    ]) {
+      expect(forged).not.toBe(xml);
+      await writeFile(report, forged);
+      await expect(readBunReport(report, file)).rejects.toThrow('Invalid native Bun test report');
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test('required runner preserves numeric suffixes and XML special names through native reports', async () => {
