@@ -1,0 +1,38 @@
+--- a/release.py
++++ b/release.py
+@@ -14,0 +15 @@
++from pilot_serving_mounts import gated_server_command, policy_mounts, run_session_policy, serving_state_mounts
+@@ -171 +172,2 @@
+-    def app_options(dbcid, environment):
++    def app_options(dbcid, environment, *, migration=False):
++        mounts = ["--volume", str(newstate) + ":/state"] if migration else serving_state_mounts(newstate)
+@@ -173 +175 @@
+-                "--tmpfs", "/tmp:mode=1777", "--volume", str(newstate) + ":/state", *flags(environment)]
++                "--tmpfs", "/tmp:mode=1777", *mounts, *flags(environment)]
+@@ -176,0 +179,2 @@
++        env.pop("ALLURA_TRUSTED_LAPTOP_LOGIN", None)
++        run_session_policy(newstate, package["image"], dbcid, environment=env, engine=engine)
+@@ -178 +182 @@
+-        opts = app_options(dbcid, env)
++        opts = [*app_options(dbcid, env), *policy_mounts(), "--entrypoint", "/bin/sh"]
+@@ -181 +185 @@
+-        cid = create(name, opts, package["image"], oldapp["Config"]["Cmd"], env)
++        cid = create(name, opts, package["image"], gated_server_command(oldapp["Config"]["Cmd"]), env)
+@@ -205 +209,8 @@
+-        for name in reversed(stopped.copy()):
++        if inspect(original[app])["State"]["Running"]:
++            dc("stop", "-t", "25", original[app], timeout=35)
++        require(not inspect(original[app])["State"]["Running"], "Close dashboard ingress before rollback")
++        if not inspect(original[db])["State"]["Running"]:
++            dc("start", original[db])
++        wait_for(lambda: db_ready(original[db]), "Original database is unavailable")
++        run_session_policy(state, package["image"], original[db], environment=appenv, engine=engine)
++        for name in (model, app):
+@@ -240,0 +252,2 @@
++    # Rehearsal may modify only the isolated clone. Fence the original separately before this workflow.
++    run_session_policy(state, package["image"], original[db], environment=appenv, engine=engine)
+@@ -259 +272 @@
+-        migrated = json.loads(dc("run", "--rm", "--pull=never", *labels, *app_options(dbcid, operator),
++        migrated = json.loads(dc("run", "--rm", "--pull=never", *labels, *app_options(dbcid, operator, migration=True),
+@@ -262,0 +276 @@
++        run_session_policy(newstate, package["image"], dbcid, apply=True, environment=operator, engine=engine)
