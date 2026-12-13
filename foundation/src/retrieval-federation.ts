@@ -3,9 +3,9 @@ import {type Identity} from './authentication.ts';
 import {type Scope,AuthorityError} from './authority.ts';
 import {scopedTransaction} from './persistence.ts';
 import {DecisionError} from './decisions.ts';
-import {boundedIndexWork,validateVector,type Embedder} from './embedding.ts';
+import {type Embedder} from './embedding.ts';
 import {validateModel} from './indexing.ts';
-import {nativeSearch,VECTOR_RETRIEVAL_POLICY} from './retrieval-index.ts';
+import {visibleSemantic,missingVector,rankedVectors,VECTOR_RETRIEVAL_POLICY} from './retrieval-index.ts';
 import {normalizeAllLimit,mergeCandidates,type RetrievalCandidate} from './retrieval-policy.ts';
 import {auditRead} from './retrieval.ts';
 export type FederatedQuery={query:string;status:'approved'|'all';limit?:number;min_score?:number;history?:boolean};
@@ -19,6 +19,7 @@ export async function searchFederated(sql:SQL,identity:Identity,scope:Scope,inpu
  return scopedTransaction(sql,identity,scope,'memory:read',async tx=>{
   const result:FederatedResult={results:[],outcome:'succeeded',degraded:false,paths:[],storesAttempted:['postgres'],storesUsed:[],candidateTruncated:false,confidenceFilter:input.min_score===undefined?null:'known_only',vectorPolicy:VECTOR_RETRIEVAL_POLICY};
   const batches:RetrievalCandidate[][]=[];
+  let incomplete=false;
   const [initial]=await tx`SELECT allura.additional_action(${scope.groupId},${scope.workspaceId}::uuid,'evidence:read') AS evidence`;
   const attempt=async(path:'semantic'|'vector'|'events',work:(save:SavepointSQL)=>Promise<RetrievalCandidate[]>)=>{
    try{const values=await tx.savepoint(work);batches.push(values);result.paths.push({path,state:'succeeded'});if(!result.storesUsed.includes('postgres')){result.storesUsed.push('postgres');}if(path==='vector'){result.storesUsed.push('ruvector');}}
@@ -31,24 +32,19 @@ export async function searchFederated(sql:SQL,identity:Identity,scope:Scope,inpu
    result.candidateTruncated ||= rows.length>limit;return rows.slice(0,limit).map(row=>candidate(row,'semantic',row.lexical!,'lexical_rank'));
   });
   if(query){result.storesAttempted.push('ruvector');await attempt('vector',async save=>{
-   const semantics=await save`SELECT p.id,p.content,p.created_at,jsonb_build_object('kind','semantic','approval','approved','knowledgeId',p.knowledge_id,'version',p.version,'lifecycle',CASE WHEN h.current_version_id=p.id THEN h.lifecycle ELSE 'superseded' END) AS metadata,v.embedding FROM allura.semantic_versions p
-    JOIN allura.semantic_heads h ON h.group_id=p.group_id AND h.workspace_id=p.workspace_id AND h.knowledge_id=p.knowledge_id
-    JOIN allura.source_vectors v ON v.group_id=p.group_id AND v.workspace_id=p.workspace_id AND v.source_kind='semantic' AND v.source_id=p.id
-    WHERE p.group_id=${scope.groupId} AND p.workspace_id=${scope.workspaceId}::uuid AND (${history} OR (h.current_version_id=p.id AND h.lifecycle='current'))
-    AND v.model_id=${provider.identity.model} AND v.model_revision=${provider.identity.revision} AND v.dimensions=${provider.identity.dimensions} AND v.index_version=${provider.identity.indexVersion} ORDER BY p.created_at DESC,p.id LIMIT 257` as Row[];
-   const events=all?await save`SELECT * FROM allura.retrieval_event_vectors(${scope.groupId},${scope.workspaceId}::uuid,257,${provider.identity.indexVersion})` as Row[]:[];
-   result.candidateTruncated ||= semantics.length>256||events.length>256;const rows=[...semantics.slice(0,256),...events.slice(0,256)];
-   const hits=await boundedIndexWork(async workSignal=>{const vector=await provider.embed(query,workSignal);workSignal.throwIfAborted();validateVector(vector);return nativeSearch(rows.map(row=>({id:row.id,embedding:row.embedding!,content:row.content})),vector,limit,query,workSignal);},signal);
-   const byId=new Map(rows.map(row=>[row.id,row]));return hits.map(hit=>candidate(byId.get(hit.id)!,'vector',hit.score,'cosine_similarity'));
+   const ranked=await rankedVectors(save,scope,provider,query,history,all,limit,signal);
+   incomplete=await missingVector(save,scope,provider,history,all);
+   result.candidateTruncated ||= ranked.truncated;
+   return ranked.hits.map(row=>candidate(row,'vector',row.score,'cosine_similarity'));
   });}else{result.paths.push({path:'vector',state:'skipped'});}
   signal?.throwIfAborted();if(all){await attempt('events',async save=>{const rows=await save`SELECT * FROM allura.retrieval_events(${scope.groupId},${scope.workspaceId}::uuid,${query},${limit+1})` as Row[];result.candidateTruncated ||= rows.length>limit;return rows.slice(0,limit).map(row=>candidate(row,'event',0,'unscored'));});}
   const chosen=mergeCandidates(query,limit,batches,input.min_score),semanticIds=chosen.filter(row=>row.metadata.kind==='semantic').map(row=>row.id),eventIds=chosen.filter(row=>row.metadata.kind==='evidence').map(row=>row.id);
-  const current=semanticIds.length?await tx`SELECT v.id,CASE WHEN h.current_version_id=v.id THEN h.lifecycle ELSE 'superseded' END AS lifecycle FROM allura.semantic_versions v JOIN allura.semantic_heads h ON h.group_id=v.group_id AND h.workspace_id=v.workspace_id AND h.knowledge_id=v.knowledge_id WHERE v.group_id=${scope.groupId} AND v.workspace_id=${scope.workspaceId}::uuid AND v.id IN(SELECT value::uuid FROM jsonb_array_elements_text(${semanticIds}::jsonb)) AND (${history} OR(h.current_version_id=v.id AND h.lifecycle='current'))` as {id:string;lifecycle:string}[]:[];
+  const current=await visibleSemantic(tx,scope,history,semanticIds);
   const raw=eventIds.length?await tx`SELECT * FROM allura.retrieval_visible_events(${scope.groupId},${scope.workspaceId}::uuid,${eventIds}::jsonb)` as {id:string}[]:[];
   if(all&&initial.evidence){const [final]=await tx`SELECT allura.additional_action(${scope.groupId},${scope.workspaceId}::uuid,'evidence:read') AS evidence`;if(!final.evidence){throw new AuthorityError('forbidden');}}
   const semanticVisible=new Map(current.map(row=>[row.id,row.lifecycle])),rawVisible=new Set(raw.map(row=>row.id));
   result.results=chosen.filter(row=>row.metadata.kind==='semantic'?semanticVisible.has(row.id):rawVisible.has(row.id)).map(row=>({id:row.id,kind:row.metadata.kind as 'semantic'|'evidence',approval:row.metadata.approval as 'approved'|'unapproved',content:row.content.slice(0,256),contentTruncated:row.content.length>256,score:row.score,scoreKind:row.scoreKind,confidence:row.confidence,createdAt:row.createdAt,...(row.metadata.kind==='semantic'?{knowledgeId:row.metadata.knowledgeId as string,version:row.metadata.version as number,lifecycle:semanticVisible.get(row.id)!}:{})}));
-  const failures=result.paths.filter(path=>path.state==='failed').length,success=result.paths.some(path=>path.state==='succeeded');result.outcome=failures?(success?'partial':'failed'):'succeeded';result.degraded=failures>0;
+  const failures=result.paths.filter(path=>path.state==='failed').length,success=result.paths.some(path=>path.state==='succeeded');result.degraded=failures>0||incomplete;result.outcome=result.degraded?(success?'partial':'failed'):'succeeded';
   await auditRead(tx,scope,'search',result.results.length,history,result.outcome,result.degraded?(result.outcome==='failed'?'unavailable':'fallback'):null);return result;
  });
 }

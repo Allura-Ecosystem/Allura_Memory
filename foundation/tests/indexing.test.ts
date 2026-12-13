@@ -52,6 +52,19 @@ test('embedding failure uses equivalent scoped lexical fallback with truthful st
   expect(JSON.stringify(result)).not.toContain('offline model unavailable');
 });
 
+test('coverage read failure rolls back only the vector path and preserves lexical fallback',async()=>{
+  await f.owner.unsafe('REVOKE EXECUTE ON FUNCTION allura.retrieval_missing_vector(text,uuid,text,boolean,boolean) FROM allura_app');
+  try{
+    const result=await searchIndex(f.app,f.identities.viewer,f.scope,{query:'feline',mode:'hybrid',limit:5},embedder);
+    expect(result.degraded).toBe(true);
+    expect(result.reason).toBe('vector_unavailable');
+    expect(result.used).toEqual(['text']);
+    expect(result.results[0]?.id).toBe(memory);
+  }finally{
+    await f.owner.unsafe('GRANT EXECUTE ON FUNCTION allura.retrieval_missing_vector(text,uuid,text,boolean,boolean) TO allura_app');
+  }
+});
+
 test('index lease fencing concurrency retries and batch drain persist actual vectors',async()=>{
   const source=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{idempotency_key:'lease',content:'Lease fencing source'})).event_id;
   const claim=()=>scopedTransaction(f.app,f.identities.machine,f.scope,'proposal:write',async tx=>(await tx`SELECT allura.claim_index(${f.scope.groupId},${f.scope.workspaceId}::uuid,'event',${source}::uuid) AS claim`)[0].claim as {leaseId:string});

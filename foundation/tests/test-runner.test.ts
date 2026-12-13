@@ -43,8 +43,8 @@ const upgradeFile = './tests/run-upgrade.test.ts';
 const upgradeSuite = canonicalSuites.find(suite => suite.requiredFile === upgradeFile)!;
 const retainedPreflights = ['run-inspection', 'run-cancel', 'run-cancel-upgrade', 'run-resumes', 'run-resume-upgrades', 'run-decisions', 'runs', 'client-authority'];
 test('DB orchestration executes every canonical case once in three exact native batches without preflights', async () => {
-  expect(canonicalSuites).toHaveLength(63);
-  expect(canonicalSuites.flatMap(suite => suite.requiredCases)).toHaveLength(428);
+  expect(canonicalSuites).toHaveLength(64);
+  expect(canonicalSuites.flatMap(suite => suite.requiredCases)).toHaveLength(430);
   const retention = canonicalSuites.filter(suite => suite.requiredFile === retentionFile);
   expect(retention).toEqual([{ requiredFile: retentionFile, requiredCases: [
     'run retained total saturation admits one final concurrent start and preserves scoped history',
@@ -77,7 +77,7 @@ test('DB orchestration executes every canonical case once in three exact native 
   await withDbOrchestration(async root => {
     const result = runOrchestration(root);
     expect(result.exit, result.output).toBe(0);
-    expect(result.aggregates).toEqual([{ lane: 'restricted-postgres', pass: 428, fail: 0, skip: 0, assertions: 428, missing: [], exit: 0 }]);
+    expect(result.aggregates).toEqual([{ lane: 'restricted-postgres', pass: 430, fail: 0, skip: 0, assertions: 430, missing: [], exit: 0 }]);
     const executions = (await readFile(join(root, 'executions.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string);
     for (const file of [...oauthFiles, upgradeFile]) { expect(executions.filter(path => path === file), file).toHaveLength(1); }
     expect(upgradeSuite.requiredCases).toHaveLength(6);
@@ -89,8 +89,8 @@ test('DB orchestration executes every canonical case once in three exact native 
       expect(executions.filter(file => file === suite.requiredFile)).toHaveLength(1);
     }
     const batches = result.rows.filter(row => row.lane === 'restricted-postgres-batch');
-    expect(batches.map(row => row.files)).toEqual([canonicalSuites.slice(0, 11), canonicalSuites.slice(11, 45), canonicalSuites.slice(45)].map(batch => batch.map(suite => suite.requiredFile)));
-    expect(batches.map(row => [row.batch, row.files.length, row.pass])).toEqual([[1, 11, 87], [2, 34, 254], [3, 18, 87]]);
+    expect(batches.map(row => row.files)).toEqual([canonicalSuites.slice(0, 11), canonicalSuites.slice(11, 46), canonicalSuites.slice(46)].map(batch => batch.map(suite => suite.requiredFile)));
+    expect(batches.map(row => [row.batch, row.files.length, row.pass])).toEqual([[1, 11, 87], [2, 35, 256], [3, 18, 87]]);
     expect(batches[1]!.files.slice(-3)).toEqual(['./tests/consumer-pack.test.ts', './tests/recovery.test.ts', './tests/core-release.test.ts']);
     expect(batches.every(row => row.timeoutMs === 240000)).toBe(true);
     expect(readdirSync(join(root, 'retained', readdirSync(join(root, 'retained'))[0]!)).sort()).toEqual(['batch-1.xml', 'batch-2.xml', 'batch-3.xml']);

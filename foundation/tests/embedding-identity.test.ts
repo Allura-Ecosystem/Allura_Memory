@@ -19,6 +19,7 @@ async function fixture(){
   if(sql.includes('resolve_authority')){return [{authority,credential}];}
   if(sql.includes('claim_index')){return [{claim:{state:'claimed',leaseId:source,content:'synthetic only'}}];}
   if(sql.includes('finish_index')){return [{state:'succeeded'}];}
+  if(sql.includes('retrieval_missing_vector')){return [{missing:false}];}
   if(sql.includes('additional_action')){return [{evidence:false}];}
   if(sql.includes('scoped_operational_health')){return [{durable:{currentSemantic:0,missingSemanticVectors:0,capturedEvents:0,missingEventVectors:0,jobs:{}}}];}
   return [];
@@ -34,8 +35,16 @@ test('index publishing and all retrieval paths bind the selected identity withou
   await searchIndex(f.sql,f.identity,scope,{query:'synthetic',mode:'vector',limit:1},provider);
   await searchFederated(f.sql,f.identity,scope,{query:'synthetic',status:'all'},provider);
   const health=await scopedHealth(f.sql,f.identity,scope,provider);expect(health.model).toEqual(model);
-  for(const name of ['claim_index','finish_index','index_candidates','retrieval_event_vectors','scoped_operational_health']){const call=f.calls.find(c=>c.sql.includes('allura.'+name+'('));expect(call).toBeDefined();expect(call!.values).toContain(model.indexVersion);}
-  for(const query of f.calls.filter(c=>c.sql.includes('JOIN allura.source_vectors'))){for(const value of [model.indexVersion,model.model,model.revision,model.dimensions]){expect(query.values).toContain(value);}}
+  for(const name of ['claim_index','finish_index','index_candidates','retrieval_nearest_vectors','retrieval_missing_vector','scoped_operational_health']){const call=f.calls.find(c=>c.sql.includes('allura.'+name+'('));expect(call).toBeDefined();expect(call!.values).toContain(model.indexVersion);}
+  const nearest=f.calls.filter(c=>c.sql.includes('allura.retrieval_nearest_vectors('));
+  expect(nearest).toHaveLength(2);
+  for(const [index,call] of nearest.entries()){
+   expect(call.values.slice(0,3)).toEqual([scope.groupId,scope.workspaceId,model.indexVersion]);
+   expect(call.values[3]).toEqual([1,...Array<number>(383).fill(0)]);
+   expect(call.values[4]).toBe(false);
+   expect(call.values[5]).toBe(index===1);
+   expect(call.values[6]).toBe(index===0?21:11);
+  }
  }
 });
 test('aborted embedding work never publishes a successful vector after late settlement',async()=>{
@@ -49,6 +58,8 @@ test('append only migration widens only complete model contracts and preserves o
  const file=Bun.file(new URL('../migrations/020-embedding-providers.sql',import.meta.url));expect(await file.exists()).toBe(true);
  const sql=await file.text();expect(sql).not.toContain('CREATE OR REPLACE');expect(sql).not.toMatch(/DISABLE ROW LEVEL SECURITY|DROP POLICY|GRANT (?:UPDATE|INSERT|DELETE)|TRUNCATE|DELETE FROM/i);
  for(const name of ['claim_index','finish_index','index_candidates','retrieval_event_vectors','scoped_operational_health']){expect(sql).toContain('CREATE FUNCTION allura.'+name+'(');}
+ const nearest=await Bun.file(new URL('../migrations/050-retrieval-nearest.sql',import.meta.url)).text();
+ for(const name of ['retrieval_nearest_vectors','retrieval_missing_vector']){expect(nearest).toContain('CREATE FUNCTION allura.'+name+'(');}
  expect(sql).toContain("e.actor_id::text=current_setting('allura.principal',true) OR allura.additional_action(g,w,'evidence:read')");
  expect(sql).toContain('provider-managed-alias');expect(sql).toContain('openai-text-embedding-3-small-384-normalized-v1');
  expect(await Bun.file(new URL('../src/persistence.ts',import.meta.url)).text()).toContain("'019-app-modules.sql', '020-embedding-providers.sql'");

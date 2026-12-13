@@ -35,5 +35,5 @@ export async function fixture(groupId:string,target=process.env.ALLURA_DISPOSABL
   const token=randomBytes(32).toString('base64url'),digest=createHash('sha256').update(token).digest('hex');
   await owner`INSERT INTO allura.machine_credentials(principal_id,digest,group_id,workspace_id,actions,expires_at) VALUES (${ids.machine},decode(${digest},'hex'),${groupId},${workspaceId},ARRAY['memory:capture','memory:read','proposal:write','review:read'],clock_timestamp()+interval '1 hour')`;
   identities.machine=await authenticateMachine(token,d=>new DatabaseStore(app).lookupMachine(d));
-  return {owner,app,appUrl:url.toString(),scope,foreignWorkspace,ids,identities,humanConfig,jwt,close:async()=>{await app.close();await owner.close();}};
+  return {owner,app,machineToken:token,appUrl:url.toString(),scope,foreignWorkspace,ids,identities,humanConfig,jwt,close:async()=>{await app.close();await owner.close();}};
 }
