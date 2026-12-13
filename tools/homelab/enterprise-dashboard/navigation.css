@@ -1,0 +1,140 @@
+.ux-shell {
+  --line: #d8d1c7;
+  display: grid;
+  grid-template-columns: 15rem minmax(0, 1fr);
+  min-height: 100vh;
+  overflow-wrap: anywhere;
+}
+.ux-rail {
+  padding: 1.45rem 1.1rem;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+}
+.ux-brand, .ux-rail nav button {
+  background: transparent;
+  border: 0;
+  color: var(--allura-ink);
+  text-align: left;
+}
+.ux-brand { padding: 0; }
+:is(.ux-shell, .ux-auth) .allura-brand {
+  display: flex;
+  align-items: center;
+  gap: .7rem;
+  font-size: 1.12rem;
+}
+.ux-menu { display: none; }
+.ux-rail nav { margin-top: 2rem; }
+.ux-rail nav button {
+  border-left: 4px solid transparent;
+  border-radius: .5rem;
+  padding: .8rem 1rem;
+  font-weight: 400;
+}
+.ux-rail nav button:hover, .ux-actions button:hover { background: #f2f4f8; }
+.ux-rail nav button[aria-current], .ux-tabs button[aria-pressed=true] {
+  color: var(--allura-ink);
+  background: var(--selected);
+  border-left: 4px solid var(--allura-orange);
+  font-weight: 600;
+}
+.ux-bar {
+  border-color: var(--line);
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  padding: 1rem clamp(1rem, 4vw, 3rem);
+  gap: 1rem;
+}
+.ux-bar label {
+  margin-right: auto;
+  flex-direction: row;
+  align-items: center;
+  gap: .85rem;
+  color: var(--muted);
+}
+.ux-bar select { min-width: 0; max-width: 24rem; font-weight: 600; }
+.ux-bar strong { max-width: 20rem; }
+.ux-body main {
+  max-width: 76rem;
+  padding: clamp(1rem, 4vw, 3rem);
+}
+.ux-body main > h1 { letter-spacing: -.035em; margin-bottom: 1.5rem; width: fit-content; }
+.ux-shell :is(h1,button,summary,input,select,textarea,a):focus-visible {
+  outline: 3px solid var(--allura-blue);
+  outline-offset: 3px;
+}
+.ux-shell main:focus-visible { outline: 3px solid var(--allura-blue); outline-offset: -3px; }
+.ux-graph > .wk > .wk-switch, .ux-graph > .wk > .wk-head h1 { display: none; }
+.ux-shell .wk-tools button:focus-visible { outline-offset: -3px; }
+.ux-welcome, .ux-info, .ux-actions button, .ux-tabs ~ div > section {
+  padding: clamp(1.2rem, 3vw, 2.4rem);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+}
+.ux-welcome p:first-child { color: var(--muted); font-size: .9rem; margin: 0; }
+.ux-welcome h2 {
+  font-size: clamp(1.8rem, 3vw, 2.65rem);
+  letter-spacing: -.035em;
+  line-height: 1.2;
+  margin: .5rem 0;
+}
+.ux-welcome p { max-width: 54ch; }
+.ux-primary {
+  margin-top: .6rem;
+  background: var(--allura-blue);
+  color: white;
+  border-color: var(--allura-blue);
+}
+.ux-primary span { margin-left: .75rem; }
+.ux-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+}
+.ux-actions button { padding: 1.4rem; text-align: left; font-size: 1.12rem; }
+.ux-actions small { display: block; color: var(--muted); font-weight: 400; line-height: 1.5; margin-top: .5rem; }
+.ux-tabs { display: flex; flex-wrap: wrap; gap: .6rem; margin-bottom: 1.25rem; }
+.ux-tabs ~ div > section { margin-bottom: 1rem; padding: clamp(1rem, 2vw, 1.5rem); }
+.ux-tabs ~ div > section h2:first-child { margin-top: 0; }
+.ux-tabs ~ div label { margin-block: .85rem; max-width: 40rem; }
+.ux-tabs ~ div label:has(input[type=checkbox]) { flex-direction: row; align-items: center; }
+.ux-tabs ~ div input[type=checkbox] { width: 1.3rem; flex: none; }
+.ux-tabs ~ div button { margin: .25rem .35rem .25rem 0; }
+.ux-shell .policy-registry { grid-template-columns: 1fr; }
+:is(.ux-shell,.ux-auth) :is(button,fieldset,select,input) { min-width: 0; max-width: 100%; }
+.ux-shell .lm-heading form { flex: 1; }
+.ux-shell .lm-heading input { flex: 1; min-width: 0; }
+.ux-shell .lm-stage { min-height: 0; }
+.ux-auth { overflow-wrap: anywhere; }
+.ux-auth main { max-width: 46rem; }
+@media(max-width: 960px) {
+  .ux-shell { display: block; }
+  .ux-rail {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: .5rem;
+    padding: .8rem 1rem;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .ux-menu { display: block; }
+  .ux-rail nav { flex: 1 0 100%; margin: .4rem 0; gap: .2rem; }
+  .ux-rail nav[data-expanded=false] { display: none; }
+}
+@media(max-width: 620px) {
+  .ux-bar { gap: .75rem; }
+  .ux-bar label { flex: 1 0 100%; }
+  .ux-bar select { flex: 1; }
+  .ux-bar strong { flex: 1; }
+  .ux-body main > h1 { margin-bottom: 1rem; }
+  .ux-actions { grid-template-columns: 1fr; gap: .7rem; }
+  .ux-actions button { padding: 1rem; }
+  .ux-shell .allura-brand { gap: .4rem; font-size: 1rem; }
+}
+@media(forced-colors: active) {
+  .ux-rail nav button[aria-current], .ux-tabs button[aria-pressed=true] { border-left-color: Highlight; }
+}
