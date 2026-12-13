@@ -32,6 +32,7 @@ class ServingStateMountsTest(unittest.TestCase):
         image = "sha256:" + "a" * 64
         database = "b" * 64
         environment = {"ALLURA_TRUSTED_LAPTOP_LOGIN": "fixture",
+                       "ALLURA_CODEX_MACHINE_CREDENTIALS": "00000000-0000-4000-8000-000000000001:" + "a" * 64,
                        "ALLURA_IDENTITY_DATABASE_URL": "synthetic-db-credential",
                        "ALLURA_INIT_DATABASE_URL": "synthetic-operator-credential"}
         with patch.dict(os.environ, environment, clear=True), patch("subprocess.run") as run:
@@ -41,6 +42,7 @@ class ServingStateMountsTest(unittest.TestCase):
             self.assertEqual(guard[-1], "verify")
             self.assertIn(POLICY_SHA256, guard[-4])
             self.assertNotIn("ALLURA_INIT_DATABASE_URL", guard)
+            self.assertNotIn("ALLURA_CODEX_MACHINE_CREDENTIALS", guard)
             command = run.call_args.args[0]
             self.assertEqual(command[:3], ["docker", "create", "--pull=never"])
             self.assertIn("container:" + database, command)
@@ -49,6 +51,8 @@ class ServingStateMountsTest(unittest.TestCase):
             self.assertIn("--restart=unless-stopped", command)
             self.assertIn("ALLURA_LOCAL_APPROVED_SEARCH_MODE=literal", command)
             self.assertIn("ALLURA_IDENTITY_DATABASE_URL", command)
+            self.assertIn("ALLURA_CODEX_MACHINE_CREDENTIALS", command)
+            self.assertNotIn(environment["ALLURA_CODEX_MACHINE_CREDENTIALS"], command)
             self.assertNotIn("ALLURA_INIT_DATABASE_URL", command)
             self.assertNotIn(environment["ALLURA_IDENTITY_DATABASE_URL"], command)
             self.assertNotIn("ALLURA_TRUSTED_LAPTOP_LOGIN", command)

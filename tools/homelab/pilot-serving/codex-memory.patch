@@ -1,0 +1,265 @@
+diff --git a/foundation/src/core-server.ts b/foundation/src/core-server.ts
+index 682346112..fd84acf50 100644
+--- a/foundation/src/core-server.ts
++++ b/foundation/src/core-server.ts
+@@ -68,3 +68,3 @@ async function main(){
+    const peer=(request:Request)=>server?.requestIP(request)?.address??null;
+-   const api=createLocalIdentityHandler(accounts,config,peer,Date.now,machines,identity.laptopReady&&config.location==='laptop'?process.env.ALLURA_TRUSTED_LAPTOP_LOGIN:undefined);
++   const api=createLocalIdentityHandler(accounts,config,peer,Date.now,machines,identity.laptopReady&&config.location==='laptop'?process.env.ALLURA_TRUSTED_LAPTOP_LOGIN:undefined,process.env.ALLURA_CODEX_MACHINE_CREDENTIALS);
+    const localDashboard=await createDashboardHandler(api,join(root,'dashboard'),'identity-only');
+diff --git a/foundation/src/local-identity-api.ts b/foundation/src/local-identity-api.ts
+index 42d399d21..3ca8cd7e6 100644
+--- a/foundation/src/local-identity-api.ts
++++ b/foundation/src/local-identity-api.ts
+@@ -105,4 +105,4 @@ function meaningFor(scopeKey:string,raw:string,partial:boolean):Meaning{
+ }
+-export function createLocalIdentityHandler(service:LocalIdentityService,config:LocalIdentityConfig,peer:(request:Request)=>string|null,now:()=>number=Date.now,machine?:LocalMachineService,laptopLogin?:string):(request:Request)=>Promise<Response>{
+- const machineHandler=machine?createLocalMachineHandler(machine,config.origin,request=>{const source=peer(request);localAssert(source,'unavailable');service.abuse.admit(source);}):undefined;
++export function createLocalIdentityHandler(service:LocalIdentityService,config:LocalIdentityConfig,peer:(request:Request)=>string|null,now:()=>number=Date.now,machine?:LocalMachineService,laptopLogin?:string,codexMachines?:string):(request:Request)=>Promise<Response>{
++ const machineHandler=machine?createLocalMachineHandler(machine,config.origin,peer,service.limiterNow,codexMachines):undefined;
+  const machineRoutes:Readonly<Record<string,MachineCommand>>={'/auth/local/machines/enroll':'machine_enroll','/auth/local/machines/rotate':'machine_rotate','/auth/local/machines/revoke':'machine_revoke',
+diff --git a/foundation/src/local-identity.ts b/foundation/src/local-identity.ts
+index 5a428c14a..9530f870f 100644
+--- a/foundation/src/local-identity.ts
++++ b/foundation/src/local-identity.ts
+@@ -18,2 +18,27 @@ export class LocalAbuseControl {
+  admit(source:string,sensitive=false):void{localAssert(source.length>0&&source.length<=128,'limited');const general=this.bucket('general',source,60000);localAssert(general.count<60,'limited');if(sensitive){const b=this.bucket('admission',source,60000);localAssert(b.count<10,'limited');b.count++;}general.count++;}
++ checkDevice(device:string){localAssert(this.bucket('general',device,60000).count<60,'limited');}
++ // Remember the device bound to HMACs of successful
++ // scoped proofs. These allow a fresh verification during peer lockout, never
++ // authorization or reuse of an earlier capability decision.
++ private readonly recognized=new Map<string,string>();
++ recognizedMachine(source:string,proofKey:string){return this.recognized.get(this.id(source,proofKey));}
++ async verifyMachine(source:string,proofKey:string,verify:()=>Promise<string>):Promise<string>{
++  localAssert(source.length>0&&source.length<=128,'limited');
++  const key=this.id(source,proofKey);
++  const bucket=this.bucket('machine-proof',source,60000);
++  localAssert(bucket.count<60||this.recognized.has(key),'limited');
++  try{
++   const current=await verify();
++   this.recognized.delete(key);
++   if(this.recognized.size>=LOCAL_LIMITS.buckets){this.recognized.delete(this.recognized.keys().next().value!);}
++   this.recognized.set(key,current);
++   return current;
++  }catch(error){
++   if(error instanceof LocalIdentityError&&(error.outcome==='unauthorized'||error.outcome==='denied')){
++    this.recognized.delete(key);
++    bucket.count++;
++   }
++   throw error;
++  }
++ }
+  reserve(source:string,login:string):((failed:boolean)=>void){
+@@ -83,3 +108,3 @@ export class LocalIdentityService {
+  readonly abuse:LocalAbuseControl;private readonly hashing=new LocalHashQueue();private dummy:Promise<string>;
+- constructor(private readonly store:Store,private readonly now:()=>number=Date.now,limiterNow:()=>number=now){this.abuse=new LocalAbuseControl(limiterNow);this.dummy=this.hashing.run(()=>Bun.password.hash('Allura fixed dummy verifier not an account!',{algorithm:'argon2id',memoryCost:65536,timeCost:3}));}
++ constructor(private readonly store:Store,private readonly now:()=>number=Date.now,readonly limiterNow:()=>number=now){this.abuse=new LocalAbuseControl(limiterNow);this.dummy=this.hashing.run(()=>Bun.password.hash('Allura fixed dummy verifier not an account!',{algorithm:'argon2id',memoryCost:65536,timeCost:3}));}
+  private check(context:LocalRequestContext):void{localAssert(!context.signal?.aborted,'unknown');}
+diff --git a/foundation/src/local-machine-api.ts b/foundation/src/local-machine-api.ts
+index c2af7594e..d76b33f3e 100644
+--- a/foundation/src/local-machine-api.ts
++++ b/foundation/src/local-machine-api.ts
+@@ -1 +1,2 @@
++import {createHash} from 'node:crypto';
+ import {CaptureError} from './capture.ts';
+@@ -5,2 +6,3 @@ import {CallToolRequestSchema,ListToolsRequestSchema,ListResourcesRequestSchema,
+ import {CONSUMER_HEADER,CONSUMER_CAPABILITY,CONSUMER_DESCRIPTOR,CONSUMER_VERSION,CAPTURE_CONTRACT,CAPTURE_DESCRIPTOR,CAPTURE_DISCLOSURE,CAPTURE_TOOLS,LOCAL_APPROVED_SEARCH_TOOL,consumerContractRefusal} from './consumer-contract.ts';
++import {LocalAbuseControl} from './local-identity.ts';
+ import {localWire} from './local-identity-persistence.ts';
+@@ -11,6 +13,39 @@ const headers={'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Con
+ const json=(value:unknown,status=200)=>new Response(JSON.stringify(value),{status,headers});
+-export function createLocalMachineHandler(service:LocalMachineService,origin:string,admit:(request:Request)=>void):(request:Request)=>Promise<Response>{
+- let activeCaptureRequests=0;
++// A request keeps its original deadline while
++// waiting. Only the active set can enter the shared 32-entry persistence queue.
++class MachineSlots {
++ private readonly waiting=new Set<()=>void>();
++ constructor(private free:number){}
++ async enter(signal:AbortSignal){
++  localAssert(!signal.aborted,'unknown');
++  if(this.free>0){this.free--;return false;}
++  localAssert(this.waiting.size<256,'unavailable');
++  await new Promise<void>((resolve,reject)=>{
++   const start=()=>{signal.removeEventListener('abort',cancel);resolve();};
++   const cancel=()=>{this.waiting.delete(start);reject(new LocalIdentityError('unknown'));};
++   this.waiting.add(start);
++   signal.addEventListener('abort',cancel,{once:true});
++  });
++  return true;
++ }
++ leave(){
++  const next=this.waiting.values().next().value;
++  if(next){this.waiting.delete(next);next();}else{this.free++;}
++ }
++}
++export function createLocalMachineHandler(service:LocalMachineService,origin:string,peer:(request:Request)=>string|null,now:()=>number=Date.now,codexMachines?:string):(request:Request)=>Promise<Response>{
++ const codex=new Map<string,string>();
++ for(const item of codexMachines?.split(',')??[]){
++  const [id,digest,...rest]=item.split(':');
++  const device=localUUID(id);
++  localAssert(digest&&/^[0-9a-f]{64}$/.test(digest)&&!rest.length&&!codex.has(digest)&&![...codex.values()].includes(device));
++  codex.set(digest,device);
++ }
++ const failures=new LocalAbuseControl(now),dedicatedFailures=new LocalAbuseControl(now),devices=new LocalAbuseControl(now);
++ // The database already serializes proof checks. Keep the backlog out of
++ // the dashboard's queue, with distinct slots after scoped authentication.
++ const unknownProofs=new MachineSlots(1),codexProofs=new MachineSlots(1),otherProofs=new MachineSlots(1);
++ const codexWork=new MachineSlots(4),otherWork=new MachineSlots(16);
+  return async request=>{
+- let captureAdmitted=false;
++ let active:MachineSlots|undefined;
+  const controller=new AbortController(),abort=()=>controller.abort();request.signal.addEventListener('abort',abort,{once:true});if(request.signal.aborted){abort();}const timer=setTimeout(abort,LOCAL_LIMITS.requestMs);
+@@ -21,7 +56,34 @@ export function createLocalMachineHandler(service:LocalMachineService,origin:str
+   const authorization=request.headers.get('Authorization');localAssert(authorization&&/^Bearer [A-Za-z0-9_-]{43}$/.test(authorization),'unauthorized');let secret:string;try{secret=localToken(authorization.slice(7));}catch{throw new LocalIdentityError('unauthorized');}const proof=service.proof(secret),scope=machineScope(url);
+-  admit(request);
++  const source=peer(request);
++  localAssert(source&&source.length<=128,'unavailable');
++  // The private header fingerprint selects a proof queue only. The exemption
++  // requires the live database binding for this exact workspace and device.
++  const candidate=codex.get(createHash('sha256').update(authorization).digest('hex'));
++  const key=JSON.stringify([scope.groupId,scope.workspaceId,proof.credentialDigest]);
++  const control=candidate?dedicatedFailures:failures;
++  const bucket=candidate?createHash('sha256').update(key).digest('hex'):source;
++  const previous=control.recognizedMachine(bucket,key);
++  const proofs=candidate?codexProofs:previous?otherProofs:unknownProofs;
++  await proofs.enter(controller.signal);
++  let device:string;
++  try{
++   const known=control.recognizedMachine(bucket,key);
++   if(known&&known!==candidate){devices.checkDevice(known);}
++   device=await control.verifyMachine(bucket,key,async()=>{
++    const current=await service.capabilities(proof,scope,controller.signal);
++    return localUUID(current.machineId);
++   });
++  }finally{proofs.leave();}
++  const exempt=candidate===device;
++  if(!exempt){devices.admit(device);}
++  const slots=exempt?codexWork:otherWork;
++  const waited=await slots.enter(controller.signal);
++  active=slots;
++  if(waited){
++   const current=await service.capabilities(proof,scope,controller.signal);
++   localAssert(current.machineId===device,'unauthorized');
++  }
++  localAssert(!controller.signal.aborted,'unknown');
+   const selected=request.headers.get(CONSUMER_HEADER);
+   const capture=service.captureReady && selected===CAPTURE_CONTRACT && url.pathname==='/mcp';
+-  if(capture){localAssert(activeCaptureRequests<16,'limited');activeCaptureRequests++;captureAdmitted=true;}
+-  await service.capabilities(proof,scope,controller.signal);
+   if(url.pathname==='/api/local-machine/capabilities'&&request.method==='GET'){localAssert(request.body===null);const result=await service.capabilities(proof,scope,controller.signal);return new Response(localWire(result),{headers});}
+@@ -74,3 +136,3 @@ export function createLocalMachineHandler(service:LocalMachineService,origin:str
+  }catch(error){const outcome=controller.signal.aborted?'unknown':error instanceof LocalIdentityError?error.outcome:'unavailable';return json({contract:MACHINE_CONTRACT,outcome},outcome==='unauthorized'?401:outcome==='invalid'?400:outcome==='denied'?403:outcome==='limited'?429:503);}
+- finally{if(captureAdmitted){activeCaptureRequests--;}clearTimeout(timer);request.signal.removeEventListener('abort',abort);}
++ finally{active?.leave();clearTimeout(timer);request.signal.removeEventListener('abort',abort);}
+ };}
+diff --git a/foundation/tests/local-identity.test.ts b/foundation/tests/local-identity.test.ts
+index 160f27f01..5ead21f92 100644
+--- a/foundation/tests/local-identity.test.ts
++++ b/foundation/tests/local-identity.test.ts
+@@ -1 +1,4 @@
++import {createHash} from 'node:crypto';
++import {createLocalIdentityHandler} from '../src/local-identity-api.ts';
++import {captureWire} from '../src/local-identity-persistence.ts';
+ import {createLocalMachineHandler} from '../src/local-machine-api.ts';
+@@ -11 +14,2 @@
++ await verifyMachineBudgets();
+  const concurrent=new LocalAbuseControl(()=>now),pending=Array.from({length:5},()=>concurrent.reserve('same','same'));expect(()=>concurrent.reserve('same','same')).toThrow('limited');pending[0]!(true);pending[0]!(true);pending[1]!(false);const replacement=concurrent.reserve('same','same');expect(()=>concurrent.reserve('same','same')).toThrow('limited');replacement(false);for(const done of pending.slice(2)){done(false);}const failures=Array.from({length:4},()=>concurrent.reserve('same','same'));for(const done of failures){done(true);}expect(()=>concurrent.reserve('same','same')).toThrow('limited');
+@@ -22,3 +26,3 @@ test('E02 reserved transaction confirms commit preserves ordinary refusals and d
+  // A complete JSON prefix is not a completed request: cancellation must beat version refusal.
+- let currentReads=0;const cancellationService=new LocalMachineService({machineRead:async()=>{currentReads++;return {contract:'allura-local-machine-v1',availableNow:['capability-read']};},machineWrite:async()=>{throw new Error('no mutation permitted');}},{origin:'https://owned.invalid'}),cancellationHandler=createLocalMachineHandler(cancellationService,'https://owned.invalid',()=>{});
++ let currentReads=0;const cancellationService=new LocalMachineService({machineRead:async()=>{currentReads++;return {contract:'allura-local-machine-v1',machineId:supplied.workspaceId,availableNow:['capability-read']};},machineWrite:async()=>{throw new Error('no mutation permitted');}},{origin:'https://owned.invalid'}),cancellationHandler=createLocalMachineHandler(cancellationService,'https://owned.invalid',()=> 'local');
+  for(const method of ['resources/read','tools/call']){const abort=new AbortController();let cancelled=false,pulls=0;const completeJSON=JSON.stringify({jsonrpc:'2.0',id:'cancelled-request',method,params:method==='tools/call'?{name:'memory_add',arguments:{content:'must not execute'}}:{uri:'allura://identity/capabilities'}}),stream=new ReadableStream<Uint8Array>({start(controller){controller.enqueue(new TextEncoder().encode(completeJSON));},pull(){pulls++;queueMicrotask(()=>abort.abort());},cancel(){cancelled=true;}},{highWaterMark:0}),request=new Request('https://owned.invalid/mcp?group_id=allura-household&workspace_id=00000000-0000-4000-8000-000000000001',{method:'POST',headers:{Authorization:'Bearer '+'A'.repeat(43),'Content-Type':'application/json','X-Allura-Consumer-Contract':'allura-consumer-v9'},body:stream,signal:abort.signal}),response=await cancellationHandler(request);expect(response.status).toBe(503);expect(await response.json()).toEqual({contract:'allura-local-machine-v1',outcome:'unknown'});expect(cancelled).toBe(true);expect(pulls).toBe(1);expect(abort.signal.aborted).toBe(true);}
+@@ -30 +34,93 @@ test('E02 reserved transaction confirms commit preserves ordinary refusals and d
+ });
++
++async function verifyMachineBudgets(){
++ const origin='https://owned.invalid', workspaceId='00000000-0000-4000-8000-000000000001';
++ const codex='00000000-0000-4000-8000-000000000002',other='00000000-0000-4000-8000-000000000003';
++ const token=Buffer.alloc(32,1).toString('base64url'),agent=Buffer.alloc(32,2).toString('base64url');
++ const unexpected=async()=>{throw new Error('unexpected persistence');};
++ let now=0,revoked=false,writes=0,lookups=0;
++ const secondWorkspace='00000000-0000-4000-8000-000000000004';
++ const identity=new LocalIdentityService({
++  snapshot:unexpected,read:unexpected,write:unexpected,recoveryPrehash:unexpected,proofPrehash:unexpected,
++ },()=>now);
++ const machine=new LocalMachineService({
++  captureReady:true,reviewReady:true,machineWrite:unexpected,
++  machineRead:async(command,context,input)=>{
++   lookups++;
++   if(command!=='capabilities'||!('credentialDigest' in context)||(input?.workspaceId!==workspaceId&&input?.workspaceId!==secondWorkspace)){throw new LocalIdentityError('unauthorized');}
++   const machineId=context.credentialDigest===machineDigest(token)&&!revoked?codex:
++    context.credentialDigest===machineDigest(agent)?other:null;
++   if(!machineId){throw new LocalIdentityError('unauthorized');}
++   return captureWire({machineId,ceiling:machineId===codex?['memory:read','memory:capture']:['memory:read']});
++  },
++  approvedSearch:async()=>captureWire({op:'memory_search'}),
++  pendingRead:async()=>captureWire({op:'memory_get'}),
++  capturePending:async()=>{writes++;return captureWire({op:'memory_add'});},
++ },{origin});
++ const config={origin,mode:'identity-only',host:'owned.invalid',port:8443,installationId:'fixture',installationLabel:'Fixture',
++  location:'laptop',profileId:'local-direct-tls-v1',profileDigest:'',securityDirectory:'',
++  tls:{certificateFile:'',privateKeyFile:''},tlsLeafSha256:'',databaseUrl:''} as const;
++ const fingerprint=createHash('sha256').update('Bearer '+token).digest('hex');
++ const handler=createLocalIdentityHandler(identity,config,()=> 'local',()=>now,machine,undefined,codex+':'+fingerprint);
++ expect(()=>createLocalIdentityHandler(identity,config,()=> 'local',()=>now,machine,undefined,codex)).toThrow();
++ const send=async(n:number,secret=token,id=workspaceId,dispatch=handler)=>{
++  const scope='?group_id=allura-household&workspace_id='+id;
++  const headers={Authorization:'Bearer '+secret,'User-Agent':'Codex','X-Machine-Id':codex};
++  if(n%4===0){return dispatch(new Request(origin+'/api/local-machine/capabilities'+scope,{headers}));}
++  const params=n%4===1?{name:'memory_search',arguments:{query:'fixture'}}:
++   n%4===2?{name:'memory_add',arguments:{content:'fixture',idempotency_key:'fixture-'+n}}:
++   {name:'memory_get',arguments:{kind:'pending',id:workspaceId}};
++  return dispatch(new Request(origin+'/mcp'+scope,{method:'POST',
++   headers:{...headers,'Content-Type':'application/json',Accept:'application/json, text/event-stream','X-Allura-Consumer-Contract':'allura-consumer-v2'},
++   body:JSON.stringify({jsonrpc:'2.0',id:n,method:'tools/call',params}),
++  }));
++ };
++ const check=async(n:number)=>{
++  const response=await send(n);
++  expect(response.status).toBe(200);
++  const body=await response.json() as {machineId:string;result:{structuredContent:{data:{op:string}}}};
++  if(n%4===0){expect(body.machineId).toBe(codex);}
++  else{expect(body.result.structuredContent.data.op).toBe(['','memory_search','memory_add','memory_get'][n%4]!);}
++ };
++ const login=()=>handler(new Request(origin+'/auth/local/context?purpose=login',{headers:{'Sec-Fetch-Site':'same-origin'}}));
++ const mismatched=createLocalIdentityHandler(identity,config,()=> 'local',()=>now,machine,undefined,other+':'+fingerprint);
++ for(let i=0;i<60;i++){expect((await send(0,token,workspaceId,mismatched)).status).toBe(200);}
++ expect((await send(0,token,workspaceId,mismatched)).status).toBe(429);
++ const cold=Array.from({length:257},()=>send(0));
++ expect((await login()).status).toBe(200);
++ expect((await send(0,agent)).status).toBe(200);
++ expect((await Promise.all(cold)).every(response=>response.status===200)).toBe(true);
++ for(let n=0;n<164;n++){await check(n);}
++ await Promise.all(Array.from({length:128},(_,n)=>check(n+164)));
++ expect(writes).toBe(73);
++ expect((await send(2,token,other)).status).toBe(401);
++ expect(await (await send(2,agent)).json()).toMatchObject({result:{isError:true}});
++ expect(writes).toBe(73);
++ for(let i=2;i<60;i++){expect((await send(i%2,agent)).status).toBe(200);}
++ const atLimit=lookups;
++ expect((await send(0,agent)).status).toBe(429);
++ expect(lookups).toBe(atLimit);
++ for(let i=1;i<60;i++){expect((await login()).status).toBe(200);}
++ expect((await login()).status).toBe(429);
++ await check(1);
++ now=60001;
++ expect((await send(0,agent)).status).toBe(200);
++ const burst=Array.from({length:257},()=>send(0));
++ expect((await send(0,agent)).status).toBe(200);
++ const responses=await Promise.all(burst);
++ expect(responses.every(response=>response.status===200)).toBe(true);
++ const expired=Buffer.alloc(32,3).toString('base64url');
++ for(let i=0;i<60;i++){expect((await send(2,expired)).status).toBe(401);}
++ expect((await send(2,expired)).status).toBe(429);
++ expect((await send(0,token,secondWorkspace)).status).toBe(200);
++ await check(1);
++ expect((await send(1,agent)).status).toBe(200);
++ revoked=true;
++ for(let i=0;i<60;i++){expect((await send(2)).status).toBe(401);}
++ expect((await send(2)).status).toBe(429);
++ expect(writes).toBe(73);
++ now=120002;
++ expect((await send(2)).status).toBe(401);
++ expect((await send(0,agent)).status).toBe(200);
++ expect((await login()).status).toBe(200);
++}

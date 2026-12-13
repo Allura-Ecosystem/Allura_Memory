@@ -1,0 +1,191 @@
+diff --git a/src/lib/auth/mcp-authenticator.ts b/src/lib/auth/mcp-authenticator.ts
+index e1a0c19..3d9af60 100644
+--- a/src/lib/auth/mcp-authenticator.ts
++++ b/src/lib/auth/mcp-authenticator.ts
+@@ -28,3 +28,3 @@
+
+-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
++import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+ import {
+@@ -48,4 +48,33 @@ type MemoryAddAuthority = Readonly<{
+   session_id: string;
++  codexBudget?: string;
+ }>;
+
++// Only the HTTP issuer can mark a verified principal. Never copy request
++// arguments into this map or use the display name to identify credentials.
++const codexBudgets = new WeakMap<object, string>();
++
++export function isCodexMemoryPrincipal(principal: AuthenticatedTransportPrincipal): boolean {
++  return codexBudgets.has(principal);
++}
++
++function codexPolicy(raw?: string) {
++  const entries = new Map<string, { id: string; budget: string }>();
++  for (const pair of raw?.split(",") ?? []) {
++    const [id, digest] = pair.split(":");
++    if (!id || !digest || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}$/.test(pair) ||
++        entries.has(digest) || [...entries.values()].some(entry => entry.id === id)) {
++      throw new Error("Invalid dedicated MCP credential configuration");
++    }
++    entries.set(digest, { id, budget: randomBytes(16).toString("hex") });
++  }
++  return (headers: HeaderBag) => {
++    if (!entries.size || typeof headers.authorization !== "string") return undefined;
++    // Normalize exactly as the authenticator does. A malformed header still
++    // goes through the ordinary limiter and standard audited rejection.
++    let token: string | null;
++    try { token = extractBearerToken(headers); } catch { return undefined; }
++    return token ? entries.get(createHash("sha256").update("Bearer " + token).digest("hex")) : undefined;
++  };
++}
++
+ const memoryAddAuthorities = new WeakMap<object, MemoryAddAuthority>();
+@@ -84,3 +113,5 @@ class VerifiedTransportPrincipal implements AuthenticatedTransportPrincipal {
+       : guarded.args.metadata;
++    const codexBudget = codexBudgets.get(this);
+     const authority = Object.freeze({
++      ...(codexBudget ? { codexBudget } : {}),
+       group_id: guarded.effectiveTenant,
+@@ -119,2 +150,3 @@ export function requireTransportMemoryAddAuthority(request: MemoryAddRequest): S
+   session_id: string;
++  codexBudget?: string;
+ } {
+@@ -658,2 +690,3 @@ function toMillis(value: string | Date | null): number | null {
+ export interface McpAuthenticator {
++  isCodexCandidate(headers: HeaderBag): boolean;
+   authenticate(headers: HeaderBag, sessionId?: string): Promise<AuthenticatedTransportPrincipal>;
+@@ -668,2 +701,3 @@ class McpAuthenticatorIssuer implements McpAuthenticator {
+     private readonly deps: AuthenticatorDeps,
++    private readonly candidate = codexPolicy(),
+   ) {
+@@ -672,2 +706,6 @@ class McpAuthenticatorIssuer implements McpAuthenticator {
+
++  isCodexCandidate(headers: HeaderBag): boolean {
++    return this.candidate(headers) !== undefined;
++  }
++
+   private now(): Date {
+@@ -751,3 +789,10 @@ class McpAuthenticatorIssuer implements McpAuthenticator {
+
+-    return this.authenticateMcpToken(token, sessionId);
++    const principal = await this.authenticateMcpToken(token, sessionId);
++    const candidate = this.candidate(headers);
++    if (candidate && principal.authMethod === "mcp_token" && principal.credentialId === candidate.id &&
++        principal.workspaceId && principal.tenantIds.length === 1 && principal.scopes.length > 0 &&
++        principal.scopes.every(scope => scope === "memory:read" || scope === "memory:write")) {
++      codexBudgets.set(principal, candidate.budget);
++    }
++    return principal;
+   }
+@@ -830,2 +875,3 @@ async function createDefaultAuthenticator(
+   newSessionId: () => string,
++  candidate: ReturnType<typeof codexPolicy>,
+ ): Promise<McpAuthenticator> {
+@@ -860,3 +906,3 @@ async function createDefaultAuthenticator(
+     newSessionId,
+-  });
++  }, candidate);
+ }
+@@ -883,2 +929,3 @@ export async function createHttpAuthenticator(
+     newSessionId,
++    codexPolicy(env.ALLURA_CODEX_MCP_CREDENTIALS),
+   );
+diff --git a/src/mcp/canonical-http-gateway.ts b/src/mcp/canonical-http-gateway.ts
+index 5d2ff21..1989501 100644
+--- a/src/mcp/canonical-http-gateway.ts
++++ b/src/mcp/canonical-http-gateway.ts
+@@ -103,2 +103,3 @@ import {
+   createHttpAuthenticator,
++  isCodexMemoryPrincipal,
+   type McpAuthenticator,
+@@ -172,2 +173,3 @@ async function resolveRequestPrincipal(
+   protocolRequestId?: unknown,
++  deferredLimit = false,
+ ): Promise<AuthenticatedTransportPrincipal | null> {
+@@ -183,2 +185,3 @@ async function resolveRequestPrincipal(
+     );
++    if (deferredLimit && !isCodexMemoryPrincipal(principal) && !applyRateLimit(req, res)) return null;
+     return principal;
+@@ -198,2 +201,3 @@ async function resolveRequestPrincipal(
+     );
++    if (deferredLimit && !applyRateLimit(req, res)) return null;
+     res.writeHead(err.httpStatus, {
+@@ -1074,3 +1078,8 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
+   // Configurable via ALLURA_RATE_LIMIT_MAX, ALLURA_RATE_LIMIT_WINDOW_MS, ALLURA_RATE_LIMIT_ENABLED.
+-  if (!applyRateLimit(req, res)) {
++  // Defer only the exact configured bearer on the MCP transport. Even this
++  // candidate must pass live authentication and credential/scope binding.
++  const deferredLimit = (url.pathname === "/mcp" || url.pathname === "/mcp/") &&
++    ["POST", "GET", "DELETE"].includes(req.method ?? "") &&
++    await authenticatorPromise.then(auth => auth.isCodexCandidate(req.headers), () => false);
++  if (!deferredLimit && !applyRateLimit(req, res)) {
+     // 429 response already sent by rate limiter
+@@ -1103,3 +1112,3 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
+         : undefined;
+-    const principal = await resolveRequestPrincipal(req, res, "/mcp", protocolRequestId);
++    const principal = await resolveRequestPrincipal(req, res, "/mcp", protocolRequestId, deferredLimit);
+     if (!principal) {
+diff --git a/src/mcp/canonical-tools/budget-circuit.ts b/src/mcp/canonical-tools/budget-circuit.ts
+index b3a4386..a0b729a 100644
+--- a/src/mcp/canonical-tools/budget-circuit.ts
++++ b/src/mcp/canonical-tools/budget-circuit.ts
+@@ -73,3 +73,3 @@ const activeSessions = new Map<string, SessionId>()
+
+-export function ensureSession(groupId: string, agentId: string): SessionId | null {
++export function ensureSession(groupId: string, agentId: string, codexBudget?: string): SessionId | null {
+   const enforcer = getBudgetEnforcer()
+@@ -77,3 +77,3 @@ export function ensureSession(groupId: string, agentId: string): SessionId | nul
+
+-  const sessionKey = `${groupId}:${agentId}`
++  const sessionKey = JSON.stringify([groupId, agentId, codexBudget])
+   const existing = activeSessions.get(sessionKey)
+@@ -87,3 +87,3 @@ export function ensureSession(groupId: string, agentId: string): SessionId | nul
+   try {
+-    const sessionId = createSessionId(groupId, agentId, `mcp-${Date.now()}`)
++    const sessionId = createSessionId(groupId, agentId, codexBudget ? `dedicated-${codexBudget}` : `mcp-${Date.now()}`)
+     enforcer.startSession(sessionId)
+@@ -100,6 +100,7 @@ export async function checkBudget(
+   agentId: string,
+-  toolName: string
++  toolName: string,
++  codexBudget?: string
+ ): Promise<{ allowed: boolean; reason?: string; retryAfter?: number }> {
+   const enforcer = getBudgetEnforcer()
+-  const sessionId = ensureSession(groupId, agentId)
++  const sessionId = ensureSession(groupId, agentId, codexBudget)
+
+@@ -129,6 +130,7 @@ export function recordToolCall(
+   durationMs: number,
+-  success: boolean
++  success: boolean,
++  codexBudget?: string
+ ): void {
+   const enforcer = getBudgetEnforcer()
+-  const sessionId = ensureSession(groupId, agentId)
++  const sessionId = ensureSession(groupId, agentId, codexBudget)
+   if (!enforcer || !sessionId) return
+@@ -136,3 +138,8 @@ export function recordToolCall(
+   try {
+-    updateBudgetAfterCall(enforcer, sessionId, { toolName, durationMs, success })
++    if (codexBudget && toolName === "memory_add") {
++      // Preserve elapsed work. This path has no estimated token charge.
++      enforcer.updateBudget(sessionId, { timeMs: durationMs })
++    } else {
++      updateBudgetAfterCall(enforcer, sessionId, { toolName, durationMs, success })
++    }
+   } catch (error) {
+diff --git a/src/mcp/canonical-tools.ts b/src/mcp/canonical-tools.ts
+index c18b2ee..7ad8520 100644
+--- a/src/mcp/canonical-tools.ts
++++ b/src/mcp/canonical-tools.ts
+@@ -186,3 +186,3 @@ export async function memory_add(request: MemoryAddRequest): Promise<MemoryAddRe
+   // Budget pre-check: memory_add is write-intensive, enforce budget before proceeding
+-  const budgetResult = await checkBudget(groupId, agentId, "memory_add")
++  const budgetResult = await checkBudget(groupId, agentId, "memory_add", scope.codexBudget)
+   if (!budgetResult.allowed) {
+@@ -390,3 +390,3 @@ export async function memory_add(request: MemoryAddRequest): Promise<MemoryAddRe
+   } finally {
+-    recordToolCall(groupId, agentId, "memory_add", Date.now() - startTime, true)
++    recordToolCall(groupId, agentId, "memory_add", Date.now() - startTime, true, scope.codexBudget)
+   }
