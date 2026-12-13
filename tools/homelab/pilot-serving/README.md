@@ -43,3 +43,84 @@ This command creates a stopped container and prints its ID. The deployment opera
 `release.patch` adapts the versioned F2 operator layout. In a fresh operator working copy with the launcher's usual dependencies and checked release inputs, place `pilot_serving_mounts.py` and `session-policy.js` next to `release.py`, then apply the patch with `patch --batch --forward --fuzz=0 -p1 < /path/to/release.patch`. Check the complete diff before rehearsal. The patched `serve()` consumes the protected options for initial candidate startup, public activation and literal fallback. The archive requires a previously fenced original before rehearsal or cutover. It applies the policy only to its clone. Its pre-exposure recovery starts the original database, checks the fence with the dashboard stopped and only then starts the original services. A failed check leaves the dashboard offline. Apply the operator command separately to a restored original under closed ingress. The original release's backup, promotion and readiness checks still apply.
 
 For other candidate launchers, use the same helper on every serving path. With a new synthetic installation, verify authenticated TLS before and after a real identity transition, confirm that key writes, replacement and unlink fail as the serving process, then recreate the dashboard using the persisted journal.
+
+## Codex memory traffic on pilot 052
+
+The pilot source is separate from this launcher. In a clean private checkout of
+`747e54d519cc9215c7e8088e3c02ee75c3356e25`, check and apply the reviewed delta
+before qualifying a new image. Set `pilot_tools` to this directory's absolute path.
+
+```sh
+test "$(git rev-parse HEAD)" = 747e54d519cc9215c7e8088e3c02ee75c3356e25 &&
+  git apply --check "$pilot_tools/codex-memory.patch" &&
+  git apply "$pilot_tools/codex-memory.patch" &&
+  sh foundation/scripts/with-toolchain.sh bun test ./tests/local-identity.test.ts
+```
+
+Use the normal source, release, review and deployment checks for the resulting
+revision. The focused test uses synthetic persistence. Neither applying a patch
+nor passing a variable changes an existing image.
+
+On the protected launcher, supply `ALLURA_CODEX_MACHINE_CREDENTIALS` as a comma-separated
+list of private bindings from verified Codex enrollments. Each binding consists
+of the canonical lowercase v4 device UUID, a colon and the lowercase SHA-256 hex
+digest of the exact UTF-8 Authorization header value including the Bearer prefix
+without a newline. Never print headers, identifiers or digests. The fingerprint
+selects a separate verification queue, including for the first request.
+Use dedicated devices only. All clients sharing the same enrolled credential
+have the same identity. Never supply tokens, account names or workspace IDs.
+Omitting the variable gives no exemptions. Invalid entries prevent startup.
+Recreate the dashboard when this list changes, including after rotation or replacement.
+
+Only a configured fingerprint with the matching authenticated device ID
+returned for the requested group and workspace selects the exemption. Those devices have no per-minute allowance on MCP and
+capability reads. Other devices retain 60 requests per minute each, separate
+from interactive sessions. After 60 failed ordinary proofs per peer in one
+minute, only recognized ordinary proofs for that peer and scope can attempt fresh
+verification until reset. Dedicated credentials have separate failure protection
+for each requested scope. No saved proof grants access. Bounded queues and request deadlines
+still apply. Reconcile uncertain writes by their original operation key.
+
+Before cutover, exercise mixed calls beyond 120 and concurrent requests on the
+qualified isolated candidate, including an independent agent and login on the
+same peer. Verify a denied workspace and a revoked credential, then check the
+approved running image and scoped readback after deployment. For rollback,
+restore the prior qualified image using the protected launcher and existing
+session fence, with the variable omitted.
+
+The historical F2 `release.patch` does not supply the Codex list. Use the standalone
+protected launcher described above for this candidate.
+
+## Separate legacy HTTP gateway
+
+`legacy-memory.patch` targets the canonical HTTP gateway and auth/budget files of
+the private `845ddf3718b7` image only. Do not apply this patch to pilot 052.
+The legacy operator setting `ALLURA_CODEX_MCP_CREDENTIALS` accepts comma-separated
+pairs of a canonical lowercase credential row UUID, a colon and the lowercase
+SHA-256 hex digest of the canonical UTF-8 Authorization header value (the Bearer
+prefix, one space, and the token, without a newline). Provision it through private service
+configuration. Never print header values, credential IDs or digests. Select only
+dedicated, single-tenant, workspace-bound MCP token credentials with memory
+read/write scopes. Omit this setting for no exemptions. Rotate its bindings
+with credentials and restart through the legacy deployment process.
+
+Only a matching header on the MCP route can defer the IP check. Authentication
+still runs on every request. The ordinary IP check applies to failed or
+mismatched credentials. The handler binds an isolated budget to the verified
+write capability. It records duration and retains the other budget checks.
+Do not disable the global limiter or budget enforcement.
+
+Use a disposable copy of the legacy application's `src` tree, with no secrets or
+live environment. From the copy's root, run the following focused checks with
+Bun 1.3.14. The test mocks persistence, hash verification, session storage and
+external dependencies. It exercises the auth policy, limiter and budget adapter,
+and checks the gateway source wiring. Full gateway acceptance requires the
+complete reviewed legacy application and its integration suite.
+
+```sh
+git apply --check "$pilot_tools/legacy-memory.patch" &&
+  git apply "$pilot_tools/legacy-memory.patch" &&
+  cp "$pilot_tools/legacy-memory.test.ts" . &&
+  printf '%s\n' '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}' > tsconfig.json &&
+  bun test ./legacy-memory.test.ts
+```

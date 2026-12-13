@@ -132,7 +132,8 @@ def create_dashboard(state: Path, name: str, image: str, database_container: str
     # Pass individual names so the credential never enters the command line.
     for key in ("ALLURA_IDENTITY_DATABASE_URL",
                 "ALLURA_DASHBOARD_ORIGIN", "ALLURA_ACCESS_ISSUER",
-                "ALLURA_DASHBOARD_AUDIENCE", "ALLURA_LOCAL_MEANINGS"):
+                "ALLURA_DASHBOARD_AUDIENCE", "ALLURA_LOCAL_MEANINGS",
+                "ALLURA_CODEX_MACHINE_CREDENTIALS"):
         if key in os.environ:
             command.extend(["--env", key])
     command.extend(["--env", "ALLURA_LOCAL_APPROVED_SEARCH_MODE=" + search_mode,
