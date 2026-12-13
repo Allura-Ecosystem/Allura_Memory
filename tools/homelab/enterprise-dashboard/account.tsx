@@ -1,6 +1,6 @@
 // Inserted inside LocalAccount. Keep the original account forms in their owner.
 const scope=currentScope;
-const boundary=JSON.stringify([session?.installation,session?.self.loginName,session?.accountRevision,
+const boundary=JSON.stringify([sessionEpoch.current,session?.installation,session?.self.loginName,session?.accountRevision,
   session?.state,scope&&workspaceKey(scope),scope?.kind,scope?.capabilities]);
 // Hide a one-time proof on navigation. Keep the operation for status and
 // confirmation only while its authenticated workspace boundary is unchanged.
@@ -29,11 +29,23 @@ function clearPrivate(){
   setPage('account');
 }
 
+const ownerEpoch=sessionEpoch.current;
+function recheckAccess(){
+  if(ownerEpoch!==sessionEpoch.current){return;}
+  clearSession();
+  setNotice('Checking workspace access…');
+  const current=sessionEpoch.current;
+  void run(async()=>{
+    await refresh(true);
+    if(current===sessionEpoch.current){setNotice('Your workspace request was denied. Check your current permissions in Settings.');}
+  });
+}
+
 return <div ref={accountRoot}>
   <WorkspaceNavigation key={boundary} profile={profile} session={session} scope={scope} choices={choices}
     keyFor={workspaceKey} choose={key=>{clearPrivate();chooseWorkspace(key);}} busy={busy}
     signOut={()=>void run(()=>signOut())} transport={transport.current} claims={ownerClaim}
-    notice={notice} clearPrivate={clearPrivate}
+    notice={notice} clearPrivate={clearPrivate} recheckAccess={recheckAccess}
     account={<>{account}
       {profile.captureContract&&scope?.capabilities.includes('memory:read')&&<InspectCapture key={session.checkedAt+scope.workspaceId} scope={scope} transport={transport.current} busy={busy} run={run}/>}
     </>}

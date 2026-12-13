@@ -66,7 +66,16 @@ def compose_account(source, explorer):
  const currentScope=choices.find(s=>workspaceKey(s)===workspaceChoice)??(readable.length===1?readable[0]:undefined);
 """)
     source = once(source, "profile.workspaceAccess&&governance&&!settings?selectedManager:",
-                  "profile.workspaceSearch?selectedManager:")
+                  "profile.workspaceSearch?(selectedManager?.kind==='home'||profile.workspaceAccess?selectedManager:undefined):")
+    # Issuing needs a delegable action. Status and confirmation belong to the
+    # already-issued operation, independently of the new invitation form.
+    source = once(source, "const invitePanel=home&&<section>",
+                  """const canInvite=!profile.workspaceSearch||home&&capabilities.some(([key])=>!key.startsWith('workspace:')&&home.capabilities.includes(key));
+ const invitePanel=home&&<section>{canInvite&&<>""")
+    source = once(source, "</form>{showIssued&&invitation", "</form></>}{showIssued&&invitation")
+    source = once(source, "form.reset();void run(async()=>{await issueAccess(",
+                  """if(profile.workspaceSearch&&!chosen.length){setNotice('Choose at least one permission to issue this invitation.');return;}
+    form.reset();void run(async()=>{await issueAccess(""")
     # The workspace picker and sign-out action now belong to the shared shell.
     # Preserve the server-checked scope and permission details, including
     # capture-only scopes that are absent from the navigation picker.
@@ -114,6 +123,15 @@ def compose_explorer(memories):
                     """function restore(event:PopStateEvent){
    if(placeHistory&&event.state?.workspacePage!==owner){return;}""")
     memories = once(memories, "entries.clear();", "if(!placeHistory){entries.clear();}")
+    # Revalidate on nested Back/Forward. A missing note must not be reopened
+    # by Retry, but its originating search should remain available.
+    memories = once(memories, "closing.current=false;update(next);", "closing.current=false;setRefresh(n=>n+1);update(next);")
+    memories = once(memories, "onClick={()=>setLost('')}", """onClick={()=>{
+    const entry=history.state?.localMemoryEntry;
+    const failed=props.placeHistory?.get(entry);
+    if(failed){props.placeHistory?.set(entry,{...failed,selected:'',depth:0,opener:''});}
+    setLost('');
+  }}""")
     # The saved-note relationship map is distinct from the workspace graph.
     heading = '<h1>Memories</h1>\n   <div'
     memories = once(memories, heading, '{!initialView&&<h1>Memories</h1>}\n   <div')

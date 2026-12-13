@@ -33,12 +33,15 @@ async function scenario(width){
   const token=randomBytes(32).toString('base64url');
   const id=randomUUID(),proposal=randomUUID();
   let scopes=[blocked,studio],delay,gardenDelay,slowInvite,slowDevices,loginName='tester',mode=profile;
-  let logouts=0,submissions=0;
+  let logouts=0,submissions=0,sessionReads=0,missing=false,denial='',denyLate=false;
+  const second=randomUUID(),imported=randomUUID();
+  const denialResponse={status:403,json:{outcome:'denied'}};
+  const notFound={status:404,json:{outcome:'not_found'}};
   const eventId=randomUUID(),principal=randomUUID(),receiptId=randomUUID();
-  function pendingNote(item){
+  function pendingNote(item,noteId){
     return {
-      pending:{id,version:1,currentVersion:1,state:'pending'},
-      source:{eventId,summary:'Captured evidence:\nPlan\nRead this synthetic note.'},
+      pending:{id:noteId,version:1,currentVersion:1,state:'pending'},
+      source:{eventId,summary:noteId===second?'Captured evidence:\nAnother note\nDifferent synthetic evidence.':'Captured evidence:\nPlan\nRead this synthetic note.'},
       captureReceipt:JSON.stringify({accepted_at:new Date().toISOString(),digest:'0'.repeat(64),
         digest_version:'capture-v1',version:'capture-v1',event_id:eventId,receipt_id:receiptId,
         group_id:item.groupId,workspace_id:item.workspaceId,principal_id:principal,
@@ -63,7 +66,7 @@ async function scenario(width){
     }
     const json=value=>route.fulfill({json:value});
     if(path==='/auth/local/profile'){return json(mode);}
-    if(path==='/auth/local/session'){return json({contract,state:'ready',self:{displayName:'Alex Morgan',loginName},
+    if(path==='/auth/local/session'){sessionReads++;return json({contract,state:'ready',self:{displayName:'Alex Morgan',loginName},
       installation,checkedAt:new Date().toISOString(),displayContract,accountRevision:1,scopes,csrfToken:token,
       idleExpiresAt:new Date(Date.now()+600000).toISOString(),absoluteExpiresAt:new Date(Date.now()+3600000).toISOString()});}
     if(['/auth/local/enrollment','/auth/local/context'].includes(path)){
@@ -100,11 +103,19 @@ async function scenario(width){
     }
     if(!item||!item.capabilities.includes('memory:read')){errors.push('unexpected scope');return route.abort();}
     if(path==='/auth/local/pending/search'){
-      if(item===studio&&delay){await delay.promise;delay=undefined;}
+      if(item===studio&&delay){
+        await delay.promise;delay=undefined;
+        if(denyLate){denyLate=false;return route.fulfill(denialResponse);}
+      }
+      if(denial==='saved'){scopes=[blocked];return route.fulfill(denialResponse);}
       if(item===garden&&gardenDelay){await gardenDelay.promise;gardenDelay=undefined;}
-      return json({items:[{id,state:'pending',excerpt:item.label+' planning notes'}],more:false});
+      const alternate=url.searchParams.get('q')==='different';
+      return json({items:[{id:alternate?second:id,state:'pending',excerpt:item.label+(alternate?' alternate notes':' planning notes')}],more:false});
     }
-    if(path==='/auth/local/pending/'+id){return json(pendingNote(item));}
+    if(path==='/auth/local/pending/'+id||path==='/auth/local/pending/'+second){
+      if(missing){return route.fulfill(notFound);}
+      return json(pendingNote(item,path.split('/').at(-1)));
+    }
     if(path==='/auth/local/workspace/review/submit'&&item.capabilities.includes('proposal:write')){
       const payload=req.postDataJSON();
       if(req.method()!=='POST'||payload.proposalId!==id||payload.version!==1||req.headers()['x-allura-csrf']!==token){
@@ -113,7 +124,7 @@ async function scenario(width){
       submissions++;
       return json({outcome:'submitted',version:1,receiptId});
     }
-    if(path==='/auth/local/pending/relationships'){return json({nodes:[{id,title:item.label+' plan',state:'pending'}],edges:[],limited:false});}
+    if(path==='/auth/local/pending/relationships'){return json({nodes:[{id:url.searchParams.get('root'),title:item.label+' plan',state:'pending'}],edges:[],limited:false});}
     if(path==='/auth/local/workspace/review/queue'&&item.capabilities.includes('review:read')){
       return json({items:[{id:proposal,title:'Proposed change',version:1}],recentDecisions:[]});
     }
@@ -121,7 +132,12 @@ async function scenario(width){
       return json({id:proposal,version:1,state:'pending',eventId:randomUUID(),content:'Synthetic evidence',summary:'Synthetic summary'});
     }
     if(path==='/auth/local/workspace/history'&&mode.workspaceHistory){
-      return json({items:[],more:false});
+      if(denial==='imported'){return route.fulfill(denialResponse);}
+      if(url.searchParams.has('item')){
+        return json({id:imported,sourceKey:['a','b','source','d','e'],content:'Historical fixture detail',
+          more:false,createdAt:null,originalActor:null,originalUser:null});
+      }
+      return json({items:[{id:imported,excerpt:'Past fixture'}],more:false});
     }
     errors.push('unexpected '+path);
     return route.abort();
@@ -179,9 +195,31 @@ async function scenario(width){
       await page.waitForFunction(()=>document.querySelector('.ux-menu').getAttribute('aria-expanded')==='false');
       await page.setViewportSize({width,height:900});
     }
+    await page.evaluate(()=>{
+      window.sectionFocus=[];
+      document.addEventListener('focusin',event=>{
+        if(event.target.matches('main > h1')){window.sectionFocus.push(event.target.textContent);}
+      });
+    });
+    for(const [action,destination] of [['Browse knowledge','Knowledge'],['Explore graph','Graph'],
+      ['Check review queue','Review'],['Account settings','Settings']]){
+      await page.getByRole('button',{name:new RegExp('^'+action)}).click();
+      await heading(destination).waitFor();
+      assert.equal(await page.locator('#workspace-links [aria-current=page]').textContent(),destination);
+      assert.deepEqual(await page.evaluate(()=>window.sectionFocus.splice(0)),[destination]);
+      await button('Allura Home').click();await heading('Home').waitFor();
+      assert.deepEqual(await page.evaluate(()=>window.sectionFocus.splice(0)),['Home']);
+    }
     await visit('Knowledge');
     await page.getByText('Studio planning notes').waitFor();
     const search=page.getByRole('searchbox',{name:'Find a note'});
+    if(width<=960){
+      await menu.click();await search.fill('continue typing');
+      await page.setViewportSize({width:1024,height:900});
+      await page.waitForFunction(()=>document.querySelector('.ux-menu').getAttribute('aria-expanded')==='false');
+      assert.ok(await search.evaluate(el=>el===document.activeElement));
+      await page.setViewportSize({width,height:900});
+    }
     await search.fill('planning');
     await button('Search').click();
     await page.getByText('Studio planning notes').waitFor();
@@ -210,7 +248,43 @@ async function scenario(width){
     assert.equal(await search.inputValue(),'planning');
     assert.deepEqual(await page.evaluate(()=>history.state),selected);
     assert.equal(requests.filter(([path])=>path==='/auth/local/pending/'+id).length,2);
+    const noteText=page.getByText('Read this synthetic note.',{exact:true});
+    const opener=page.locator('[data-note="'+id+'"]');
+    async function restored(){
+      await noteText.waitFor({state:'detached'});
+      await opener.waitFor();
+      await page.waitForFunction(value=>document.activeElement?.dataset.note===value,id);
+      assert.equal(await search.inputValue(),'planning');
+    }
+    await page.goBack();await restored();
+    await page.goForward();await noteText.waitFor();
+    await button('Close note').click();await restored();
+    await page.goForward();await noteText.waitFor();
     await page.goForward();await heading('Graph').waitFor();
+    if(width===1440){
+      await visit('Knowledge');await search.fill('different');await button('Search').click();
+      await page.getByText('Studio alternate notes').click();
+      const alternate=page.getByText('Different synthetic evidence.',{exact:true});
+      await alternate.waitFor();
+      const reads=()=>requests.filter(([path])=>path==='/auth/local/pending/'+id).length;
+      const before=reads();
+      // Skip Graph, Knowledge, and the query entry to the previous visit's selection.
+      await page.evaluate(()=>history.go(-4));await noteText.waitFor();
+      assert.equal(await search.inputValue(),'planning');
+      assert.equal(reads(),before+1);
+      assert.deepEqual(await page.evaluate(()=>history.state),selected);
+      await page.evaluate(()=>history.go(4));await alternate.waitFor();
+      assert.equal(await search.inputValue(),'different');
+      missing=true;
+      await page.evaluate(()=>history.go(-4));await button('Retry').waitFor();
+      const failed=reads();
+      await button('Retry').click();await opener.waitFor();
+      assert.equal(await search.inputValue(),'planning');
+      assert.equal(reads(),failed);
+      missing=false;
+      console.log('PASS distinct Knowledge visits revalidate, missing note Retry retains search');
+    }
+    console.log('PASS',width,'Home actions, focus, nested Back, Forward and Close');
     await visit('Review');
     await button('Open review queue').click();await button('Proposed change').click();
     await page.getByText('Synthetic evidence').waitFor();await button('Approve note').waitFor();
@@ -231,6 +305,9 @@ async function scenario(width){
     await button('Issue invitation for these capabilities').waitFor();
     await fits('membership');
     await page.getByLabel('Intended recipient').fill('Test reader');
+    await button('Issue invitation for these capabilities').click();
+    await page.getByText('Choose at least one permission to issue this invitation.').waitFor();
+    assert.equal(invitations,0);
     await page.getByRole('checkbox',{name:'Read permitted knowledge'}).check();
     slowInvite=hold();
     const issueRequest=page.waitForRequest('**/auth/local/invitations');
@@ -310,6 +387,21 @@ async function scenario(width){
     gardenDelay.release();await page.getByText('Garden planning notes').waitFor();
     assert.equal(await page.getByText('Studio planning notes').count(),0);
     assert.equal(requests.filter(([path,target])=>path.endsWith('/relationships')&&target===key(studio)).length,0);
+    if(width===1440){
+      await picker.selectOption(key(studio));await heading('Home').waitFor();
+      const reads=sessionReads;
+      denyLate=true;delay=hold();
+      const late=page.waitForResponse(r=>r.url().includes('/pending/search?')&&r.url().includes(studio.workspaceId));
+      const oldRead=page.waitForRequest(r=>r.url().includes('/pending/search?')&&r.url().includes(studio.workspaceId));
+      await visit('Knowledge');await oldRead;
+      await picker.selectOption(key(garden));await heading('Home').waitFor();
+      await visit('Knowledge');await page.getByText('Garden planning notes').waitFor();
+      delay.release();await (await late).finished();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))));
+      assert.equal(sessionReads,reads);
+      assert.equal(await picker.inputValue(),key(garden));
+      await page.getByText('Garden planning notes').waitFor();
+    }
     await visit('Review');await page.getByText(/queue is unavailable/).waitFor();
     assert.equal(await button('Open review queue').count(),0);
     await visit('Settings');
@@ -326,8 +418,13 @@ async function scenario(width){
     scopes.push({...workspace('Other',['memory:read']),label:'Studio · Garden'},
       manager,{...workspace('Store',['memory:read']),label:'Office (management only)'});
     await reload();
-    const labels=await picker.locator('option').allTextContents();
-    assert.equal(new Set(labels).size,scopes.length+1);
+    const optionMap=()=>picker.evaluate(el=>Object.fromEntries(Array.from(el.options,o=>[o.value,o.textContent])));
+    const labels=await optionMap();
+    assert.equal(new Set(Object.values(labels)).size,scopes.length+1);
+    assert.ok(!Object.values(labels).includes('Studio · Garden'));
+    assert.ok(!Object.values(labels).includes('Office (management only)'));
+    scopes.reverse();await reload();
+    assert.deepEqual(await optionMap(),labels);
     scopes=[blocked];await reload();
     await page.getByText(/no workspace with read access/).waitFor();
     assert.equal(await picker.isDisabled(),true);
@@ -344,9 +441,46 @@ async function scenario(width){
       await picker.selectOption(key(manager));await heading('Home').waitFor();
       await visit('Knowledge');await page.getByText(/do not have read access/).waitFor();
       await visit('Settings');await button('Policies and roles').click();
-      await button('Issue invitation for these capabilities').waitFor();
+      await button('Refresh member list').waitFor();
+      assert.equal(await button('Issue invitation for these capabilities').count(),0);
       await button('Agent profiles').click();await page.getByText('No agents are enrolled in this workspace.').waitFor();
       assert.deepEqual(requests.map(([path])=>path),['/auth/local/workspace/members','/auth/local/workspace/agent-profiles']);
+
+      mode={...profile,workspaceAccess:undefined,workspaceHistory:undefined,workspaceReview:undefined,agentProfiles:undefined};
+      scopes=[studio];await reload();
+      await visit('Settings');await button('Policies and roles').click();
+      await page.getByText('Your access in Studio').waitFor();
+      assert.equal(await button('Issue invitation for these capabilities').count(),0);
+      scopes=[{...studio,kind:'home'}];await reload();
+      await visit('Settings');await button('Policies and roles').click();
+      await button('Issue invitation for these capabilities').waitFor();
+      assert.equal(invitations,1);
+      mode=profile;
+      for(const failedPanel of ['saved','imported']){
+        scopes=[studio];await reload();
+        await visit('Knowledge');await opener.waitFor();
+        await button('Imported memories').click();
+        await button('Past fixture').click();await page.getByText('Historical fixture detail').waitFor();
+        await opener.click();await noteText.waitFor();
+        const reads=sessionReads;
+        // Keep the same readable grant on the second pass. No prior search,
+        // content or action should return from the old visit's history.
+        const previousRequests=requests.length;
+        denial=failedPanel;
+        if(failedPanel==='saved'){await search.fill('test denial');await button('Search').click();}
+        else{await button('Back to results').click();}
+        await heading('Home').waitFor();
+        denial='';
+        assert.equal(sessionReads,reads+1);
+        assert.equal(await noteText.count(),0);
+        assert.equal(await page.getByText('Historical fixture detail').count(),0);
+        assert.equal(await button('Back to results').count(),0);
+        assert.equal(await button('Close note').count(),0);
+        if(failedPanel==='saved'){assert.equal(await picker.isDisabled(),true);}
+        await page.goBack();await heading('Home').waitFor();
+        assert.equal(requests.length,previousRequests+1);
+      }
+      console.log('PASS denial clears saved and imported panels, stale denial discarded, invitation capabilities respected');
 
       scopes=[workspace('Observer',['memory:read','review:read'])];await reload();
       await visit('Review');await button('Open review queue').click();await button('Proposed change').click();
@@ -366,12 +500,14 @@ async function scenario(width){
       await visit('Review');await button('Open review queue').waitFor();
       console.log('PASS manager-only, reviewer without approval, contributor submission, no-history graph and refreshed inspection');
     }
+    scopes=[{...studio,kind:'home'}];
     mode={contract,origin,mode:'identity-only',installationLabel:'Studio laptop',location:'laptop',displayContract};
     await page.reload();
     await heading('Your account and workspaces').waitFor();await button('Refresh current access').waitFor();
     assert.equal(await page.locator('.ux-shell').count(),0);
     assert.equal(await page.evaluate(()=>document.adoptedStyleSheets.length),0);
     await page.locator('.shell').waitFor();
+    await button('Issue invitation for these capabilities').waitFor();
     console.log('PASS',width,'pilot CSP, profile-scoped styles and original fallback shell');
     assert.deepEqual(errors,[]);
     console.log('PASS',width,'unresolved/empty scopes, delayed read, read-only restrictions, preferences, sign-out and account-only profile');

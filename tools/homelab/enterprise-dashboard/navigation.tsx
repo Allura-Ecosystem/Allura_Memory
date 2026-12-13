@@ -31,10 +31,49 @@ type WorkspaceProps = {
   claims:ReactNode;
   notice:string;
   clearPrivate:()=>void;
+  recheckAccess:()=>void;
 };
 
+type ReadTransport=Pick<LocalAccountTransport,'searchWorkspace'|'relationships'|'readPending'|'historicalNotes'|'historicalNote'|'review'>;
+
+function WorkspaceReader({profile,scope,section,transport,places,recheckAccess}:
+  Pick<WorkspaceProps,'profile'|'transport'|'recheckAccess'>&{
+    scope:LocalScope;section:Destination;places:ReturnType<typeof SavedNotes.createHistory>;
+  }){
+  // Both panels share this visit. Only a denial in the mounted visit can
+  // invalidate the workspace. Successful reads and mutations stay upstream.
+  const generation=useRef(0);
+  useLayoutEffect(()=>()=>{generation.current++;},[]);
+  const [reads]=useState<ReadTransport>(():ReadTransport=>{
+    async function guard<T,>(pending:Promise<T>){
+      const started=generation.current;
+      try{return await pending;}
+      catch(error){
+        if(started===generation.current&&error instanceof LocalAccountError&&['denied','unauthorized','stale'].includes(error.outcome)){
+          generation.current++;
+          places.clear();
+          recheckAccess();
+        }
+        throw error;
+      }
+    }
+    return {
+      searchWorkspace:(...args)=>guard(transport.searchWorkspace(...args)),
+      relationships:(...args)=>guard(transport.relationships(...args)),
+      readPending:(...args)=>guard(transport.readPending(...args)),
+      historicalNotes:(...args)=>guard(transport.historicalNotes(...args)),
+      historicalNote:(...args)=>guard(transport.historicalNote(...args)),
+      review:transport.review.bind(transport),
+    };
+  });
+  return <><SavedNotes.LocalMemories placeHistory={places} scope={scope} transport={reads} initialView={section==='Graph'?'graph':'cards'}
+    reviewActions={profile.workspaceReview&&scope.kind!=='personal'?scope.capabilities.filter(action=>action==='proposal:write'):undefined}/>
+    {section==='Knowledge'&&profile.workspaceHistory&&<LocalHistory scope={scope} transport={reads}/>}</>;
+}
+
 function WorkspaceNavigation({profile,session,scope,choices,keyFor,choose,busy,signOut,
-  transport,account,access,profiles,claims,notice,clearPrivate}:WorkspaceProps){
+  transport,account,access,profiles,claims,notice,clearPrivate,recheckAccess}:WorkspaceProps){
+  const [visit,setVisit]=useState(()=>crypto.randomUUID());
   const [section,setSection]=useState<Destination>('Home');
   const [panel,setPanel]=useState<'Account'|'Policies and roles'|'Agent profiles'>('Account');
   const [expanded,setExpanded]=useState(false);
@@ -53,12 +92,13 @@ function WorkspaceNavigation({profile,session,scope,choices,keyFor,choose,busy,s
   const deferred=useRef<Destination|null>(null);
   function show(next:Destination){
     setExpanded(false);
+    const entry=history.state?.workspacePage;
+    if(pages.current.has(entry)){setVisit(entry);}
     if(section!==next){
       clearPrivate();
       setSection(next);
       setPanel('Account');
-    }
-    heading.current?.focus();
+    }else if(visit===entry){heading.current?.focus();}
   }
   function go(next:Destination){
     if(busy){return;}
@@ -70,15 +110,14 @@ function WorkspaceNavigation({profile,session,scope,choices,keyFor,choose,busy,s
     show(next);
   }
   useLayoutEffect(()=>{
-    const entry=crypto.randomUUID();
-    pages.current.set(entry,'Home');
-    history.replaceState({workspacePage:entry},'');
+    pages.current.set(visit,'Home');
+    history.replaceState({workspacePage:visit},'');
   },[]);
   useEffect(()=>{
     function back(event:PopStateEvent){
       const next=pages.current.get(event.state?.workspacePage)??'Home';
       deferred.current=busy?next:null;
-      if(!busy && next!==section){show(next);}
+      if(!busy && (next!==section||event.state?.workspacePage!==visit)){show(next);}
     }
     if(!busy && deferred.current){
       const next=deferred.current;
@@ -90,16 +129,17 @@ function WorkspaceNavigation({profile,session,scope,choices,keyFor,choose,busy,s
       if(next!==section && revealed){
         const entry=crypto.randomUUID();
         pages.current.set(entry,section);
+        setVisit(entry);
         history.pushState({workspacePage:entry},'');
       }else if(next!==section){show(next);}
     }
     window.addEventListener('popstate',back);
     return ()=>window.removeEventListener('popstate',back);
   });
+  useLayoutEffect(()=>{heading.current?.focus();},[section]);
   useLayoutEffect(()=>{
     if(expanded){links.current?.querySelector<HTMLButtonElement>('[aria-current]')?.focus();}
-    else{heading.current?.focus({preventScroll:true});}
-  },[section,expanded]);
+  },[expanded]);
   useEffect(()=>{
     const desktop=window.matchMedia('(min-width: 961px)');
     const resize=()=>{if(desktop.matches){setExpanded(false);}};
@@ -108,16 +148,22 @@ function WorkspaceNavigation({profile,session,scope,choices,keyFor,choose,busy,s
   },[]);
 
   const placeholder=choices.length?'Choose a workspace':'No readable workspace';
-  const used=new Set([placeholder]);
-  const options=choices.map(item=>{
+  const labels=choices.map(item=>{
     const peers=choices.filter(other=>other.label===item.label);
     const tenant=item.display?.tenantLabel??item.groupId;
     const suffix=item.capabilities.includes('memory:read')?'':' (management only)';
-    const base=(item.label+(peers.length>1?' · '+tenant:'')+suffix).trim().replace(/\s+/g,' ');
+    return (item.label+(peers.length>1?' · '+tenant:'')+suffix).trim().replace(/\s+/g,' ');
+  });
+  // Reserve even literal labels that happen to look like generated ones.
+  // Qualify every collision with its own immutable key, regardless of order.
+  const reserved=new Set([placeholder,...labels]);
+  const options=choices.map((item,index)=>{
+    const base=labels[index]!;
     let name=base;
-    if(used.has(name)){name=base+' · '+keyFor(item);}
-    while(used.has(name)){name+=' ·';}
-    used.add(name);
+    if(base===placeholder||labels.indexOf(base)!==labels.lastIndexOf(base)){
+      name=base+' · '+keyFor(item);
+      while(reserved.has(name)){name+=' ·';}
+    }
     return <option key={keyFor(item)} value={keyFor(item)}>{name}</option>;
   });
 
@@ -169,9 +215,8 @@ function WorkspaceNavigation({profile,session,scope,choices,keyFor,choose,busy,s
         <WorkspaceKnowledge scope={scope} transport={transport}>{null}</WorkspaceKnowledge>
       </div>;
     }
-    return <><SavedNotes.LocalMemories key={section} placeHistory={places.current} scope={scope} transport={transport} initialView={section==='Graph'?'graph':'cards'}
-      reviewActions={profile.workspaceReview&&scope.kind!=='personal'?scope.capabilities.filter(action=>action==='proposal:write'):undefined}/>
-      {section==='Knowledge'&&profile.workspaceHistory&&<LocalHistory scope={scope} transport={transport}/>}</>;
+    return <WorkspaceReader key={visit} scope={scope} profile={profile} section={section}
+      places={places.current} transport={transport} recheckAccess={recheckAccess}/>;
   }
 
   return <div className="ux-shell">
