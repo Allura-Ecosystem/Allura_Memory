@@ -8,18 +8,18 @@ const end = source.indexOf("const [roles] =", start);
 if (start < 0 || end <= start) throw new Error("missing migration guard");
 const gate = source.slice(start, end);
 
-function check(version, changed = false) {
+function check(version, changed = 0) {
   const result = Bun.spawnSync([process.execPath, "run", "-"], {
     stdin: Buffer.from(`
       import assert from "node:assert/strict";
       const requireState = assert.ok;
       const make = count => Array.from({length: count}, (_, i) => ({version: i+1, digest: "v"+(i+1)}));
       const before = {migrations: make(${version})};
-      if (${changed}) before.migrations.at(-1).digest = "changed";
+      if (${changed}) before.migrations[${changed}-1].digest = "changed";
       function readMigrationManifest(...flags) {
-        // The image adds 050 and 051 together, followed by the optional grants migration.
-        const [semantic, grants] = flags.slice(14);
-        return make(35 + flags.slice(0, 14).filter(Boolean).length + (semantic ? 2 : 0) + (grants ? 1 : 0));
+        // The image adds 050 and 051 together, followed by optional grants and device lifetime migrations.
+        const [semantic, grants, lifetime] = flags.slice(14);
+        return make(35 + flags.slice(0, 14).filter(Boolean).length + (semantic ? 2 : 0) + (grants ? 1 : 0) + (lifetime ? 1 : 0));
       }
       ${gate}
     `),
@@ -28,10 +28,11 @@ function check(version, changed = false) {
 }
 
 test("session policy accepts supported pilot manifests", () => {
-  for (const version of [44, 45, 46, 47, 48, 49, 51, 52]) expect(check(version)).toBe(0);
+  for (const version of [44, 45, 46, 47, 48, 49, 51, 52, 53]) expect(check(version)).toBe(0);
 });
 
 test("session policy rejects incomplete, unknown and altered manifests", () => {
-  for (const version of [43, 50, 53]) expect(check(version)).toBe(1);
-  for (const version of [51, 52]) expect(check(version, true)).toBe(1);
+  for (const version of [43, 50, 54]) expect(check(version)).toBe(1);
+  for (const version of [51, 52, 53]) expect(check(version, version)).toBe(1);
+  expect(check(53, 52)).toBe(1);
 });
