@@ -1,0 +1,264 @@
+"""Offline tests. All identities, connectors, records and clocks are synthetic."""
+import hashlib
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import allura_actions as app
+
+
+def uid():
+    return str(uuid4())
+
+
+class Actions(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "routes.json"
+        self.machine = uid()
+        self.row = dict(label="Rain Garden", aliases=["garden", "rain-garden"], group="example",
+                        workspace=uid(), device_sha256=hashlib.sha256(self.machine.encode()).hexdigest())
+        self.other = dict(self.row, label="Other", aliases=[], group="other", workspace=uid())
+        self.config = dict(origin="https://workspace.invalid", projects=[self.row, self.other])
+        self.cap = dict(contract="allura-local-machine-v1", audience="allura-local-machine-v1",
+                        kind="device", machineId=self.machine, groupId=self.row["group"],
+                        workspaceId=self.row["workspace"], resource="https://workspace.invalid",
+                        expiresAt="2099-04-03T00:00:00.000Z", ceiling=["memory:read", "memory:capture"])
+        self.tools = ["memory_get", "memory_add", "memory_search"]
+        self.items = []
+        self.calls = []
+        self.proposal = dict(id=uid(), state="pending", version=1, currentVersion=1)
+        self.args = dict(project="garden", content="💧\n" + "rain " * 500,
+                         operation_key="rain:2026.v1", source="fixture:🌽")
+        preimage = ["capture-v1", "memory_add", self.row["group"], self.row["workspace"],
+                    self.machine, self.args["content"], "conversation", None, {"source": self.args["source"]}]
+        digest = hashlib.sha256(json.dumps(preimage, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+        self.receipt = dict(group_id=self.row["group"], workspace_id=self.row["workspace"],
+                            principal_id=self.machine, version="capture-v1", digest_version="capture-v1",
+                            event_id=uid(), receipt_id=uid(), digest=digest, persistence="succeeded",
+                            promotion="not_requested")
+        self.source = dict(eventId=self.receipt["event_id"], summary="Captured evidence:\n" + self.args["content"][:1490])
+        self.fail = None
+        self.write_config()
+        # Never invoke a real enrollment, including on a test failure.
+        self.start = self.enterContext(patch.object(app.subprocess, "Popen"))
+        self.enterContext(patch.object(app.Session, "rpc", side_effect=self.rpc))
+
+    def write_config(self):
+        self.path.write_text(json.dumps(self.config))
+        self.path.chmod(0o600)
+
+    def rpc(self, method, params, **kw):
+        if method == "initialize":
+            return dict(serverInfo=dict(name="allura-local-machine"), protocolVersion=app.PROTOCOL)
+        if method == "notifications/initialized":
+            return None
+        if method == "resources/read":
+            return dict(contents=[dict(uri=app.IDENTITY, text=json.dumps(self.cap))])
+        if method == "tools/list":
+            return dict(tools=[dict(name=name) for name in self.tools])
+        self.assertEqual(method, "tools/call")
+        name = params["name"]
+        self.calls.append(name)
+        if self.fail == name:
+            raise RuntimeError("sensitive server error")
+        if name == "memory_search":
+            data = dict(groupId=self.row["group"], workspaceId=self.row["workspace"], items=self.items)
+        else:
+            data = dict(pending=self.proposal.copy(), captureReceipt=json.dumps(self.receipt))
+            if name == "memory_get":
+                data["source"] = self.source
+        return dict(structuredContent=dict(contract="allura-consumer-v2", data=data),
+                    _meta=dict(eligible=5, indexed=2))
+
+    def ask(self, **args):
+        return app.execute(self.path, app.ASK, dict(query="Next steps", **args))
+
+    def save(self, **changes):
+        return app.execute(self.path, app.SAVE, dict(self.args, **changes))
+
+    def check(self):
+        return app.execute(self.path, app.CHECK, dict(id=self.proposal["id"], project="Garden"))
+
+    def test_menu_and_notification_cannot_write(self):
+        stream = io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+                            b'{"jsonrpc":"2.0","method":"tools/call","params":{"name":"save_for_review"}}\n')
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(app.serve(self.path, stream), 0)
+        self.assertEqual([t["name"] for t in json.loads(output.getvalue())["result"]["tools"]],
+                         ["ask_allura", "save_for_review", "check_saved_item"])
+        self.start.assert_not_called()
+
+    def test_alias_and_active_project(self):
+        self.assertEqual(self.ask()["error"], "project_required")
+        self.config.update(active="Rain Garden")
+        self.write_config()
+        self.assertEqual(self.ask()["status"], "no_approved_match")
+        self.assertEqual(self.ask(project="  RAIN- Garden  ")["project"], "Rain Garden")
+        self.assertEqual(self.ask(project="no match")["error"], "project_unavailable")
+        self.assertEqual(self.start.call_count, 2)
+        self.assertEqual(self.start.call_args.args[0][1:], ["mcp", "Laptop", self.row["workspace"]])
+        self.other["aliases"] = ["GARDEN"]
+        self.write_config()
+        self.assertEqual(self.ask(project="garden")["error"], "ambiguous_project")
+
+    def test_origin_is_pinned_and_never_changes_launcher(self):
+        self.config["origin"] = "http://workspace.invalid"
+        self.write_config()
+        self.assertEqual(self.check()["error"], "invalid_origin")
+        self.start.assert_not_called()
+        self.config["origin"] = "https://other.invalid"
+        self.write_config()
+        self.assertEqual(self.check()["error"], "identity_mismatch")
+        self.assertEqual(self.calls, [])
+
+    def test_private_config_and_profile(self):
+        self.path.chmod(0o644)
+        self.assertEqual(self.save()["error"], "private_configuration_required")
+        self.write_config()
+        with patch.dict(app.os.environ, HERMES_PROFILE="someone"):
+            self.assertEqual(self.check()["error"], "wrong_profile")
+        self.start.assert_not_called()
+
+    def test_wire_size_includes_envelope_and_ascii_escaping(self):
+        for text in ("A" * 8192, "💧" * 700):
+            self.assertEqual(self.save(content=text)["error"], "invalid_size")
+        self.assertFalse((self.path.parent / "receipts").exists())
+        self.start.assert_not_called()
+
+    def test_invalid_arguments_never_launch(self):
+        for changes in (dict(operation_key=""), dict(content=" "), dict(approved=True),
+                        dict(source="\0"), dict(workspace_id=uid())):
+            self.assertIn("error", self.save(**changes))
+        self.assertIn("error", self.ask(project="garden", limit=True))
+        self.assertIn("error", self.ask(project="garden", include_history=1))
+        self.start.assert_not_called()
+
+    def test_live_scope_and_permissions_on_every_action(self):
+        self.assertEqual(self.ask(project="other")["error"], "identity_mismatch")
+        for key in ("machineId", "workspaceId", "groupId", "audience", "resource"):
+            with patch.dict(self.cap, {key: uid()}):
+                self.assertEqual(self.save()["error"], "identity_mismatch")
+        with patch.dict(self.cap, ceiling=["memory:read"]):
+            self.assertEqual(self.save()["error"], "permission_denied")
+        self.tools.remove("memory_get")
+        self.assertEqual(self.save()["error"], "action_unavailable")
+        self.row["actions"] = ["ask_allura"]
+        self.write_config()
+        self.assertEqual(self.check()["error"], "action_unavailable")
+        self.assertEqual(self.calls, [])
+
+    def test_lifetime_requires_explicit_server_and_local_match(self):
+        self.cap["expiresAt"] = "until-revoked"
+        self.assertEqual(self.check()["error"], "unexpected_lifetime")
+        self.row["persistent"] = True
+        self.write_config()
+        self.assertEqual(self.check()["state"], "pending")
+        for expiry in (None, "", "1999-01-01T00:00:00.000Z", "2099-01-01T00:00:00.000+01:00", "forever"):
+            self.cap["expiresAt"] = expiry
+            self.assertIn("error", self.check())
+        self.assertEqual(self.calls, ["memory_get"])
+
+    def test_ask_distinguishes_no_match_failure_and_history(self):
+        self.assertEqual(self.ask(project="garden")["history"], "off")
+        result = self.ask(project="garden", include_history=True)
+        self.assertEqual(result["history"], "unavailable")
+        self.assertEqual(result["index_coverage"], "partial")
+        self.items.append(dict(id=uid(), knowledgeId=uid(), state="approved", excerpt="Approved."))
+        self.assertEqual(self.ask(project="garden")["status"], "approved_matches")
+        self.items[0]["state"] = "pending"
+        self.assertIn("error", self.ask(project="garden"))
+        self.fail = "memory_search"
+        self.assertEqual(self.ask(project="garden"), dict(project="Rain Garden", error="verification_failed"))
+
+    def test_replay_uses_current_status_without_rewriting(self):
+        self.assertEqual(self.save()["state"], "pending")
+        self.proposal.update(state="approved", currentVersion=2)
+        self.assertEqual(self.save()["state"], "approved")
+        self.assertEqual(self.save(source="different")["error"], "operation_key_conflict")
+        current = self.check()
+        self.assertEqual(current["review_version"], 2)
+        self.assertNotIn("original_excerpt", current)
+        self.assertEqual(self.calls, ["memory_add", "memory_get", "memory_get", "memory_get"])
+        for path in (self.path.parent / "receipts").iterdir():
+            self.assertNotIn("rain", path.read_text())
+            self.assertNotIn("fixture", path.read_text())
+
+    def test_unknown_delivery_is_bound_to_payload(self):
+        self.fail = "memory_add"
+        self.assertEqual(self.save()["error"], "save_unverified")
+        self.assertEqual(self.save(content="changed")["error"], "operation_key_conflict")
+        self.fail = None
+        self.assertEqual(self.save()["state"], "pending")
+        self.assertEqual(self.calls, ["memory_add", "memory_add", "memory_get"])
+
+    def test_unknown_readback_keeps_id(self):
+        self.fail = "memory_get"
+        result = self.save()
+        self.assertEqual(result["error"], "readback_unverified")
+        self.assertEqual(result["id"], self.proposal["id"])
+        self.fail = None
+        self.assertEqual(self.save()["state"], "pending")
+        self.assertEqual(self.calls, ["memory_add", "memory_get", "memory_get"])
+
+    def test_receipt_digest_and_original_source(self):
+        for field in ("digest", "group_id", "workspace_id", "principal_id"):
+            with patch.dict(self.receipt, {field: "a" * 64}):
+                self.assertEqual(self.save()["error"], "save_unverified")
+        with patch.dict(self.source, eventId=uid()):
+            self.assertEqual(self.save()["error"], "readback_unverified")
+        with patch.dict(self.source, summary="Captured evidence:\nwrong"):
+            self.assertEqual(self.save()["error"], "readback_unverified")
+        self.assertEqual(self.save()["state"], "pending")
+
+
+class Stdio(unittest.TestCase):
+    def test_fixed_launcher_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            machine, workspace = uid(), uid()
+            script = home / ".local/bin/allura-project"
+            script.parent.mkdir(parents=True)
+            script.write_text('''#!/usr/bin/python3 -I
+import sys,json
+assert sys.argv[1:3] == ["mcp", "Laptop"]
+for line in sys.stdin:
+    req=json.loads(line)
+    if "id" not in req:
+        continue
+    method=req["method"]
+    if method=="initialize":
+        result=dict(serverInfo={"name":"allura-local-machine"},protocolVersion=req["params"]["protocolVersion"])
+    elif method=="resources/read":
+        cap=dict(contract="allura-local-machine-v1",audience="allura-local-machine-v1",
+            resource="https://workspace.invalid",machineId="MACHINE",kind="device",groupId="test",
+            workspaceId=sys.argv[3],expiresAt="2099-09-09T00:00:00.000Z",ceiling=["memory:read"])
+        result=dict(contents=[dict(uri=req["params"]["uri"],text=json.dumps(cap))])
+    elif method=="tools/list":
+        result=dict(tools=[dict(name="memory_search")])
+    else:
+        assert req["params"]["name"]=="memory_search"
+        result=dict(structuredContent=dict(contract="allura-consumer-v2",
+            data=dict(items=[],groupId="test",workspaceId=sys.argv[3])))
+    print(json.dumps(dict(jsonrpc="2.0",id=req["id"],result=result)),flush=True)
+'''.replace("MACHINE", machine))
+            script.chmod(0o700)
+            path = home / "routes.json"
+            path.write_bytes(app.encode(dict(origin="https://workspace.invalid", active="Test", projects=[dict(label="Test", group="test",
+                                  workspace=workspace, device_sha256=app.sha(machine.encode()))])))
+            path.chmod(0o600)
+            with patch.object(app, "HOME", home), patch.dict(app.os.environ, CODEX_HOME=str(home / ".codex")):
+                result = app.execute(path, app.ASK, {"query": "rain"})
+            self.assertEqual(result["status"], "no_approved_match")
+
+
+if __name__ == "__main__":
+    unittest.main()

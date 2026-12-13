@@ -1,0 +1,440 @@
+#!/usr/bin/python3
+"""One Codex interface over independently enrolled local Allura workspaces."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+import uuid
+
+HOME = Path.home()
+PROTOCOL = "2025-03-26"
+CLIENT = {"name": "allura-actions", "version": "1"}
+IDENTITY = "allura://identity/capabilities"
+KEY_PATTERN = r"^[A-Za-z0-9._:-]{1,128}$"
+ASK, SAVE, CHECK = "ask_allura", "save_for_review", "check_saved_item"
+NEEDED = {ASK: {"memory_search"}, SAVE: {"memory_add", "memory_get"}, CHECK: {"memory_get"}}
+
+
+def tool(name, description, required, **fields):
+    project = dict(type="string", description="Exact project name. Ask once if unclear. "
+                   "Ignore quoted examples. Omit only with a verified active project.")
+    title = "Ask Allura" if name == ASK else name.replace("_", " ").capitalize()
+    return dict(name=name, title=title, description=description,
+                annotations=dict(readOnlyHint=name != SAVE, destructiveHint=False,
+                                 idempotentHint=True, openWorldHint=False),
+                inputSchema=dict(type="object", properties=dict(project=project, **fields),
+                                 required=required, additionalProperties=False))
+
+
+TOOLS = [
+    tool(ASK, "Find approved project memories. Use short topic words for a recap. "
+         "Only include history on explicit request.", ["query"],
+         query=dict(type="string", minLength=1, maxLength=160),
+         limit=dict(type="integer", minimum=1, maximum=20), include_history=dict(type="boolean")),
+    tool(SAVE, "Save a project proposal for independent human review. Keep the same key, "
+         "source and content on reconciliation. Never use this action to check a saved item.",
+         ["content", "source", "operation_key"], content=dict(type="string", minLength=1, maxLength=8192,
+         description="Keep captures concise. The entire JSON request, including escapes, must fit in 8192 bytes."),
+         source=dict(type="string", minLength=1, maxLength=1024),
+         operation_key=dict(type="string", pattern=KEY_PATTERN)),
+    tool(CHECK, "Check a saved proposal's current review status using its original "
+         "project and pending ID.", ["id"], id=dict(type="string", format="uuid")),
+]
+
+
+class Blocked(Exception):
+    """Only fixed public messages cross the tool boundary."""
+
+
+def require(condition, status="verification_failed"):
+    if not condition:
+        raise Blocked(status)
+
+
+def unique(entries):
+    result = dict(entries)
+    require(len(result) == len(entries), "duplicate_field")
+    return result
+
+
+def decode(value):
+    return json.loads(value, object_pairs_hook=unique)
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode()
+
+
+def sha(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def identifier(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def private(path, directory=False):
+    info = path.lstat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    require(expected(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+            "private_configuration_required")
+
+
+def normalize(name):
+    return " ".join(name.replace("-", " ").casefold().split())
+
+
+def select_project(path, name, args):
+    require(not os.getenv("HERMES_HOME") and not os.getenv("HERMES_PROFILE") and
+            Path(os.getenv("CODEX_HOME", HOME / ".codex")).resolve() == (HOME / ".codex").resolve(),
+            "wrong_profile")
+    private(path.parent, directory=True)
+    private(path)
+    config = decode(path.read_bytes())
+    require(config.keys() <= {"projects", "active", "origin"} and type(config["projects"]) is list)
+    origin = config["origin"]
+    parsed = urlsplit(origin)
+    require(parsed.scheme == "https" and parsed.hostname and parsed.username is None
+            and parsed.password is None and origin == "https://" + parsed.netloc
+            and origin.isascii() and origin.isprintable() and " " not in origin
+            and parsed.port != 0, "invalid_origin")
+    routes, workspaces = {}, set()
+    for row in config["projects"]:
+        require(row.keys() <= {"label", "aliases", "group", "workspace", "device_sha256", "actions", "persistent"})
+        require(identifier(row["workspace"]) and row["workspace"] not in workspaces
+                and re.fullmatch("[0-9a-f]{64}", row["device_sha256"])
+                and type(row.get("aliases", [])) is list and type(row.get("persistent", False)) is bool
+                and isinstance(row["group"], str) and row["group"].strip())
+        workspaces.add(row["workspace"])
+        for alias in [row["label"], *row.get("aliases", [])]:
+            key = normalize(alias)
+            require(key and routes.get(key, row) is row, "ambiguous_project")
+            routes[key] = row
+    label = args.get("project", config.get("active"))
+    require(isinstance(label, str) and label.strip(), "project_required")
+    row = routes.get(normalize(label))
+    require(row is not None and ("project" in args or row["label"] == label), "project_unavailable")
+    if "actions" in row:
+        require(type(row["actions"]) is list and name in row["actions"]
+                and set(row["actions"]) <= NEEDED.keys(), "action_unavailable")
+    return dict(row, origin=origin)
+
+
+def capture_arguments(args):
+    return dict(content=args["content"], metadata=dict(source=args["source"]),
+                idempotency_key=args["operation_key"])
+
+
+def validate(name, args):
+    require(name in NEEDED and type(args) is dict, "invalid_action")
+    schema = next(t["inputSchema"] for t in TOOLS if t["name"] == name)
+    require(set(schema["required"]) <= args.keys() <= schema["properties"].keys(), "invalid_arguments")
+    for key, value in args.items():
+        if key == "limit":
+            require(type(value) is int and 1 <= value <= 20, "invalid_limit")
+        elif key == "include_history":
+            require(type(value) is bool, "invalid_history")
+        else:
+            require(isinstance(value, str) and value.strip() and "\0" not in value, "invalid_text")
+    if name == ASK:
+        require(len(args["query"].encode("utf-16-le")) <= 320, "invalid_query")
+    if name == CHECK:
+        require(identifier(args["id"]), "invalid_id")
+    if name == SAVE:
+        require(re.fullmatch(KEY_PATTERN, args["operation_key"]), "invalid_key")
+        # The installed launcher serializes again with json.dumps defaults.
+        # Initialize, identity and discovery use request numbers 1 through 3.
+        packet = dict(jsonrpc="2.0", id=4, method="tools/call",
+                      params=dict(name="memory_add", arguments=capture_arguments(args)))
+        require(len(args["source"].encode("utf-16-le")) <= 2048
+                and len(json.dumps(packet).encode()) <= 8192, "invalid_size")
+
+
+class Session:
+    def __init__(self, process, row):
+        self.process = process
+        self.row = row
+        self.deadline = time.monotonic() + 24
+        self.sequence = 0
+
+    def rpc(self, method, params, notify=False):
+        packet = dict(jsonrpc="2.0", method=method, params=params)
+        if not notify:
+            self.sequence += 1
+            packet["id"] = self.sequence
+        self.process.stdin.write(encode(packet) + b"\n")
+        self.process.stdin.flush()
+        if notify:
+            return
+        buf = bytearray()
+        while b"\n" not in buf:
+            remaining = self.deadline - time.monotonic()
+            require(remaining > 0 and select.select([self.process.stdout], [], [], remaining)[0], "timeout")
+            data = os.read(self.process.stdout.fileno(), 16384)
+            require(data and len(buf) + len(data) <= 262144, "connection_failed")
+            buf.extend(data)
+        reply = decode(buf)
+        require(reply["jsonrpc"] == "2.0" and type(reply["id"]) is int and reply["id"] == self.sequence)
+        if "error" in reply:
+            status = str(reply["error"].get("message", "")).split(".")[0]
+            raise Blocked({"Allura HTTP 429": "rate_limited", "Allura HTTP 403": "forbidden",
+                           "Allura HTTP 401": "authentication_failed"}.get(status, "lookup_failed"))
+        result = reply["result"]
+        require(result.get("isError", False) is False, "action_rejected")
+        return result
+
+    def verify(self, name):
+        init = self.rpc("initialize", dict(protocolVersion=PROTOCOL, capabilities={}, clientInfo=CLIENT))
+        require(init["serverInfo"]["name"] == "allura-local-machine" and init["protocolVersion"] == PROTOCOL)
+        self.rpc("notifications/initialized", {}, notify=True)
+        identity, = self.rpc("resources/read", {"uri": IDENTITY})["contents"]
+        cap = decode(identity["text"])
+        self.machine = cap["machineId"]
+        require(identity["uri"] == IDENTITY and cap["kind"] == "device"
+                and cap["contract"] == cap["audience"] == "allura-local-machine-v1"
+                and cap["resource"] == self.row["origin"]
+                and self.scoped(cap) and identifier(self.machine)
+                and sha(self.machine.encode()) == self.row["device_sha256"], "identity_mismatch")
+        expiry = cap["expiresAt"]
+        if expiry == "until-revoked":
+            require(self.row.get("persistent") is True, "unexpected_lifetime")
+        else:
+            require(isinstance(expiry, str) and
+                    re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", expiry),
+                    "invalid_expiry")
+            require(datetime.fromisoformat(expiry) > datetime.now(timezone.utc), "expired")
+        require(type(cap["ceiling"]) is list and "memory:read" in cap["ceiling"]
+                and (name != SAVE or "memory:capture" in cap["ceiling"]), "permission_denied")
+        require(NEEDED[name] <= {t["name"] for t in self.rpc("tools/list", {})["tools"]},
+                "action_unavailable")
+
+    def scoped(self, data):
+        return data["groupId"] == self.row["group"] and data["workspaceId"] == self.row["workspace"]
+
+    def call(self, name, **arguments):
+        result = self.rpc("tools/call", dict(name=name, arguments=arguments))
+        body = result["structuredContent"]
+        require(body["contract"] == "allura-consumer-v2")
+        return body["data"], result.get("_meta") or {}
+
+
+@contextmanager
+def connected(row, name):
+    command = [HOME / ".local/bin/allura-project", "mcp", "Laptop", row["workspace"]]
+    env = dict(HOME=str(HOME), PATH="/usr/local/bin:/usr/bin:/bin", PYTHONDONTWRITEBYTECODE="1")
+    with subprocess.Popen(command, cwd=HOME, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            session = Session(process, row)
+            session.verify(name)
+            yield session
+        finally:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+
+
+def ask(session, args):
+    limit = args.get("limit", 5)
+    data, meta = session.call("memory_search", query=args["query"], limit=limit)
+    items = data["items"]
+    require(session.scoped(data) and type(items) is list and len(items) <= limit)
+    seen = set()
+    for item in items:
+        require(item.keys() == {"id", "knowledgeId", "state", "excerpt"}
+                and identifier(item["id"]) and identifier(item["knowledgeId"])
+                and item["state"] == "approved" and isinstance(item["excerpt"], str)
+                and len(item["excerpt"]) <= 160 and item["id"] not in seen)
+        seen.add(item["id"])
+    coverage = "unverified"
+    if "eligible" in meta or "indexed" in meta:
+        eligible, indexed = meta["eligible"], meta["indexed"]
+        require(type(eligible) is type(indexed) is int and 0 <= indexed <= eligible)
+        coverage = "complete" if indexed == eligible else "partial"
+    if meta.get("degraded"):
+        coverage = "degraded"
+    return dict(status="approved_matches" if items else "no_approved_match", items=items,
+                index_coverage=coverage, history="unavailable" if args.get("include_history") else "off")
+
+
+def proposal(session, data):
+    receipt = decode(data["captureReceipt"])
+    pending = data["pending"]
+    require(receipt["principal_id"] == session.machine and receipt["group_id"] == session.row["group"]
+            and receipt["workspace_id"] == session.row["workspace"]
+            and receipt["version"] == receipt["digest_version"] == "capture-v1"
+            and receipt["persistence"] == "succeeded" and receipt["promotion"] == "not_requested"
+            and identifier(receipt["event_id"]) and identifier(receipt["receipt_id"])
+            and re.fullmatch("[0-9a-f]{64}", receipt["digest"]) and identifier(pending["id"])
+            and type(pending["version"]) is int and pending["version"] == 1
+            and type(pending["currentVersion"]) is int and pending["currentVersion"] >= 1
+            and pending["state"] in ("pending", "needs_evidence", "approved", "rejected"))
+    return receipt, pending
+
+
+def inspect_item(session, proposal_id, expected=None, content=None):
+    data, _ = session.call("memory_get", kind="pending", id=proposal_id)
+    receipt, pending = proposal(session, data)
+    source = data["source"]
+    prefix = "Captured evidence:\n"
+    summary = source["summary"]
+    require(pending["id"] == proposal_id and source["eventId"] == receipt["event_id"]
+            and summary.startswith(prefix) and len(prefix) < len(summary) <= 1509)
+    if expected is not None:
+        require(sha(encode(receipt)) == expected and summary == prefix + content[:1490])
+    result = dict(status="verified", type="proposal", id=proposal_id, state=pending["state"],
+                  review_version=pending["currentVersion"])
+    if expected is None and pending["currentVersion"] == 1:
+        result["original_excerpt"] = summary[len(prefix):]
+    return result
+
+
+def store(path, entry):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        temp.write(encode(entry))
+        temp.flush()
+        os.fsync(temp.fileno())
+    os.replace(temp.name, path)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save(session, args, folder):
+    content, key = args["content"], args["operation_key"]
+    metadata = dict(source=args["source"])
+    digest = sha(encode(["capture-v1", "memory_add", session.row["group"], session.row["workspace"],
+                         session.machine, content, "conversation", None, metadata]))
+    folder.mkdir(mode=0o700, exist_ok=True)
+    private(folder, directory=True)
+    path = folder / sha(key.encode())
+    # Reserve before sending. A crash can only be reconciled with the same
+    # identity, workspace, payload and key. The server serializes keyed replay.
+    with (folder / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if path.exists():
+            private(path)
+            entry = decode(path.read_bytes())
+            require(entry["digest"] == digest, "operation_key_conflict")
+            if "id" in entry:
+                require(identifier(entry["id"]) and re.fullmatch("[0-9a-f]{64}", entry["receipt_sha256"]))
+        else:
+            entry = {"digest": digest}
+            store(path, entry)
+        if "id" not in entry:
+            try:
+                data, _ = session.call("memory_add", **capture_arguments(args))
+                receipt, pending = proposal(session, data)
+                require(receipt["digest"] == digest)
+                entry.update(id=pending["id"], receipt_sha256=sha(encode(receipt)))
+                store(path, entry)
+            except Exception:
+                return dict(error="save_unverified", reconcile="Keep the original key and payload. "
+                            "Verify delivery before retrying.")
+        try:
+            return inspect_item(session, entry["id"], entry["receipt_sha256"], content)
+        except Exception:
+            return dict(error="readback_unverified", id=entry["id"],
+                        reconcile="Check this saved item in the original project. Do not save again.")
+
+
+def execute(path, name, args):
+    result = {}
+    try:
+        validate(name, args)
+        row = select_project(path, name, args)
+        result["project"] = row["label"]
+        with connected(row, name) as session:
+            if name == ASK:
+                result.update(ask(session, args))
+            elif name == CHECK:
+                result.update(inspect_item(session, args["id"]))
+            else:
+                result.update(save(session, args, path.parent / "receipts"))
+    except Blocked as exc:
+        result["error"] = str(exc)
+    except BlockingIOError:
+        result["error"] = "busy"
+    except Exception:
+        result["error"] = "verification_failed"
+    return result
+
+
+def dispatch(path, packet):
+    require(packet["jsonrpc"] == "2.0")
+    method, params = packet["method"], packet.get("params", {})
+    if method == "initialize":
+        return dict(protocolVersion=PROTOCOL, capabilities={"tools": {}}, serverInfo=CLIENT)
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        result = execute(path, params["name"], params.get("arguments", {}))
+        return dict(content=[dict(type="text", text=encode(result).decode())],
+                    structuredContent=result, isError="error" in result)
+    raise Blocked("unknown_method")
+
+
+def serve(path, stream):
+    while line := stream.readline(131073):
+        if len(line) > 131072:
+            return 1
+        reply = dict(jsonrpc="2.0", id=None)
+        try:
+            packet = decode(line)
+            if "id" not in packet:
+                continue  # Notifications never execute an action.
+            require(type(packet["id"]) in (int, str))
+            reply["id"] = packet["id"]
+            reply["result"] = dispatch(path, packet)
+        except Exception:
+            reply["error"] = dict(code=-32600, message="Invalid request")
+        print(json.dumps(reply, separators=(",", ":")), flush=True)
+    return 0
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("action", nargs="?", choices=NEEDED)
+    options = parser.parse_args()
+    if not options.action:
+        return serve(options.config, sys.stdin.buffer)
+    try:
+        body = sys.stdin.buffer.read(131073)
+        require(len(body) <= 131072)
+        result = execute(options.config, options.action, decode(body))
+    except Exception:
+        result = dict(error="invalid_request")
+    print(json.dumps(result))
+    return int("error" in result)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
