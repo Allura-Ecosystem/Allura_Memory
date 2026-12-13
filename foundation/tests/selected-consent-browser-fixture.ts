@@ -19,7 +19,7 @@ import {loadLocalEmbedder} from '../src/embedding.ts';
 import {LocalOAuthProvider} from '../src/oauth-provider.ts';
 import {startOAuthHttp,stopOAuthHttp} from '../src/oauth-http.ts';
 import {type OAuthConfig} from '../src/core-config.ts';
-export async function selectedConsentBrowser(){
+export async function selectedConsentBrowser(observeDisplay?:(response:ReturnType<Response['clone']>)=>void){
  const f=await fixture(`allura-selected-browser-${randomUUID()}`),dir=await mkdtemp(join(tmpdir(),'allura-selected-browser-'));
  let core:ReturnType<typeof Bun.serve>|undefined,callback:ReturnType<typeof Bun.serve>|undefined,issuer:Awaited<ReturnType<typeof startOAuthHttp>>|undefined;
  let loseResponse:'GET'|'POST'|undefined;
@@ -31,7 +31,11 @@ export async function selectedConsentBrowser(){
   const cert=join(dir,'cert.pem'),key=join(dir,'key.pem');if(Bun.spawnSync(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1'],{stdout:'pipe',stderr:'pipe'}).exitCode!==0){throw new Error('fixture_tls_unavailable');}
   const ca=await readFile(cert,'utf8'),assets=join(dir,'assets');await buildDashboard(assets);
   let handler:(r:Request)=>Promise<Response>=async()=>new Response(null,{status:503});
-  core=Bun.serve({hostname:'127.0.0.1',port:0,tls:{cert:Bun.file(cert),key:Bun.file(key)},fetch:async r=>{const response=await handler(r);witness.push({path:new URL(r.url).pathname,method:r.method,status:response.status});if(new URL(r.url).pathname==='/api/oauth/selected-consent'&&r.method===delayResponse){delayResponse=undefined;delayed=true;await new Promise<void>(resolve=>{releaseResponse=resolve;});}if(new URL(r.url).pathname==='/api/oauth/selected-consent'&&r.method===loseResponse){loseResponse=undefined;return Response.error();}return response;}});
+  core=Bun.serve({hostname:'127.0.0.1',port:0,tls:{cert:Bun.file(cert),key:Bun.file(key)},fetch:async r=>{const response=await handler(r);
+   if(r.method==='GET'&&new URL(r.url).pathname==='/api/oauth/selected-consent'&&response.status===200){
+    observeDisplay?.(response.clone());
+   }
+   witness.push({path:new URL(r.url).pathname,method:r.method,status:response.status});if(new URL(r.url).pathname==='/api/oauth/selected-consent'&&r.method===delayResponse){delayResponse=undefined;delayed=true;await new Promise<void>(resolve=>{releaseResponse=resolve;});}if(new URL(r.url).pathname==='/api/oauth/selected-consent'&&r.method===loseResponse){loseResponse=undefined;return Response.error();}return response;}});
   const origin=`https://127.0.0.1:${core.port}`;
   callback=Bun.serve({hostname:'127.0.0.1',port:0,fetch:r=>{callbacks.push({url:r.url,referrer:r.headers.get('referer')});return new Response('Return to your requesting client.',{headers:{'Content-Type':'text/plain','Cache-Control':'no-store'}});}});
   const redirect=`http://127.0.0.1:${callback.port}/callback`,reservation=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null)}),port=reservation.port!;await reservation.stop(true);

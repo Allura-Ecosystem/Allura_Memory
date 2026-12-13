@@ -1,5 +1,6 @@
 import os
 import shutil
+import socket
 from pathlib import Path
 import tempfile
 import unittest
@@ -61,6 +62,63 @@ class ServingStateMountsTest(unittest.TestCase):
             self.assertIn("verify && exec", command[-4])
             self.assertEqual(command.count(f"{self.state}:/state:ro"), 1)
             self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_owner_settings_and_socket_are_one_private_opt_in(self):
+        with tempfile.TemporaryDirectory() as parent, socket.socket(socket.AF_UNIX) as listener:
+            directory = Path(parent).resolve() / "private"
+            directory.mkdir(mode=0o700)
+            location = directory / "issuer.sock"
+            listener.bind(str(location))
+            location.chmod(0o700)
+            settings = {
+                "ALLURA_DESKTOP_ISSUER": "enabled",
+                "ALLURA_DESKTOP_OWNER_ACCOUNT": "00000000-0000-4000-8000-000000000001",
+                "ALLURA_DESKTOP_SOCKET_DIR": str(directory),
+            }
+
+            def launch(values):
+                env = {"ALLURA_IDENTITY_DATABASE_URL": "fixture", **values}
+                with patch.dict(os.environ, env, clear=True), patch("subprocess.run") as run:
+                    create_dashboard(self.state, "candidate", "sha256:" + "a" * 64, "b" * 64, True, "literal")
+                    return [call.args[0] for call in run.call_args_list]
+
+            guard, command = launch(settings)
+            self.assertIn(f"type=bind,source={directory},target=/run/allura-desktop,readonly", command)
+            self.assertNotIn("ALLURA_DESKTOP_SOCKET_DIR", command)
+            self.assertNotIn(settings["ALLURA_DESKTOP_OWNER_ACCOUNT"], command)
+            for key in ("ALLURA_DESKTOP_ISSUER", "ALLURA_DESKTOP_OWNER_ACCOUNT"):
+                self.assertIn(key, command)
+                self.assertNotIn(key, guard)
+                self.assertNotIn(key, launch({})[-1])
+            for missing in settings:
+                with self.assertRaises(ValueError):
+                    launch({k:v for k,v in settings.items() if k != missing})
+            alias = directory.with_name("alias")
+            alias.symlink_to(directory)
+            for override in ({"ALLURA_DESKTOP_ISSUER":"true"},
+                             {"ALLURA_DESKTOP_OWNER_ACCOUNT":"not-an-id"},
+                             {"ALLURA_DESKTOP_SOCKET_DIR":str(alias)}):
+                with self.assertRaises(ValueError):
+                    launch({**settings, **override})
+            extra = directory / "unexpected"
+            extra.touch()
+            with self.assertRaises(ValueError):
+                launch(settings)
+            extra.unlink()
+            for target in (directory, location):
+                target.chmod(0o750)
+                with self.assertRaises(ValueError):
+                    launch(settings)
+                target.chmod(0o700)
+            moved = directory.with_name("moved")
+            location.rename(moved)
+            location.symlink_to(moved)
+            with self.assertRaises(ValueError):
+                launch(settings)
+            location.unlink()
+            location.touch(mode=0o600)
+            with self.assertRaises(ValueError):
+                launch(settings)
 
     def test_missing_or_edited_policy_stops_all_host_entrypoints_before_docker(self):
         copy = self.state / "operator"

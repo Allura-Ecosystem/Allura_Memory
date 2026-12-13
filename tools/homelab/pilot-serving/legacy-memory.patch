@@ -1,5 +1,5 @@
 diff --git a/src/lib/auth/mcp-authenticator.ts b/src/lib/auth/mcp-authenticator.ts
-index e1a0c19..3d9af60 100644
+index e1a0c19..09f5e99 100644
 --- a/src/lib/auth/mcp-authenticator.ts
 +++ b/src/lib/auth/mcp-authenticator.ts
 @@ -28,3 +28,3 @@
@@ -24,7 +24,7 @@ index e1a0c19..3d9af60 100644
 +  const entries = new Map<string, { id: string; budget: string }>();
 +  for (const pair of raw?.split(",") ?? []) {
 +    const [id, digest] = pair.split(":");
-+    if (!id || !digest || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}$/.test(pair) ||
++    if (!id || !digest || !/^(?:tok_)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{64}$/.test(pair) ||
 +        entries.has(digest) || [...entries.values()].some(entry => entry.id === id)) {
 +      throw new Error("Invalid dedicated MCP credential configuration");
 +    }
