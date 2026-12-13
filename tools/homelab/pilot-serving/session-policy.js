@@ -47,8 +47,8 @@ async function apply(owner, config) {
       await tx`SELECT singleton FROM allura.local_installation WHERE singleton FOR UPDATE`;
       const before = await readManifest(tx, config);
       const n = before.migrations.length;
-      requireState([44, 45, 46, 47, 48, 49, 51, 52].includes(n));
-      const expected = await readMigrationManifest(...[36,37,38,39,40,41,42,43,44,45,46,47,48,49,51,52].map(v => v <= n));
+      requireState([44, 45, 46, 47, 48, 49, 51, 52, 53].includes(n));
+      const expected = await readMigrationManifest(...[36,37,38,39,40,41,42,43,44,45,46,47,48,49,51,52,53].map(v => v <= n));
       requireState(expected.length === n && expected.every(({version, digest}, k) =>
         before.migrations[k].version === version && before.migrations[k].digest === digest));
       const [roles] = await tx`SELECT NOT has_database_privilege('allura_app', current_database(), 'CONNECT')
