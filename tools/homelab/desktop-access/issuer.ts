@@ -58,7 +58,12 @@ export async function operate(q: Query, b: Binding, c: Command, key: string) {
   await q("SELECT set_config('app.current_group_id',$1,true)", [group]);
   // The tenant write policy reserves row locking for a different authority.
   // Fail immediately on concurrent tenant writes. Hold only until local commit.
-  if (c.action !== 'inspect') await q('LOCK TABLE public.tenants IN SHARE MODE NOWAIT');
+  if (c.action !== 'inspect') {
+    await q('LOCK TABLE public.tenants IN SHARE MODE NOWAIT');
+    // A row lock cannot protect against a new token inserted by a different
+    // issuer between the uniqueness check and commit. Fail on a busy writer.
+    await q('LOCK TABLE public.mcp_tokens IN SHARE ROW EXCLUSIVE MODE NOWAIT');
+  }
   one(await q(`SELECT m.id FROM public.memberships m
       JOIN public.tenants t ON t.group_id=m.group_id
       JOIN public.workspaces w ON w.group_id=m.group_id

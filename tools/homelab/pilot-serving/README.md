@@ -96,9 +96,11 @@ protected launcher described above for this candidate.
 `legacy-memory.patch` targets the canonical HTTP gateway and auth/budget files of
 the private `845ddf3718b7` image only. Do not apply this patch to pilot 052.
 The legacy operator setting `ALLURA_CODEX_MCP_CREDENTIALS` accepts comma-separated
-pairs of a canonical lowercase credential row UUID, a colon and the lowercase
+pairs of an exact credential row ID, a colon and the lowercase
 SHA-256 hex digest of the canonical UTF-8 Authorization header value (the Bearer
-prefix, one space, and the token, without a newline). Provision it through private service
+prefix, one space, and the token, without a newline). Retain the issuer's
+`tok_` prefix on lowercase UUIDs. A bare lowercase UUID matches only a row
+stored without a prefix. Provision it through private service
 configuration. Never print header values, credential IDs or digests. Select only
 dedicated, single-tenant, workspace-bound MCP token credentials with memory
 read/write scopes. Omit this setting for no exemptions. Rotate its bindings

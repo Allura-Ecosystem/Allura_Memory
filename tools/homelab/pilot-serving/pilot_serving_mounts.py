@@ -118,15 +118,45 @@ def run_session_policy(state: Path, image: str, database_container: str, *, appl
                    env=env, check=True, timeout=60, stdout=subprocess.DEVNULL)
 
 
+def desktop_options(state: Path) -> list[str]:
+    """Only the dashboard may receive the private issuer socket and owner mapping."""
+    issuer = os.environ.get("ALLURA_DESKTOP_ISSUER")
+    owner = os.environ.get("ALLURA_DESKTOP_OWNER_ACCOUNT")
+    source = os.environ.get("ALLURA_DESKTOP_SOCKET_DIR")
+    if issuer is None and owner is None and source is None:
+        return []
+    if issuer != "enabled" or not source or not owner or not re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", owner):
+        raise ValueError("Incomplete or invalid desktop issuer settings")
+    directory = Path(source)
+    if (not directory.is_absolute() or directory.resolve(strict=True) != directory
+            or any(c in source for c in ',:"\r\n') or directory.is_relative_to(state)
+            or state.is_relative_to(directory)):
+        raise ValueError("Expected a dedicated absolute issuer directory outside dashboard state")
+    info = directory.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+            or info.st_uid != (state / "security" / "anchor.key").lstat().st_uid
+            or [p.name for p in directory.iterdir()] != ["issuer.sock"]):
+        raise ValueError("Expected a private directory containing only the issuer socket")
+    endpoint = (directory / "issuer.sock").lstat()
+    if (not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_nlink != 1
+            or endpoint.st_uid != info.st_uid or endpoint.st_mode & 0o077
+            or not endpoint.st_mode & stat.S_IWUSR):
+        raise ValueError("Expected the serving identity's private issuer socket")
+    return ["--mount", f"type=bind,source={directory},target=/run/allura-desktop,readonly",
+            "--env", "ALLURA_DESKTOP_ISSUER", "--env", "ALLURA_DESKTOP_OWNER_ACCOUNT"]
+
+
 def create_dashboard(state: Path, name: str, image: str, database_container: str,
                      restart: bool, search_mode: str) -> None:
     """Create a serving candidate on the operator-selected Docker context."""
+    desktop = desktop_options(state)
     run_session_policy(state, image, database_container)
 
     command = ["docker", "create", "--pull=never", "--name", name, "--read-only",
                "--cap-drop=ALL", "--security-opt=no-new-privileges",
                "--network", "container:" + database_container, "--tmpfs", "/tmp:mode=1777",
-               *serving_state_mounts(state), *policy_mounts()]
+               *serving_state_mounts(state), *policy_mounts(), *desktop]
     if restart:
         command.append("--restart=unless-stopped")
     # Pass individual names so the credential never enters the command line.

@@ -3,7 +3,8 @@ import { test, expect, mock } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 
-const group = "allura-fixture", name = "shared", original = "00000000-0000-4000-8000-000000000001";
+const group = "allura-fixture", name = "shared", bare = "00000000-0000-4000-8000-000000000001";
+const original = "tok_" + bare;
 const dedicated = { authorization: "Bearer fixture-dedicated" };
 const spaced = { authorization: "  Bearer   fixture-dedicated  " };
 const ordinary = { authorization: "Bearer fixture-other" };
@@ -73,6 +74,24 @@ test("dedicated MCP credentials require normalized bearer, row, workspace and na
   row.revoked_at = new Date();
   await expect(issuer.authenticate(dedicated)).rejects.toThrow("revoked");
   row.revoked_at = null;
+});
+
+test("issued and UUID-only row identifiers must match exactly, including the token namespace", async () => {
+  const build = (id: string) => auth.createHttpAuthenticator(
+    { ...config, ALLURA_CODEX_MCP_CREDENTIALS: id + ":" + digest }, () => "fixture-session",
+  );
+  const unprefixed = await build(bare);
+  expect(auth.isCodexMemoryPrincipal(await unprefixed.authenticate(dedicated))).toBe(false);
+  try {
+    row.id = bare;
+    expect(auth.isCodexMemoryPrincipal(await unprefixed.authenticate(dedicated))).toBe(true);
+    expect(auth.isCodexMemoryPrincipal(await issuer.authenticate(dedicated))).toBe(false);
+  } finally {
+    row.id = original;
+  }
+  for (const bad of ["TOK_" + bare, "tok_" + original, bare + "_", "tok_", original + ":x"]) {
+    await expect(build(bad)).rejects.toThrow("Invalid dedicated MCP credential configuration");
+  }
 });
 
 test("mixed callers retain independent counters, time tracking and token checks", async () => {

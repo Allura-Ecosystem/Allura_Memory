@@ -51,11 +51,22 @@ try{
   ]){
     await db.exec(bad);await assert.rejects(act(command(a)),/denied/);await db.exec(restore);
   }
+  const before=await act(command(a));
+  await db.query(`INSERT INTO mcp_tokens(id,group_id,workspace_id,agent_name,scopes)
+    VALUES ($1,$2,$3,$4,ARRAY['memory:read','memory:write'])`,['tok_'+uid(),group,b.workspace,b.agent[a]]);
+  await assert.rejects(act(command(a,{action:'replace',revision:before.revision})),/denied/);
+  await db.query('UPDATE mcp_tokens SET revoked_at=now() WHERE expires_at IS NULL');
+  assert.deepEqual(await act(command(a)),before);
   for(const client of clients){
     const status=await act(command(client));
     assert.equal(status.state,'expired');
     const change=command(client,{action:'replace',revision:status.revision});
     await assert.rejects(act(change,{...b,keyDigest:'0'.repeat(64)}),/denied/);
+    assert.deepEqual(await act(command(client)),status);
+    await assert.rejects(db.transaction(async tx=>operate(async (sql,args)=>{
+      if(sql.includes('INSERT INTO desktop_issuer.receipts'))throw Error('fixture lost audit insert');
+      return (await tx.query(sql,args)).rows;
+    },b,change,key)),/fixture lost audit insert/);
     assert.deepEqual(await act(command(client)),status);
     const saved=await act(change);
     assert.equal(saved.state,'persistent');
