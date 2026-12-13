@@ -102,19 +102,24 @@ export function DesktopAccess({transport,busy,run}:{
         {Object.entries(clients).map(([id,name])=><option key={id} value={id}>{name}</option>)}
       </select>
     </label><button disabled={busy} onClick={()=>void request({action:'inspect'})}>Check access</button></div>
-    <p role="status" style={{overflowWrap:'anywhere'}}>{notice|| (status?states[status.state]:'')}</p>
+    <p role="status" style={{overflowWrap:'anywhere'}}>{notice|| (status?'Allura access · '+states[status.state]:'')}</p>
     {receipt&&<p style={{overflowWrap:'anywhere'}}>Last receipt · {receipt}</p>}
     {status?.revision&&!pending&&<div className="member-search">
       <button disabled={busy} onClick={()=>confirm('replace')}>Replace credential</button>
       <button disabled={busy} onClick={()=>confirm('revoke')}>Revoke access</button>
     </div>}
     {pending&&<form onSubmit={submit}>
-      <p>{pending==='replace'?'Every device using this credential will lose its old access. The replacement lasts until revoked.':
+      <fieldset className="access-choices">
+      <legend>{pending==='replace'?'Replace credential':'Revoke access'}</legend>
+      <p>{pending==='replace'?'This turns off the old credential on every device that uses it. The new one works until you revoke it.':
         'Revocation stops this app’s access. Restoring it requires a new owner authorization.'}</p>
       <label><input disabled={busy} name="consent" type="checkbox" required/> I authorize this change for {clients[client]}.</label>
-      <label>Confirm your Allura passphrase<input required disabled={busy} type="password" autoComplete="current-password" name="passphrase"/></label>
+      </fieldset>
+      <label className="apply-access">Confirm your Allura passphrase<input required disabled={busy} type="password" autoComplete="current-password" name="passphrase"/></label>
+      <div className="member-search apply-access">
       <button disabled={busy}>{pending==='replace'?'Confirm replacement':'Confirm revocation'}</button>
       <button disabled={busy} type="button" onClick={()=>confirm(null)}>Cancel</button>
+      </div>
     </form>}
     {secret&&<div><p>Save this credential in the private vault for {clients[client]}. It disappears after one minute or when you leave this tab. Keep it out of chat.</p>
       <code style={{overflowWrap:'anywhere'}}>{secret}</code>

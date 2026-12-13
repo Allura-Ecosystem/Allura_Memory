@@ -34,6 +34,7 @@ try {
         assert.equal(consent,true);
         changes.push([action,client]);
         lastReceipt=randomUUID();
+        if(action==='revoke')return route.fulfill({json:{client,state:'revoked',receipt:lastReceipt}});
         if(delay){started();await latch;}
         return route.fulfill({json:{client,state:'persistent',receipt:lastReceipt,secret}});
       }
@@ -79,11 +80,20 @@ try {
     await button('Check access').click();
     await panel.getByText('Last receipt · '+lastReceipt).waitFor();
     assert.equal(await panel.locator('code').count(),0);
-    assert.deepEqual(changes,[['replace','hermes'],['replace','codex']]);
+    await button('Revoke access').click();
+    await button('Confirm revocation').click();
+    assert.equal(changes.length,2);
+    await panel.getByRole('checkbox').check();
+    await panel.getByLabel('Confirm your Allura passphrase').fill(randomUUID());
+    await button('Confirm revocation').click();
+    await panel.getByText('Revoked',{exact:true}).waitFor();
+    await panel.getByText('Last receipt · '+lastReceipt).waitFor();
+    assert.equal(await panel.locator('code').count(),0);
+    assert.deepEqual(changes,[['replace','hermes'],['replace','codex'],['revoke','codex']]);
     assert.equal(await page.evaluate(()=>localStorage.length+sessionStorage.length),0);
     await page.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
     await panel.waitFor({state:'detached'});
     await page.close();
-    console.log('PASS: '+width+'px owner visibility, consent, single reveal, redaction, receipt reconciliation');
+    console.log('PASS: '+width+'px owner visibility, consent, single reveal, redaction, receipt reconciliation, revocation');
   }
 }finally{await browser.close();}
