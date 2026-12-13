@@ -45,7 +45,6 @@ EDITS = {
  'src/local-identity-contract.ts': [
     ('export type LocalSessionView={','export type LocalSessionView={desktopAccess?:boolean;')],
  'ui/local-account.tsx': [
-    ('import {DeviceWorkspaces,', "import {DesktopAccess} from './desktop-access.tsx';\nimport {DeviceWorkspaces,"),
     ('<button onClick={()=>setSettings(false)}>Back to memories', '<button disabled={busy} onClick={()=>setSettings(false)}>Back to memories'),
     (' <LocalMachines workspaceGrants=',""" {session.desktopAccess&&session.state==='ready'&&<DesktopAccess key={sessionEpoch.current} transport={transport.current} busy={busy} run={run}/>}
  <LocalMachines workspaceGrants=""")],
@@ -53,6 +52,13 @@ EDITS = {
 
 def pins(name):
     return dict(line.split() for line in (HERE/name).read_text().splitlines())
+
+def embedded_source(name, start):
+    # Each admitted host module already supplies its fragment's imports.
+    imports, marker, body = (HERE/name).read_text().partition(start)
+    if not marker or not all(line.startswith('import ') for line in imports.strip().splitlines()):
+        raise SystemExit('Unrecognized desktop fragment preamble '+name)
+    return marker + body
 
 def prepare(root):
     # Pin complete input sets, including both quota runtime files we do not edit.
@@ -69,13 +75,11 @@ def prepare(root):
     digests = {file:hashlib.sha256(data).hexdigest() for file,data in inputs.items()}
     if digests not in (baseline,quota):
         raise SystemExit('Unrecognized input. Expected '+BASE+' or '+QUOTA)
-    # Keep the route in the already mandatory, integrity-checked API module.
-    # Its host supplies the contract imports and types used by the adapter.
-    source = (HERE/'desktop-access.ts').read_text()
-    imports, marker, body = source.partition('const socket = ')
-    if not marker or not all(line.startswith('import ') for line in imports.strip().splitlines()):
-        raise SystemExit('Unrecognized desktop adapter preamble')
-    adapter = marker + body
+    # Keep the original admitted UI and integrity-checked server module paths.
+    fragments = {
+        'src/local-identity-api.ts': embedded_source('desktop-access.ts','const socket = '),
+        'ui/local-account.tsx': embedded_source('desktop-access.tsx','const path='),
+    }
     result = {}
     for file, edits in EDITS.items():
         path = root / file
@@ -84,14 +88,13 @@ def prepare(root):
             if value.count(old)!=1:
                 raise SystemExit('Unrecognized integration point in '+file+' '+old)
             value = value.replace(old,new)
-        if file == 'src/local-identity-api.ts':
-            value += '\n'+adapter
+        if file in fragments:
+            value += '\n'+fragments[file]
         result[path] = value
     for extra in ['src/desktop-access.ts','ui/desktop-access.tsx']:
         path=root/extra
         if path.exists() or path.is_symlink() or path.resolve()!=path:
             raise SystemExit('Unexpected existing target')
-    result[root/'ui/desktop-access.tsx'] = (HERE/'desktop-access.tsx').read_text()
     for path,text in result.items():
         path.write_text(text)
 

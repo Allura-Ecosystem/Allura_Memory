@@ -49,8 +49,17 @@ test('selected browser denies absent invalid expired mixed bearer no share and f
 },60000);
 
 test('selected browser display bindings reject tamper swapped session cross site replay and expiry without issuance',async()=>{
- const b=await selectedConsentBrowser();try{const flow=await b.begin();const checks=await b.run({...b.data,authorization:flow.authorization},{newSession:async()=>{await Bun.sleep(1100);return b.f.jwt('viewer');},expire:async()=>{await b.f.owner`UPDATE allura.oauth_transactions SET expires_at=clock_timestamp()-interval '1 second' WHERE group_id=${b.f.scope.groupId}`;return true;}},async({page,context,expect,data,action})=>{
-  const signIn=async(token:string)=>{await context.clearCookies();await context.addCookies([{name:'CF_Authorization',value:token,url:data.origin,httpOnly:true,secure:true,sameSite:'Strict'}]);};await signIn(data.tokens.viewer);await page.goto(data.authorization);await page.getByLabel('Tenant namespace').fill(data.scope.groupId);await page.getByLabel('Workspace UUID').fill(data.scope.workspaceId);const pending=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/oauth/selected-consent');await page.getByRole('button',{name:'Review connection request',exact:true}).click();const response=await pending,shown=await response.json() as Record<string,unknown>,url=response.url();
+ // The transport aborts its controller after consumption. Chromium can discard
+ // the body before Playwright reads it. Clone this fixture's real GET response
+ // at the server and still require the browser to receive and display it.
+ let display:Promise<unknown>|undefined;
+ const b=await selectedConsentBrowser(response=>{display=response.json();});
+ try{const flow=await b.begin();const checks=await b.run({...b.data,authorization:flow.authorization},{
+  display:async()=>{if(!display){throw new Error('missing_display_response');}return display;},
+  newSession:async()=>{await Bun.sleep(1100);return b.f.jwt('viewer');},expire:async()=>{await b.f.owner`UPDATE allura.oauth_transactions SET expires_at=clock_timestamp()-interval '1 second' WHERE group_id=${b.f.scope.groupId}`;return true;}},async({page,context,expect,data,action})=>{
+  const signIn=async(token:string)=>{await context.clearCookies();await context.addCookies([{name:'CF_Authorization',value:token,url:data.origin,httpOnly:true,secure:true,sameSite:'Strict'}]);};await signIn(data.tokens.viewer);await page.goto(data.authorization);await page.getByLabel('Tenant namespace').fill(data.scope.groupId);await page.getByLabel('Workspace UUID').fill(data.scope.workspaceId);const pending=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/oauth/selected-consent');await page.getByRole('button',{name:'Review connection request',exact:true}).click();const response=await pending;
+  await page.getByRole('region',{name:'Connection request',exact:true}).waitFor();
+  const shown=await action('display') as Record<string,unknown>,url=response.url();
   const post=(body:Record<string,unknown>,origin=data.origin)=>context.request.post(url,{headers:{Origin:origin,'Sec-Fetch-Site':origin===data.origin?'same-origin':'cross-site'},data:body});const approved={...shown,decision:'approve'};
   expect((await context.request.get(url)).status()).toBe(403);
   for(const edit of [{mode:'owner'},{connectionId:data.foreignWorkspace},{redirectUri:'https://foreign.invalid/callback'},{groupId:'allura-foreign'},{nonce:'x'.repeat(43)},{clientId:'foreign'},{actions:['memory:delete']},{workspaceId:data.foreignWorkspace},{name:'tampered'},{transaction:'x'.repeat(43)}]){expect([400,403]).toContain((await post({...approved,...edit})).status());}
