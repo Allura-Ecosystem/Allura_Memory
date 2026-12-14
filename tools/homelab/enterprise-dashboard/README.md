@@ -989,3 +989,45 @@ synthetic issuer. It restores a stopped pair of databases on one
 disposable server. The separate inventory profile still omits app
 consent. Neither profile changes the installed service or qualifies
 a production backup, enrollment or cutover.
+
+#### Starting the combined private package
+
+The combined 053 development archive exports `startPermanentApplication(host)` from
+`src/core-server.ts`. Its ordinary `bun src/core-server.ts` command exits with
+`permanent_provisioning_required` before opening a listener. The 052 build
+and the installed service keep their own entry points.
+
+A trusted in-process host supplies the verified local identity configuration,
+the real peer and native observations, independent app consent observations,
+project and lifecycle providers, client negotiation and separate restricted
+journal connections. Supply a credential pin for the enrolled project device.
+See `PermanentHost` in `src/core-server.ts`. The host must verify the approved
+release digest before loading code. The entry checks release contents,
+service and dashboard digests and all 53 migrations, then opens the
+identity store under its serving lease and loads the packaged dashboard.
+Dispatch through `service.fetch(request)`. Stop accepting traffic and await
+`service.close()` before closing host-owned connections or taking a copy.
+Shutdown waits for admitted requests and any capture transaction still holding
+consent after an early error reply. A timeout leaves the save outcome unknown.
+Startup failure releases the native pool and any acquired lease.
+
+The packer tests direct and unprovisioned startup, hosted settings, missing
+files and changed files with recomputed manifest hashes. The supervised
+permanent journey uses this export in four processes with synthetic providers.
+The host supplies the browser test listener. A production issuer, provisioner,
+TLS listener, hosted dashboard and independent recovery remain open. The
+entry rejects hosted settings and does not install or select a provider.
+<!-- end combined package guidance -->
+
+#### Checking shutdown during an uncertain save
+
+With the same private prerequisites, run
+`python3 -IB tools/homelab/enterprise-dashboard/verify-shutdown.test.py`
+from the checkout root. The separate shutdown lane builds a fresh package
+and uses the ordinary disposable supervisor and its 120-second limit.
+It pauses one synthetic save after native persistence and holds the original
+consent transaction during rollback. The caller must receive an unknown
+outcome within three seconds of reaching the first pause. Closing the
+service must wait for both pauses, then release the lease. The fixture
+issues no retry. Review `shutdown-evidence.json` and `shutdown.supervisor.log`
+in the printed directory. This single visit supplies no recovery evidence.

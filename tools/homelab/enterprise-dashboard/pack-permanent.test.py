@@ -8,10 +8,11 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 from prepare import HERE, once
 from fixture_sources import DONOR, donor_files, render_scoped
-from release_inputs import verify_origins
+from release_inputs import DASHBOARD, SERVER, permanent_readme, permanent_server, verify_origins
 
 pilot = runpy.run_path(str(HERE / "pack-resume.test.py"))
 sha, read, require = (pilot[k] for k in ("sha", "read", "require"))
@@ -19,7 +20,7 @@ inventory = runpy.run_path(str(HERE / "prepare-inventory.test.py"))
 COMBINED = ("src/resume-contract.ts", "src/resume.ts", "src/resume-assessment.ts")
 
 
-def compose(root, base):
+def compose(root, base, assets):
     modules = {name: (base / name).read_text() for name in pilot["ADDITIONS"]}
     for name, text in modules.items():
         require(text == (HERE / Path(name).name).read_text(), "Overlay changed " + name)
@@ -52,6 +53,13 @@ def compose(root, base):
         require(body(code) == body(text), "Unexpected statement change")
         with (root / name).open("x") as output:
             output.write(joined if name == store else code)
+
+    services = (modules.keys() - set(COMBINED)) | {store, "src/native-lifetime.ts"}
+    server = root / SERVER
+    pins = {name: sha(root / name) for name in services}
+    pins.update({name: sha(assets / Path(name).name) for name in DASHBOARD})
+    server.write_bytes(permanent_server(server.read_bytes(), pins))
+    (root / "core-package/README.md").write_bytes(permanent_readme())
 
 
 def supervisor(output, root, base, inputs):
@@ -100,6 +108,82 @@ def supervisor(output, root, base, inputs):
     return runtime
 
 
+def check_startup(root, dest):
+    # Reject hosted settings in the actual application. Each probe controls
+    # its own environment so the operator's settings cannot mask a refusal.
+    env = os.environ.copy()
+    for name in ("ALLURA_DASHBOARD_ORIGIN", "ALLURA_ACCESS_ISSUER", "ALLURA_DASHBOARD_AUDIENCE"):
+        env.pop(name, None)
+
+    def run(label, *args, direct=False):
+        path = root.parent / (label + ".log")
+        with path.open("xb") as log:
+            try:
+                result = subprocess.run(["sh", "scripts/with-toolchain.sh", *args], cwd=root, env=env,
+                                        stdout=subprocess.PIPE if direct else log, stderr=log, timeout=10)
+            except subprocess.TimeoutExpired:
+                log.write(b"\nStartup probe timed out after 10 seconds\n")
+                raise
+            if direct and result.stdout:
+                log.write(result.stdout)
+        if direct:
+            require(result.returncode == 1 and not result.stdout and read(path) ==
+                    {"outcome": "unavailable", "reason": "permanent_provisioning_required"},
+                    "Unexpected standalone launch")
+        else:
+            result.check_returncode()
+
+    # Exercise the extracted server in a disposable sibling. Never alter the release.
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix="startup-") as folder:
+        copy = Path(folder)
+        shutil.copytree(dest, copy, dirs_exist_ok=True)
+        (copy / "node_modules").symlink_to(root / "node_modules", target_is_directory=True)
+        run("direct", "bun", copy / SERVER, direct=True)
+        manifest = copy / "release.json"
+        release = read(manifest)
+        run("startup", "bun", "-e", """
+          const {startPermanentApplication}=await import(process.argv[1]);
+          async function refused(reason){
+            try{await startPermanentApplication();}catch(error){
+              if(error.message===reason)return;
+              throw error;
+            }
+            throw Error('Unprovisioned application started');
+          }
+          await refused('permanent_provisioning_required');
+          for(const name of ['ALLURA_DASHBOARD_ORIGIN','ALLURA_ACCESS_ISSUER','ALLURA_DASHBOARD_AUDIENCE']){
+            process.env[name]='';
+            await refused('permanent_hosted_unsupported');
+            delete process.env[name];
+          }
+        """, copy / SERVER)
+        for name, reason in (("src/resume-app.ts", "permanent_service_mismatch"),
+                             ("dashboard/app.js", "permanent_service_mismatch"),
+                             ("migrations/053-system-device-lifetime.sql", "permanent_migration_mismatch"),
+                             ("migrations/001-authority.sql", "permanent_migration_mismatch")):
+            path = copy / name
+            original = path.read_bytes()
+            path.unlink()
+            check = """
+              const {startPermanentApplication}=await import(process.argv[1]);
+              try{await startPermanentApplication();}catch(error){
+                if(error.message===process.argv[2])process.exit(0);
+                throw error;
+              }
+              throw Error('Changed release accepted');
+            """
+            run("missing-" + path.stem, "bun", "-e", check, copy / SERVER, "core_release_integrity")
+            # Rehash the changed payload too. Internal manifest consistency alone is insufficient.
+            path.write_bytes(original + b"\n")
+            changed = read(manifest)
+            changed["inputs"][name] = sha(path)
+            manifest.write_text(json.dumps(changed))
+            run("changed-" + path.stem, "bun", "-e", check, copy / SERVER, reason)
+            path.write_bytes(original)
+            shutil.copyfile(dest / "release.json", manifest)
+        require(read(manifest) == release, "Unexpected startup fixture mutation")
+
+
 def main():
     os.umask(0o077)
     require(len(sys.argv) == 1, "No input paths or options accepted")
@@ -117,13 +201,16 @@ def main():
     script = base / "foundation/scripts/pack-resume.ts"
     require(sha(script) == old["packScriptSha256"], "Unexpected packer")
     shutil.copy2(script, root / "scripts" / script.name)
-    compose(root, base / "unpacked")
 
     def run(label, *args):
         with (out / (label + ".log")).open("xb") as output:
             subprocess.run(["sh", "scripts/with-toolchain.sh", *args], cwd=root, check=True,
                            stdout=output, stderr=subprocess.STDOUT)
 
+    # Pin the exact combined UI before the unchanged packer builds it again.
+    with tempfile.TemporaryDirectory(dir=out, prefix="assets-") as assets:
+        run("dashboard", "bun", "scripts/build-dashboard.ts", assets)
+        compose(root, base / "unpacked", Path(assets))
     run("build", "bun", "scripts/pack-resume.ts", out / "trial")
     receipt = read(out / "build.log")
     archive = Path(receipt["tarball"]).resolve()
@@ -145,6 +232,8 @@ def main():
         if name.startswith("migrations/") or name in ("src/core-release.ts", "bun.lock"):
             require(inputs[name] == digest, "Changed baseline " + name)
     run("validation", "bun", "-e", """
+      import ts from 'typescript';
+      import {join,dirname} from 'node:path';
       import * as verify from './src/core-release.ts';
       import {systemLifetimeManifestMatches} from './src/local-identity-contract.ts';
       import {readMigrationManifest} from './src/persistence.ts';
@@ -153,6 +242,14 @@ def main():
       await verify.verifyApprovedSemanticRelease(root);
       await verify.verifyOwnerCapacityRelease(root);
       await verify.verifyWorkspaceGrantsRelease(root);
+      for(const file of Object.keys(inputs).filter(path=>path.endsWith('.ts'))){
+        const source=await Bun.file(join(root,file)).text();
+        for(const {fileName} of ts.preProcessFile(source,true,true).importedFiles){
+          if(!fileName.startsWith('.'))continue;
+          const path=join(dirname(file),fileName);
+          if(!inputs[path]&&!inputs[path.replace(/\\.js$/,'.ts')])throw Error(file+' missing '+path);
+        }
+      }
       const rows=(await readMigrationManifest(...Array(17).fill(true))).map(({version,digest})=>({version,digest}));
       const packed=Object.entries(inputs).filter(([path])=>path.startsWith('migrations/')).sort()
         .map(([path,digest])=>({version:Number(path.substring(11,14)),digest}));
@@ -160,10 +257,11 @@ def main():
     """)
     origins = verify_origins(inputs, pilot["ADDITIONS"], COMBINED, root)
     (out / "origins.json").write_text(json.dumps(origins, indent=2) + "\n")
+    check_startup(root, dest)
     runtime = supervisor(out, root, base / "foundation", inputs)
     shutil.copytree(runtime / "tests", root / "tests", symlinks=True, dirs_exist_ok=True)
     run("types", "bun", "run", "typecheck")
-    run("lint", "node", "node_modules/eslint/bin/eslint.js", "src/resume*.ts", "src/client-consent.ts",
+    run("lint", "node", "node_modules/eslint/bin/eslint.js", "src/resume*.ts", "src/core-server.ts", "src/client-consent.ts",
         "tests/resume-permanent*.ts", "tests/permanent-*.ts", "tests/resume-client-fixture.ts", "tests/resume-bind-worker.test.ts", "--max-warnings", "0")
     require(before == {p.name: sha(p) for p in HERE.iterdir() if p.is_file()}, "Overlay changed")
     (out / "verified.json").write_text(json.dumps(dict(files=before, archive=receipt, inputs=inputs,

@@ -215,6 +215,7 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
       }
       return Reflect.get(target,key);
     }});
+    const captures=new Set<Promise<unknown>>();
     const start=()=>createResumeApplication({
       store:observed,config:f.config,peer:r=>peers.get(r)??'127.0.0.1',offer:r=>offers.get(r),
       dashboard,writer:db,reader:readDb,clients,options,observe,
@@ -223,6 +224,10 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
         return {...partition,account:accountId,principal,owner:accountId,device:'home',kind:'human',
           rights:['read','capture'],accountRevision,coverage:'complete',policy};
       },
+    },transaction=>{
+      captures.add(transaction);
+      const done=()=>captures.delete(transaction);
+      void transaction.then(done,done);
     });
     let application=await start();
     const handler=(request:Request,offer?:unknown)=>{
@@ -567,6 +572,7 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
     codex.generation++;
     await apply('replace',['read','capture','search']);
     stage='delayed-native';
+    expect(captures.size).toBe(0);
     const delayed=register('late-save','Keep receipts.','Allow reconciliation.');
     const reached=Promise.withResolvers<void>(),release=Promise.withResolvers<void>();
     delayWrite=async()=>{reached.resolve();await release.promise;};
@@ -583,7 +589,11 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
       const available=await admin.begin(async tx=>
         (await tx`SELECT pg_try_advisory_xact_lock(hashtextextended(${ledger},0)) AS available`)[0].available);
       expect(available).toBe(false);
+      expect(captures.size).toBe(1);
     }finally{release.resolve();}
+    const settled=await Promise.allSettled(captures);
+    expect(settled.map(result=>result.status)).toEqual(['rejected']);
+    expect(captures.size).toBe(0);
     await summary();
     expect((await f.owner`SELECT 1 FROM allura.capture_replay WHERE operation_key=${delayed.args.operation_key}`).length).toBe(1);
     stage='capture-lock';

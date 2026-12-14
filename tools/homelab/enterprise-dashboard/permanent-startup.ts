@@ -1,0 +1,94 @@
+// Appended to the pinned core server in the combined private package only.
+// Keep the pilot's implementation for provenance, but never run its older listener.
+void main;
+if(import.meta.main){
+  console.error(JSON.stringify({outcome:'unavailable',reason:'permanent_provisioning_required'}));
+  process.exit(1);
+}
+
+import {systemLifetimeManifestMatches} from './local-identity-contract.ts';
+import {verifyApprovedSemanticRelease,verifyOwnerCapacityRelease,verifyWorkspaceGrantsRelease} from './core-release.ts';
+
+type ApplicationInput=Parameters<typeof import('./resume-app.ts').createResumeApplication>[0];
+export type PermanentHost=Omit<ApplicationInput,'store'|'dashboard'>&
+  Required<Pick<ApplicationInput,'observations'|'clients'|'offer'|'codexMachines'>>;
+
+async function permanentMigrations(){
+  const {inputs}=await verifyCoreRelease(root);
+  await verifyApprovedSemanticRelease(root);
+  await verifyOwnerCapacityRelease(root);
+  await verifyWorkspaceGrantsRelease(root);
+  const services:Record<string,string>=JSON.parse('__PERMANENT_INPUTS__');
+  if(Object.keys(inputs).length!==165||Object.entries(services).some(([path,digest])=>inputs[path]!==digest)){
+    throw new Error('permanent_service_mismatch');
+  }
+  const packed=Object.keys(inputs).filter(path=>path.startsWith('migrations/')).sort()
+    .map(path=>({version:Number(path.slice(11,14)),digest:inputs[path]!}));
+  const migrations=(await readMigrationManifest(true,true,true,true,true,true,true,true,true,
+    true,true,true,true,true,true,true,true)).map(({version,digest})=>({version,digest}));
+  if(!systemLifetimeManifestMatches(packed,migrations)){throw new Error('permanent_migration_mismatch');}
+  return migrations;
+}
+
+function requireProvision(input:PermanentHost){
+  const {clients,observations,options}=input;
+  if(!clients?.db||!input.reader||!input.writer||!observations?.peer||!(observations.requests instanceof WeakMap)||
+    !clients.managedIds?.includes(options?.device)||typeof input.codexMachines!=='string'||
+    !input.codexMachines.split(',').some(pin=>pin.split(':')[0]===options.device)||
+    [input.peer,input.observe,input.human,input.offer,clients.observe,clients.candidates,clients.account,clients.now,
+      options?.locate,options?.repository?.resolve,options?.repository?.folder,options?.repository?.record,
+      options?.repository?.audit].some(provider=>typeof provider!=='function')){
+    throw new Error('permanent_provisioning_required');
+  }
+}
+
+export async function startPermanentApplication(host:PermanentHost){
+  // Validate exactly the own properties retained for application construction.
+  const input={...host};
+  if(Bun.version!=='1.3.14'){throw new Error('permanent_runtime_unsupported');}
+  if(['ALLURA_DASHBOARD_ORIGIN','ALLURA_ACCESS_ISSUER','ALLURA_DASHBOARD_AUDIENCE'].some(key=>process.env[key]!==undefined)||
+    input?.config?.location==='cloud'){throw new Error('permanent_hosted_unsupported');}
+  const migrations=await permanentMigrations();
+  if(!input?.config){throw new Error('permanent_provisioning_required');}
+  requireProvision(input);
+  const {databaseUrl,...profile}=input.config;
+  const config=parseLocalIdentityConfig(profile,{ALLURA_IDENTITY_DATABASE_URL:databaseUrl});
+  const {createResumeApplication}=await import('./resume-app.ts');
+  const anchor=await LocalSecurityAnchor.load(config.securityDirectory);
+  // The reserved connection holds the serving lease for this entire lifetime.
+  const pool=new SQL(databaseUrl,{max:1,connectionTimeout:5,idleTimeout:0,maxLifetime:0});
+  let store:LocalIdentityPersistence|undefined;
+  async function release(){
+    try{await store?.close();}finally{await pool.close();}
+  }
+  try{
+    store=await LocalIdentityPersistence.start(pool,anchor,{
+      installationId:config.installationId,origin:config.origin,profileDigest:config.profileDigest,
+      profilePreimage:identityProfilePreimage(config),migrations});
+    let stopping:Promise<void>|undefined;
+    const pending=new Set<Promise<unknown>>();
+    function track(work:Promise<unknown>){
+      pending.add(work);
+      const done=()=>pending.delete(work);
+      void work.then(done,done);
+    }
+    const provision=Object.assign(input,{config,store,dashboard:join(root,'dashboard')});
+    const application=await createResumeApplication(provision,track);
+    async function fetch(request:Request){
+      if(stopping){throw new Error('permanent_application_closed');}
+      // A host callback can synchronously request shutdown during dispatch.
+      const response=Promise.resolve().then(()=>application(request));
+      track(response);
+      return response;
+    }
+    async function shutdown(){
+      // An admitted request may register a capture after shutdown begins.
+      while(pending.size){await Promise.allSettled(pending);}
+      await release();
+    }
+    return {fetch,close:()=>stopping??=shutdown()};
+  }catch(error){
+    await release();
+    throw error;
+  }
+}

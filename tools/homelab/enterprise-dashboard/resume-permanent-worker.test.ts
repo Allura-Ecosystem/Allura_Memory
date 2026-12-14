@@ -7,10 +7,9 @@ import {existsSync} from 'node:fs';
 import {LocalIdentityService} from '../src/local-identity.ts';
 import {LocalMachineService} from '../src/local-machine.ts';
 import {createLocalIdentityHandler} from '../src/local-identity-api.ts';
-import {identityProfilePreimage,tokenDigest,type LocalIdentityConfig} from '../src/local-identity-contract.ts';
-import {LocalSecurityAnchor} from '../src/local-identity-anchor.ts';
-import {LocalIdentityPersistence} from '../src/local-identity-persistence.ts';
-import {readMigrationManifest} from '../src/persistence.ts';
+import {tokenDigest,type LocalIdentityConfig} from '../src/local-identity-contract.ts';
+import type {LocalIdentityPersistence} from '../src/local-identity-persistence.ts';
+import {startPermanentApplication,type PermanentHost} from '../src/core-server.ts';
 import {reviewDigest,observeMachine,type Instance,type Observations} from '../src/native-lifetime.ts';
 import {readLocalSession} from '../src/local-account-view.ts';
 import {IdentityBrowserClient,localIdentityFixture} from './local-account-browser-fixture.ts';
@@ -22,7 +21,6 @@ import {recoveryFixture} from './permanent-pair.ts';
 import {connectInBrowser} from './permanent-browser.ts';
 import {privateClient} from './resume-client-fixture.ts';
 import {enableAuto} from './resume-auto.ts';
-import {createResumeApplication} from './resume-app.ts';
 import {appsPath,validateApps,type AppSummary,type AppRequest,type ResumeScope} from './resume-contract.ts';
 import {clientPartition,type ClientProvision,type VerifiedClient} from './client-consent.ts';
 import {sourceBinding,type FirstPartySource,type Repository,type Folder} from './resume-assessment.ts';
@@ -72,24 +70,29 @@ function mark(data:Pick<Setup,'instance'|'device'>,channel:Observations,request:
 async function visit(data:Visit){
  const {config,device,scope,instance,accountRevision,source,phase}=data;
  const requestKey={installationId:config.installationId,accountId:instance.ownerAccount};
- const db=new SQL(config.databaseUrl,{max:2}),reader=new SQL(data.reader,{max:1}),writer=new SQL(data.writer,{max:1});
+ const reader=new SQL(data.reader,{max:1}),writer=new SQL(data.writer,{max:1});
  const records=new SQL(data.consent.url,{max:2});
- let store:LocalIdentityPersistence|undefined;
+ let service:Awaited<ReturnType<typeof startPermanentApplication>>|undefined;
  try{
-  stage='open';
-  const migrations=(await readMigrationManifest(true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true))
-    .map(({version,digest})=>({version,digest}));
-  expect(migrations).toHaveLength(53);
-  store=await LocalIdentityPersistence.start(db,await LocalSecurityAnchor.load(config.securityDirectory),{
-   installationId:config.installationId,origin:config.origin,profileDigest:config.profileDigest,
-   profilePreimage:identityProfilePreimage(config),migrations});
+  stage='provision';
   const observations:Observations={peer,requests:new WeakMap()};
   const codes=new WeakMap<Request,VerifiedClient>(),offers=new WeakMap<Request,unknown>();
   const at=()=>Date.now()+(phase==='save'?0:31*86400000);
   const candidate=():VerifiedClient=>({...requestKey,registrationId:device.id,nativeGeneration:1,generation:1,at:at(),
    binding:{deviceId:instance.physicalDevice,instanceId:instance.instance,applicationId:instance.application,kind:'application',issuer:'fixture'}});
   let mismatch=false;
-  const clients:ClientProvision={db:records,key:Buffer.from(data.consent.key,'hex'),
+  let onOffer:(()=>void)|undefined,pauseRead:(()=>Promise<void>)|undefined;
+  const consent=new Proxy(records,{get(target,key){
+   if(key!=='begin'){return Reflect.get(target,key);}
+   if(!pauseRead){return target.begin.bind(target);}
+   const wait=pauseRead;
+   pauseRead=undefined;
+   return async(work:SQL.TransactionContextCallback<unknown>)=>{
+    await wait();
+    return target.begin(work);
+   };
+  }});
+  const clients:ClientProvision={db:phase==='read'?consent:records,key:Buffer.from(data.consent.key,'hex'),
    policy:{...requestKey,system,provisionedOwner:requestKey.accountId},now:at,
    account:()=>({...requestKey,revision:accountRevision,system:[],projects:(['read','capture','search'] as const).map(action=>({...scope,action}))}),
    managedIds:[device.id],observe:r=>codes.get(r),display:id=>id===device.id?{device:'Dell',app:'Codex'}:undefined,
@@ -107,9 +110,42 @@ async function visit(data:Visit){
     process.send!({kind:'lookup',grant,native,id});
    });
   };
-  const application=await createResumeApplication({store,config,observations,clients,options:options(data,source),
-   writer,reader,observe,human:()=>undefined,peer:()=>peer,offer:r=>offers.get(r),dashboard:'dashboard',
-   codexMachines:device.id+':'+createHash('sha256').update('Bearer '+device.secret).digest('hex')});
+  const host:PermanentHost={config,observations,clients,options:options(data,source),
+   writer,reader,observe,human:()=>undefined,peer:()=>peer,offer:r=>{onOffer?.();return offers.get(r);},
+   codexMachines:device.id+':'+createHash('sha256').update('Bearer '+device.secret).digest('hex')};
+  if(phase==='save'){
+   stage='refuse-start';
+   await expect(startPermanentApplication({...host,config:{...config,location:'cloud'}}))
+    .rejects.toThrow('permanent_hosted_unsupported');
+   await expect(startPermanentApplication({...host,clients:{...clients,managedIds:[]}}))
+    .rejects.toThrow('permanent_provisioning_required');
+   await expect(startPermanentApplication({...host,codexMachines:host.codexMachines.replace(device.id,randomUUID())}))
+    .rejects.toThrow('permanent_provisioning_required');
+   const {offer,...withoutOffer}=host;
+   await expect(startPermanentApplication(withoutOffer as PermanentHost)).rejects.toThrow('permanent_provisioning_required');
+   const inherited=Object.assign(Object.create({offer}),withoutOffer);
+   await expect(startPermanentApplication(inherited)).rejects.toThrow('permanent_provisioning_required');
+   // The application rejects a shared journal connection after lease acquisition.
+   // The next startup on this same database must be able to acquire the lease.
+   await expect(startPermanentApplication({...host,reader:writer})).rejects.toThrow('denied');
+  }
+  stage='open';
+  const cwd=process.cwd();
+  try{
+   if(phase==='save'){process.chdir('..');}
+   service=await startPermanentApplication(host);
+   if(phase==='save'){
+    const asset=await service.fetch(new Request(config.origin+'/assets/app.js'));
+    expect(asset.status).toBe(200);
+    const release=await Bun.file(new URL('../release.json',import.meta.url)).json();
+    expect(createHash('sha256').update(new Uint8Array(await asset.arrayBuffer())).digest('hex'))
+     .toBe(release.inputs['dashboard/app.js']);
+   }
+  }finally{process.chdir(cwd);}
+  const application=service.fetch;
+  const dashboard=await application(new Request(config.origin+'/dashboard'));
+  expect(dashboard.status).toBe(200);
+  expect(await dashboard.text()).toContain('data-client-consent="v2"');
   async function caps(client:VerifiedClient|undefined,generation=1,target=scope){
    const params=new URLSearchParams({group_id:target.groupId,workspace_id:target.workspaceId});
    const req=new Request(config.origin+'/api/local-machine/capabilities?'+params,{headers:{Authorization:'Bearer '+device.secret}});
@@ -181,7 +217,7 @@ async function visit(data:Visit){
    expect(await events()).toBe(2);
    return;
   }
-  expect((await caps(candidate())).status).toBe(200);
+  if(phase==='save'){expect((await caps(candidate())).status).toBe(200);}
   expect((await caps(undefined)).status).toBe(403);
   expect((await caps(candidate(),0)).status).toBe(401);
   expect((await caps(candidate(),2)).status).toBe(401);
@@ -210,9 +246,32 @@ async function visit(data:Visit){
   expect(Number.isFinite(Date.parse(answer.response.decision.decidedAt))).toBe(true);
   expect(answer.response.native).toEqual(JSON.parse(receipt.native));
   expect(await events()).toBe(1);
+  // Close synchronously from the existing capability read. Hold its first
+  // consent check so the service must refuse new calls but finish this one.
+  stage='close-read';
+  const reached=Promise.withResolvers<void>(),resume=Promise.withResolvers<void>();
+  let stopping:Promise<void>|undefined,closed=false;
+  onOffer=()=>{onOffer=undefined;stopping=service!.close().then(()=>{closed=true;});};
+  pauseRead=async()=>{reached.resolve();await resume.promise;};
+  const active=caps(candidate());
+  try{
+   await Promise.race([reached.promise,active.then(()=>{throw new Error('missing active read');})]);
+   expect(stopping).toBeDefined();
+   await expect(application(new Request(config.origin))).rejects.toThrow('permanent_application_closed');
+   expect(closed).toBe(false);
+  }finally{resume.resolve();}
+  expect((await active).status).toBe(200);
+  await stopping;
+  expect(closed).toBe(true);
  }finally{
-  await store?.close();
-  await Promise.all([db,writer,reader,records].map(connection=>connection.close()));
+  try{
+   if(service){
+    const closed=service.close();
+    expect(service.close()).toBe(closed);
+    await closed;
+    await expect(service.fetch(new Request(config.origin))).rejects.toThrow('permanent_application_closed');
+   }
+  }finally{await Promise.all([writer,reader,records].map(connection=>connection.close()));}
  }
 }
 

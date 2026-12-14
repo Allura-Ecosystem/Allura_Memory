@@ -42,7 +42,8 @@ type Provision={
 };
 function check(value:unknown):asserts value{if(!value){throw new Error('denied');}}
 
-export async function createResumeApplication(input:Provision){
+type TrackCapture=(transaction:Promise<unknown>)=>void;
+export async function createResumeApplication(input:Provision,trackCapture?:TrackCapture){
   const {store,config,options,peer,observe,reader,writer,human}=input;
   const {partition,device,key,repository}=options;
   check(store.workspaceGrantsReady&&store.semanticReady&&config.mode==='identity-only'&&
@@ -54,7 +55,7 @@ export async function createResumeApplication(input:Provision){
   if(policy){check(!options.mode&&input.reviews&&input.settings!==writer&&input.settings!==reader);}
   const inner=decisionMachine(store,config,writer,options,observe,()=>negotiated.getStore()===true,input.reviews,
     undefined,policy?.snapshot);
-  const bindings=input.clients&&bindMachines(input,input.clients,inner,native);
+  const bindings=input.clients&&bindMachines(input,input.clients,inner,native,trackCapture);
   const machines=bindings?.machines??inner;
   const lifecycle=verifyLifecycle(options,observe);
   // Preserve the real transport peer when admitting the internal session
@@ -194,17 +195,20 @@ export async function createResumeApplication(input:Provision){
 
 // The outermost machine facade covers both the ordinary and negotiated paths.
 // The native parser, limiter and proof queues still run before dispatch.
-function bindMachines(input:Provision,p:ClientProvision,inner:LocalMachineService,native:LocalMachineService){
+function bindMachines(input:Provision,p:ClientProvision,inner:LocalMachineService,native:LocalMachineService,trackCapture?:TrackCapture){
   const directory=new Set(p.managedIds);
   check(directory.size===p.managedIds.length&&p.db!==input.reader&&p.db!==input.writer&&p.db!==input.settings&&
     p.key.length===32&&p.policy.installationId===input.config.installationId);
-  type Slot={request:Request;signal:AbortSignal;identity?:unknown;deliver?:()=>Promise<void>;writing?:boolean};
+  type Slot={request:Request;signal:AbortSignal;identity?:unknown;deliver?:()=>Promise<void>;writing?:boolean;earlyFailure?:boolean};
   const slots=new AsyncLocalStorage<Slot>();
   type Proof=Parameters<LocalMachineService['capabilities']>[0];
   async function run<T>(proof:Proof,scope:ResumeScope,action:AppRight,signal:AbortSignal|undefined,
     work:()=>Promise<T>,caps=false){
     const slot=slots.getStore();
     check(slot);
+    // The permanent transport checks capabilities again before delivery.
+    // An early capture error still owns this request's consent lock.
+    if(caps&&slot.earlyFailure){throw new LocalIdentityError('unknown');}
     const deadline=signal?AbortSignal.any([slot.signal,signal]):slot.signal;
     deadline.throwIfAborted();
     const current=await native.capabilities(proof,scope,deadline);
@@ -260,12 +264,17 @@ function bindMachines(input:Provision,p:ClientProvision,inner:LocalMachineServic
           try{return await managedNativeWrite.run(write=>{nativeWrite=write;},work);}
           catch(error){
             if(nativeWrite){
+              slot.earlyFailure=true;
               early.reject(error);
               await Promise.allSettled([nativeWrite]);
             }
             throw error;
           }
         });
+        // Tell the lease owner when the full transaction settles, without delaying the reply.
+        const settled=()=>{delete slot.earlyFailure;};
+        void locked.then(settled,settled);
+        trackCapture?.(locked);
         result=await Promise.race([locked,early.promise]);
       }else{
         result=await client.read(access,async()=>{
