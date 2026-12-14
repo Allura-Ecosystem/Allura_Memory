@@ -1,0 +1,174 @@
+"""Rebuild the private 053 app from pinned sources. No installed or caller-selected inputs."""
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+
+from prepare import HERE, once
+from fixture_sources import DONOR, donor_files, render_scoped
+from release_inputs import verify_origins
+
+pilot = runpy.run_path(str(HERE / "pack-resume.test.py"))
+sha, read, require = (pilot[k] for k in ("sha", "read", "require"))
+inventory = runpy.run_path(str(HERE / "prepare-inventory.test.py"))
+COMBINED = ("src/resume-contract.ts", "src/resume.ts", "src/resume-assessment.ts")
+
+
+def compose(root, base):
+    modules = {name: (base / name).read_text() for name in pilot["ADDITIONS"]}
+    for name, text in modules.items():
+        require(text == (HERE / Path(name).name).read_text(), "Overlay changed " + name)
+
+    # The native package already uses its input budget. Join these three
+    # modules without changing any non-import statement or adding exclusions.
+    def body(text):
+        return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("import "))
+
+    def strip(text, imports):
+        for line in imports:
+            text = once(text, line + "\n", "")
+        return text
+
+    contract, store, assessment = COMBINED
+    joined = "\n".join([
+        modules[contract],
+        strip(modules[store], ["import {overviewLimits} from './resume-contract.ts';",
+              "import type {ResumeCitation,ResumeFields,ResumeItem,ResumeMode,ResumeRequest,ResumeResult,ResumeScope,ResumeVersion} from './resume-contract.ts';"]),
+        strip(modules[assessment], ["import {createHash} from 'node:crypto';",
+              "import {digest,type Authority,type Evidence,type Grant} from './resume.ts';",
+              "import type {ResumeScope,ResumeVersion} from './resume-contract.ts';"]),
+    ])
+    require(body(joined) == "\n".join(body(modules[k]) for k in COMBINED), "Unexpected source change")
+    for name, text in modules.items():
+        if name in (contract, assessment):
+            continue
+        code = re.sub(r"(?m)^(import [^\n]+ from ')\./resume-(contract|assessment).ts';$",
+                      r"\1./resume.ts';", text)
+        require(body(code) == body(text), "Unexpected statement change")
+        with (root / name).open("x") as output:
+            output.write(joined if name == store else code)
+
+
+def supervisor(output, root, base, inputs):
+    runtime = output / "run/foundation"
+    shutil.copytree(output / "unpacked", runtime)
+    (runtime / "node_modules").symlink_to(root / "node_modules", target_is_directory=True)
+    for name in ("src/db-test-target.ts", "scripts/test-db.ts", "scripts/with-toolchain.sh", "scripts/build-dashboard.ts"):
+        require(name not in inputs, "Runtime file collision")
+        shutil.copy2(base / name, runtime / name)
+    tests = runtime / "tests"
+    shutil.copytree(base / "tests", tests,
+                    ignore=shutil.ignore_patterns(*(Path(f).name for f in pilot["ADDITIONS"])))
+    for name in pilot["ADDITIONS"]:
+        target = name if name in inputs else "src/resume.ts"
+        (tests / Path(name).name).symlink_to("../" + target)
+    for name in ("resume-owned.ts", "inventory-browser.ts", "resume-inventory.test.ts", "resume-inventory-worker.test.ts"):
+        shutil.copy2(root / "tests" / name, tests / name)
+    (tests / "resume-permanent-worker.test.ts").write_bytes(
+        render_scoped("resume-permanent-worker.test.ts", donor_files(DONOR)))
+    for name in ("resume-permanent.test.ts", "permanent-browser.ts", "permanent-pair.ts"):
+        shutil.copy2(HERE / name, tests / name)
+    runner = tests / "resume-owned.ts"
+    runner.write_text(once(runner.read_text(), "worker:'inventory'", "worker:'permanent'|'inventory'"))
+    browser = tests / "inventory-browser.ts"
+    source = once(browser.read_text(), "await buildDashboard(assets);",
+                  "if(!await Bun.file('release.json').exists()){throw new Error('Missing package');}")
+    browser.write_text(once(source, "createDashboardHandler(api,assets,", "createDashboardHandler(api,'dashboard',"))
+    upgrade = tests / "resume-upgrade.ts"
+    start = "  return LocalIdentityPersistence.start"
+    upgrade.write_text(once(upgrade.read_text(), start, """  const target=(await readMigrationManifest(true,true,true,true,true,true,true,true,
+    true,true,true,true,true,true,true,true,true)).map(({version,digest})=>({version,digest}));
+  expect(target.slice(0,52)).toEqual(migrations);
+  expect(target).toHaveLength(53);
+  expect(target[52]?.digest).toBe('31e4ce65c41c873f0f6ea0688ab2af8ce6e73e837cc6b0674279545104b37042');
+  await upgradeLocalWorkspace(f.owner,config,true,true,true,undefined,true,true,true,true,
+    true,true,undefined,undefined,true,undefined,true,migrations[51]!.digest,target.slice(38).map(row=>row.digest));
+  migrations.push(target[52]!);
+""" + start))
+    for name, digest in inputs.items():
+        require(sha(runtime / name) == digest, "Changed service bytes")
+    require(sha(tests / "allura_actions.py") == sha(HERE.parent / "allura-actions/allura_actions.py"), "Client changed")
+    with (runtime.parent / "verify.sha").open("x") as manifest:
+        for path in sorted(runtime.rglob("*")):
+            if path.is_file():
+                print(sha(path), path.relative_to(runtime), sep="  ", file=manifest)
+    return runtime
+
+
+def main():
+    os.umask(0o077)
+    require(len(sys.argv) == 1, "No input paths or options accepted")
+    require(not any(os.getenv(k) for k in ("ALLURA_DISPOSABLE_DB_URL", "ALLURA_DISPOSABLE_DB")), "Unexpected database")
+    for key in ("HF_TOKEN", "HF_ACCESS_TOKEN"):
+        os.environ.pop(key, None)
+    before = {p.name: sha(p) for p in HERE.iterdir() if p.is_file()}
+    out = inventory["prepare_inventory"]()
+    print(out, flush=True)
+    root = out / "foundation"
+    base = Path(subprocess.check_output([sys.executable, "-IB", HERE / "pack-resume.test.py"], text=True).strip())
+    old = read(base / "unpacked/release.json")
+    pilot["verify_files"](base / "unpacked", old["inputs"])
+    os.environ["TMPDIR"] = str(out)
+    script = base / "foundation/scripts/pack-resume.ts"
+    require(sha(script) == old["packScriptSha256"], "Unexpected packer")
+    shutil.copy2(script, root / "scripts" / script.name)
+    compose(root, base / "unpacked")
+
+    def run(label, *args):
+        with (out / (label + ".log")).open("xb") as output:
+            subprocess.run(["sh", "scripts/with-toolchain.sh", *args], cwd=root, check=True,
+                           stdout=output, stderr=subprocess.STDOUT)
+
+    run("build", "bun", "scripts/pack-resume.ts", out / "trial")
+    receipt = read(out / "build.log")
+    archive = Path(receipt["tarball"]).resolve()
+    require(archive.is_relative_to(out / "trial") and sha(archive) == receipt["sha256"], "Unexpected archive")
+    dest = out / "unpacked"
+    with tarfile.open(archive) as bundle:
+        require(all(f.isfile() or f.isdir() for f in bundle), "Unexpected link")
+        bundle.extractall(dest, filter="data")
+    release = read(dest / "release.json")
+    inputs = release["inputs"]
+    pilot["verify_files"](dest, inputs)
+    require(release["packScriptSha256"] == old["packScriptSha256"] and
+            release["sourceHead"] == old["sourceHead"] and release["sourceDirty"] == old["sourceDirty"],
+            "Source changed")
+    require(len(inputs) == 165 and set(inputs) - old["inputs"].keys() ==
+            {"src/native-lifetime.ts", "migrations/053-system-device-lifetime.sql"} and
+            old["inputs"].keys() - set(inputs) == {COMBINED[0], COMBINED[2]}, "Unexpected delta")
+    for name, digest in old["inputs"].items():
+        if name.startswith("migrations/") or name in ("src/core-release.ts", "bun.lock"):
+            require(inputs[name] == digest, "Changed baseline " + name)
+    run("validation", "bun", "-e", """
+      import * as verify from './src/core-release.ts';
+      import {systemLifetimeManifestMatches} from './src/local-identity-contract.ts';
+      import {readMigrationManifest} from './src/persistence.ts';
+      const root='../unpacked';
+      const {inputs}=await verify.verifyCoreRelease(root);
+      await verify.verifyApprovedSemanticRelease(root);
+      await verify.verifyOwnerCapacityRelease(root);
+      await verify.verifyWorkspaceGrantsRelease(root);
+      const rows=(await readMigrationManifest(...Array(17).fill(true))).map(({version,digest})=>({version,digest}));
+      const packed=Object.entries(inputs).filter(([path])=>path.startsWith('migrations/')).sort()
+        .map(([path,digest])=>({version:Number(path.substring(11,14)),digest}));
+      if(!systemLifetimeManifestMatches(packed,rows))throw Error('migration mismatch');
+    """)
+    origins = verify_origins(inputs, pilot["ADDITIONS"], COMBINED, root)
+    (out / "origins.json").write_text(json.dumps(origins, indent=2) + "\n")
+    runtime = supervisor(out, root, base / "foundation", inputs)
+    shutil.copytree(runtime / "tests", root / "tests", symlinks=True, dirs_exist_ok=True)
+    run("types", "bun", "run", "typecheck")
+    run("lint", "node", "node_modules/eslint/bin/eslint.js", "src/resume*.ts", "src/client-consent.ts",
+        "tests/resume-permanent*.ts", "tests/permanent-*.ts", "tests/resume-client-fixture.ts", "tests/resume-bind-worker.test.ts", "--max-warnings", "0")
+    require(before == {p.name: sha(p) for p in HERE.iterdir() if p.is_file()}, "Overlay changed")
+    (out / "verified.json").write_text(json.dumps(dict(files=before, archive=receipt, inputs=inputs,
+                                                      pilot=str(base.name)), indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,13 @@
 // Inserted inside LocalAccount. Keep the original account forms in their owner.
 const scope=currentScope;
+// Anonymous pending markers survive tab navigation only in this account
+// epoch. They never include a ticket, actor, recipient or operation payload.
+const pendingOwner=JSON.stringify([sessionEpoch.current,session?.installation?.installationId,
+  session?.self.loginName,session?.accountRevision,session?.state]);
+useLayoutEffect(()=>{
+  const markers=pendingApp.current;
+  return ()=>{markers.clear();};
+},[pendingOwner]);
 const boundary=JSON.stringify([sessionEpoch.current,session?.installation,session?.self.loginName,session?.accountRevision,
   session?.state,scope&&workspaceKey(scope),scope?.kind,scope?.capabilities]);
 // Hide a one-time proof on navigation. Keep the operation for status and
@@ -42,7 +50,7 @@ function recheckAccess(){
 }
 
 return <div ref={accountRoot}>
-  <WorkspaceNavigation key={boundary} profile={profile} session={session} scope={scope} choices={choices}
+  <WorkspaceNavigation key={boundary} pendingApp={pendingApp} profile={profile} session={session} scope={scope} choices={choices}
     keyFor={workspaceKey} choose={key=>{clearPrivate();chooseWorkspace(key);}} busy={busy}
     signOut={()=>void run(()=>signOut())} transport={transport.current} claims={ownerClaim}
     notice={notice} clearPrivate={clearPrivate} recheckAccess={recheckAccess}

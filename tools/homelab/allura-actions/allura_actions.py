@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import uuid
 
 HOME = Path.home()
+DECISIONS = "allura-decisions-v1"
 PROTOCOL = "2025-03-26"
 CLIENT = {"name": "allura-actions", "version": "1"}
 IDENTITY = "allura://identity/capabilities"
@@ -117,7 +118,7 @@ def select_project(path, name, args):
             and parsed.port != 0, "invalid_origin")
     routes, workspaces = {}, set()
     for row in config["projects"]:
-        require(row.keys() <= {"label", "aliases", "group", "workspace", "device_sha256", "actions", "persistent"})
+        require(row.keys() <= {"label", "aliases", "group", "workspace", "device_sha256", "actions", "persistent", "decisions"})
         require(identifier(row["workspace"]) and row["workspace"] not in workspaces
                 and re.fullmatch("[0-9a-f]{64}", row["device_sha256"])
                 and type(row.get("aliases", [])) is list and type(row.get("persistent", False)) is bool
@@ -131,6 +132,9 @@ def select_project(path, name, args):
     require(isinstance(label, str) and label.strip(), "project_required")
     row = routes.get(normalize(label))
     require(row is not None and ("project" in args or row["label"] == label), "project_unavailable")
+    require("decisions" not in row or row["decisions"] == DECISIONS, "decision_contract_unavailable")
+    if name == SAVE and "decisions" in row:
+        require(len(args["source"].encode("utf-16-le")) <= 400, "invalid_size")
     if "actions" in row:
         require(type(row["actions"]) is list and name in row["actions"]
                 and set(row["actions"]) <= NEEDED.keys(), "action_unavailable")
@@ -201,7 +205,9 @@ class Session:
         return result
 
     def verify(self, name):
-        init = self.rpc("initialize", dict(protocolVersion=PROTOCOL, capabilities={}, clientInfo=CLIENT))
+        self.decisions = "decisions" in self.row
+        offer = {"experimental": {"allura/decisions": {"contract": DECISIONS}}} if self.decisions else {}
+        init = self.rpc("initialize", dict(protocolVersion=PROTOCOL, capabilities=offer, clientInfo=CLIENT))
         require(init["serverInfo"]["name"] == "allura-local-machine" and init["protocolVersion"] == PROTOCOL)
         self.rpc("notifications/initialized", {}, notify=True)
         identity, = self.rpc("resources/read", {"uri": IDENTITY})["contents"]
@@ -212,6 +218,12 @@ class Session:
                 and cap["resource"] == self.row["origin"]
                 and self.scoped(cap) and identifier(self.machine)
                 and sha(self.machine.encode()) == self.row["device_sha256"], "identity_mismatch")
+        if self.decisions:
+            require(cap.get("decisionContract") == DECISIONS, "decision_contract_unavailable")
+            self.generation = cap["generation"]
+            require(positive(self.generation))
+        else:
+            require("decisionContract" not in cap, "decision_contract_unavailable")
         expiry = cap["expiresAt"]
         if expiry == "until-revoked":
             require(self.row.get("persistent") is True, "unexpected_lifetime")
@@ -232,7 +244,10 @@ class Session:
         result = self.rpc("tools/call", dict(name=name, arguments=arguments))
         body = result["structuredContent"]
         require(body["contract"] == "allura-consumer-v2")
-        return body["data"], result.get("_meta") or {}
+        meta = result.get("_meta", {})
+        require(type(meta) is dict and ("decisions" in meta) == self.decisions,
+                "decision_contract_unavailable")
+        return body["data"], meta
 
 
 @contextmanager
@@ -256,6 +271,99 @@ def connected(row, name):
                 process.kill()
 
 
+def positive(value):
+    return type(value) is int and 0 < value < 2 ** 53
+
+
+def timestamp(value):
+    require(isinstance(value, str) and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z", value))
+    return datetime.fromisoformat(value)
+
+
+def decision_header(session, meta, *, query=None):
+    row = meta["decisions"]
+    common = {"contract", "machineId", "generation", "groupId", "workspaceId", "verifiedAt", "native"}
+    fields = {"policy"} if query is None else {"item", "requested", "effective", "coverage", "query"}
+    if query is None and "approval" in row:
+        fields.add("approval")
+    if "review" in row:
+        fields.add("review")
+        item = row["item"] if query is not None else row.get("approval")
+        review = row["review"]
+        require(item and item["actor"] == "human" and review.keys() ==
+                {"decision", "receiptId", "policyRevision", "version", "sourceId"}
+                and review["decision"] == "human-review-v1" and positive(review["policyRevision"])
+                and positive(review["version"])
+                and all(review[key] == item[key] for key in review.keys() - {"decision"}))
+    if query is None and "historical" in row:
+        require(row["historical"] is True and row["policy"] is not None)
+        fields.add("historical")
+    require(row.keys() == common | fields and row["contract"] == DECISIONS and session.scoped(row)
+            and row["machineId"] == session.machine and positive(row["generation"])
+            and row["generation"] == session.generation)
+    verified = timestamp(row["verifiedAt"])
+    require(0 <= (datetime.now(timezone.utc) - verified).total_seconds() <= 60)
+    native = row["native"]
+    if query is not None:
+        require(row["query"] == query and row["coverage"] in ("complete", "partial")
+                and row["requested"] in ("Auto", "SOC 2") and row["effective"] in (row["requested"], "Held"))
+        if row["item"] is None:
+            require(native is None)
+            return row
+    if native is not None or query is None:
+        require(native.keys() == {"receiptId", "proposalId", "eventId", "digest", "acceptedAt"}
+            and all(identifier(native[k]) for k in ("receiptId", "proposalId", "eventId"))
+            and re.fullmatch("[0-9a-f]{64}", native["digest"]) and timestamp(native["acceptedAt"]) <= verified)
+    item = row["item"] if query is not None else row["policy"]
+    if item is not None:
+        mode = row["effective"] if query is not None else None
+        if mode == "Auto" and "review" in row:
+            mode = "SOC 2"
+        validate_decision(item, native, verified, mode)
+    return row
+
+
+def validate_decision(item, native, verified, mode):
+    base = {"receiptId", "actor", "sourceId", "version", "policyRevision", "state", "decidedAt"}
+    if mode is None:
+        require(item.keys() == base | {"reason"}
+                and ((item["state"], item["actor"]) in (("approved", "policy"), ("held", "agent"))))
+    else:
+        require(base | {"title", "decision", "why"} <= item.keys()
+                <= base | {"title", "decision", "why", "owner", "next", "change", "blocker"}
+                and item["state"] == "approved"
+                and (mode, item["actor"]) in (("Auto", "policy"), ("SOC 2", "human")))
+    require(positive(item["version"]) and item["version"] == 1 and positive(item["policyRevision"])
+            and identifier(item["receiptId"]) and item["receiptId"] not in (native or {}).values()
+            and timestamp(item["decidedAt"]) <= verified
+            and (native is None or timestamp(native["acceptedAt"]) <= timestamp(item["decidedAt"])))
+    for key in (item.keys() - base) | {"sourceId"}:
+        text = item[key]
+        require(isinstance(text, str) and text.strip() and "\0" not in text
+                and len(text.encode("utf-16-le")) <= (400 if key == "sourceId" else 4096))
+
+
+def bound_policy(session, meta, receipt, pending):
+    row = decision_header(session, meta)
+    require(row["native"] == dict(receiptId=receipt["receipt_id"], proposalId=pending["id"],
+                                  eventId=receipt["event_id"], digest=receipt["digest"],
+                                  acceptedAt=receipt["accepted_at"]))
+    policy = row["policy"]
+    # Only the original hold and capture belong to the immutable client pin.
+    independent = policy and policy["state"] == "held" and policy["reason"] == "independent review"
+    if "approval" in row:
+        require((independent or policy and "review" in row) and pending["state"] == "approved" and pending["currentVersion"] == 1)
+        approval = row["approval"]
+        validate_decision(approval, row["native"], timestamp(row["verifiedAt"]), "SOC 2")
+        require(all(approval[key] == policy[key] for key in ("sourceId", "version", "policyRevision"))
+                and approval["receiptId"] != policy["receiptId"]
+                and timestamp(approval["decidedAt"]) >= timestamp(policy["decidedAt"]))
+    elif independent:
+        require(pending["state"] != "approved")
+    return dict(native=row["native"], policy=policy)
+
+
 def ask(session, args):
     limit = args.get("limit", 5)
     data, meta = session.call("memory_search", query=args["query"], limit=limit)
@@ -273,10 +381,22 @@ def ask(session, args):
         eligible, indexed = meta["eligible"], meta["indexed"]
         require(type(eligible) is type(indexed) is int and 0 <= indexed <= eligible)
         coverage = "complete" if indexed == eligible else "partial"
+    require(type(meta.get("degraded", False)) is bool)
     if meta.get("degraded"):
         coverage = "degraded"
-    return dict(status="approved_matches" if items else "no_approved_match", items=items,
-                index_coverage=coverage, history="unavailable" if args.get("include_history") else "off")
+    result = dict(status="approved_matches" if items else "no_approved_match", items=items,
+                  index_coverage=coverage, history="unavailable" if args.get("include_history") else "off")
+    if session.decisions:
+        row = decision_header(session, meta, query=args["query"])
+        combined = row["coverage"] if coverage == "complete" else coverage
+        result.update(coverage=combined, decision_coverage=row["coverage"], decision=row["item"],
+                      requested=row["requested"], effective=row["effective"], verified_at=row["verifiedAt"],
+                      native=row["native"])
+        if row["item"]:
+            result["status"] = "approved_matches"
+        elif not items and combined != "complete":
+            result["status"] = "coverage_incomplete"
+    return result
 
 
 def proposal(session, data):
@@ -291,22 +411,60 @@ def proposal(session, data):
             and type(pending["version"]) is int and pending["version"] == 1
             and type(pending["currentVersion"]) is int and pending["currentVersion"] >= 1
             and pending["state"] in ("pending", "needs_evidence", "approved", "rejected"))
+    if session.decisions:
+        require(receipt.keys() == {"principal_id", "group_id", "workspace_id", "version", "digest_version",
+                                   "persistence", "promotion", "event_id", "receipt_id", "digest",
+                                   "accepted_at", "proposal", "indexing"} and receipt["indexing"] == "pending"
+                and receipt["proposal"] == "not_generated"
+                and pending.keys() == {"id", "version", "currentVersion", "state"})
     return receipt, pending
 
 
-def inspect_item(session, proposal_id, expected=None, content=None):
-    data, _ = session.call("memory_get", kind="pending", id=proposal_id)
+def check_pins(folder, proposal_id):
+    # Older receipts were keyed only by operation hash. Consult local
+    # fingerprints only, never issue a history query or require a key.
+    if not folder.exists():
+        return None
+    private(folder, directory=True)
+    pin = None
+    for path in folder.iterdir():
+        if re.fullmatch("[0-9a-f]{64}", path.name):
+            private(path)
+            entry = decode(path.read_bytes())
+            if entry.get("id") == proposal_id:
+                require(pin is None or pin == entry)
+                pin = entry
+    return pin
+
+
+def inspect_item(session, proposal_id, pin=None, content=None):
+    data, meta = session.call("memory_get", kind="pending", id=proposal_id)
     receipt, pending = proposal(session, data)
     source = data["source"]
     prefix = "Captured evidence:\n"
     summary = source["summary"]
     require(pending["id"] == proposal_id and source["eventId"] == receipt["event_id"]
             and summary.startswith(prefix) and len(prefix) < len(summary) <= 1509)
-    if expected is not None:
-        require(sha(encode(receipt)) == expected and summary == prefix + content[:1490])
+    if pin is not None:
+        require(sha(encode(receipt)) == pin["receipt_sha256"] and receipt["digest"] == pin["digest"])
+        require("policy_sha256" not in pin or session.decisions)
+    if content is not None:
+        require(summary == prefix + content[:1490])
     result = dict(status="verified", type="proposal", id=proposal_id, state=pending["state"],
                   review_version=pending["currentVersion"])
-    if expected is None and pending["currentVersion"] == 1:
+    if session.decisions:
+        require(data.keys() == {"captureReceipt", "pending", "source"} and source.keys() == {"summary", "eventId"})
+        binding = bound_policy(session, meta, receipt, pending)
+        current = pending["state"] == "pending" and pending["currentVersion"] == 1
+        if pin is not None and "policy_sha256" in pin:
+            require(sha(encode(binding)) == pin["policy_sha256"])
+        if not current or meta["decisions"].get("historical"):
+            result["historical_policy"] = binding["policy"]
+            binding["policy"] = None
+        result.update(binding)
+        if "approval" in meta["decisions"]:
+            result["approval"] = meta["decisions"]["approval"]
+    if content is None and pending["currentVersion"] == 1:
         result["original_excerpt"] = summary[len(prefix):]
     return result
 
@@ -343,20 +501,30 @@ def save(session, args, folder):
             if "id" in entry:
                 require(identifier(entry["id"]) and re.fullmatch("[0-9a-f]{64}", entry["receipt_sha256"]))
         else:
-            entry = {"digest": digest}
+            entry = {"digest": digest, "contract": session.row.get("decisions")}
             store(path, entry)
         if "id" not in entry:
+            require(entry.get("contract") == session.row.get("decisions"), "operation_key_conflict")
             try:
-                data, _ = session.call("memory_add", **capture_arguments(args))
+                data, meta = session.call("memory_add", **capture_arguments(args))
                 receipt, pending = proposal(session, data)
                 require(receipt["digest"] == digest)
+                if session.decisions:
+                    require(data.keys() == {"captureReceipt", "pending"})
+                    binding = bound_policy(session, meta, receipt, pending)
+                    require(binding["policy"] is not None)
+                    entry["policy_sha256"] = sha(encode(binding))
                 entry.update(id=pending["id"], receipt_sha256=sha(encode(receipt)))
                 store(path, entry)
             except Exception:
+                if session.decisions:
+                    return dict(error="save_unverified", reconcile="Keep the same key, source and content. "
+                                "Do not start a new save. If delivery remains unclear, "
+                                "verify it with the project owner or operator.")
                 return dict(error="save_unverified", reconcile="Keep the original key and payload. "
                             "Verify delivery before retrying.")
         try:
-            return inspect_item(session, entry["id"], entry["receipt_sha256"], content)
+            return inspect_item(session, entry["id"], entry, content)
         except Exception:
             return dict(error="readback_unverified", id=entry["id"],
                         reconcile="Check this saved item in the original project. Do not save again.")
@@ -372,7 +540,8 @@ def execute(path, name, args):
             if name == ASK:
                 result.update(ask(session, args))
             elif name == CHECK:
-                result.update(inspect_item(session, args["id"]))
+                pin = check_pins(path.parent / "receipts", args["id"])
+                result.update(inspect_item(session, args["id"], pin))
             else:
                 result.update(save(session, args, path.parent / "receipts"))
     except Blocked as exc:

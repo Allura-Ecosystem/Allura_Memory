@@ -53,3 +53,69 @@ Keep the complete save request within 8192 bytes including JSON escaping and met
 A known capture is checked by ID. For an uncertain delivery, reconcile using the identical arguments and original enrollment. The service serializes replay by key within that scope. No automatic retries run. A receipt proves initial capture only. The separate source read validates the event, original excerpt, receipt and current proposal state. Independent human approval remains required.
 
 Run the isolated fixture suite with `/usr/bin/python3 -IB test_allura_actions.py -v`. It needs no active account.
+
+## Beta 3 checkout proof
+
+The same three actions support an opt-in project field
+`"decisions": "allura-decisions-v1"`. The private test client offers that
+contract in `initialize.capabilities.experimental["allura/decisions"]`.
+The selected service advertises `decisionContract` on the authenticated
+device capability. Both sides must agree before Save. Omission on an
+ordinary project keeps the 052 path. Missing support, an unexpected
+extension or a different version blocks the selected action. The client
+never tries another project, device or delivery method. A future version on
+another route does not disable the selected project. Decision-enabled
+providers are limited to 200 UTF-16 units. Ordinary source limits still
+apply to legacy routes.
+
+The 052 consumer contract, tool names, native data and operation digest
+stay unchanged. Each selected response adds `_meta.decisions` with the
+contract, group, workspace, device, generation and UTC verification time.
+The client rejects observations older than 60 seconds or in the future.
+
+* Save and Check keep `id`, `state` and `review_version` for the native
+  proposal. `native` identifies its receipt, proposal, event, digest and
+  acceptance time. `policy` identifies a separate source version, policy
+  revision, actor, decision time, reason, state and receipt. An existing
+  native-only proposal has `policy: null`. A policy approval leaves the
+  underlying 052 proposal pending. After native review or a new version,
+  Check reports the current native state and moves the original binding to
+  `historical_policy`. It no longer reports that policy as effective.
+* Save reserves the digest and selected contract before sending and
+  refuses to downgrade an uncertain operation. It pins a hash of
+  the returned binding alongside the native receipt hash. A separate
+  get must agree with both. On `readback_unverified`, check the returned
+  ID. On `save_unverified`, preserve the original key, source, content
+  and enrollment for explicit reconciliation. Neither path retries.
+  Check needs just the original project and proposal ID. It compares
+  existing private fingerprints if available. A fresh client requires
+  neither receipt files nor the operation key.
+* Ask returns native approved `items` and an optional `decision` with a
+  dated source ID, version, reason (`why`) and policy receipt. It reports
+  the requested and effective modes, verification time and both coverage
+  values. Combined `coverage` is complete only when both are complete.
+  Empty incomplete results report `coverage_incomplete`. A separately
+  authorized reader gets the approved answer without the writer's
+  native pending identifiers or excerpt. History remains opt-in and
+  unavailable.
+
+Run `/usr/bin/python3 -IB tools/homelab/allura-actions/test_allura_actions.py`
+from the checkout. For the supervised integration proof see
+[Auto with the owner signed out](../enterprise-dashboard/README.md#auto-with-the-owner-signed-out).
+Only its temporary launcher selects the experimental service. The installed
+launcher, project configuration and enrollment are unchanged.
+
+### Independent review
+
+In a separately configured SOC 2 scope, Save returns a native pending
+proposal and a held policy receipt with reason `independent review`.
+Submitting it for review still leaves it pending. After an independent
+human approves the exact version, Ask exposes the authorized dated
+decision with `actor: human` and the native decision receipt. Check
+returns that same item under `approval`, keeps the original hold under
+`historical_policy`, and preserves the original `native` capture and digest.
+The immutable local pin covers only that original capture and hold.
+A reader cannot use Ask to obtain the writer's private proposal ID.
+
+The [supervised journey](../enterprise-dashboard/README.md#independent-review-in-a-disposable-scope)
+uses isolated identities. No real workspace is switched to this mode.

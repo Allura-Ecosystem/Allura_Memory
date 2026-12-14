@@ -1,4 +1,5 @@
 """Offline tests. All identities, connectors, records and clocks are synthetic."""
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -46,7 +47,7 @@ class Actions(unittest.TestCase):
                             event_id=uid(), receipt_id=uid(), digest=digest, persistence="succeeded",
                             promotion="not_requested")
         self.source = dict(eventId=self.receipt["event_id"], summary="Captured evidence:\n" + self.args["content"][:1490])
-        self.fail = None
+        self.fail_tool = None
         self.write_config()
         # Never invoke a real enrollment, including on a test failure.
         self.start = self.enterContext(patch.object(app.subprocess, "Popen"))
@@ -68,7 +69,7 @@ class Actions(unittest.TestCase):
         self.assertEqual(method, "tools/call")
         name = params["name"]
         self.calls.append(name)
-        if self.fail == name:
+        if self.fail_tool == name:
             raise RuntimeError("sensitive server error")
         if name == "memory_search":
             data = dict(groupId=self.row["group"], workspaceId=self.row["workspace"], items=self.items)
@@ -176,7 +177,7 @@ class Actions(unittest.TestCase):
         self.assertEqual(self.ask(project="garden")["status"], "approved_matches")
         self.items[0]["state"] = "pending"
         self.assertIn("error", self.ask(project="garden"))
-        self.fail = "memory_search"
+        self.fail_tool = "memory_search"
         self.assertEqual(self.ask(project="garden"), dict(project="Rain Garden", error="verification_failed"))
 
     def test_replay_uses_current_status_without_rewriting(self):
@@ -193,19 +194,20 @@ class Actions(unittest.TestCase):
             self.assertNotIn("fixture", path.read_text())
 
     def test_unknown_delivery_is_bound_to_payload(self):
-        self.fail = "memory_add"
-        self.assertEqual(self.save()["error"], "save_unverified")
+        self.fail_tool = "memory_add"
+        self.assertEqual(self.save(), dict(project="Rain Garden", error="save_unverified",
+                         reconcile="Keep the original key and payload. Verify delivery before retrying."))
         self.assertEqual(self.save(content="changed")["error"], "operation_key_conflict")
-        self.fail = None
+        self.fail_tool = None
         self.assertEqual(self.save()["state"], "pending")
         self.assertEqual(self.calls, ["memory_add", "memory_add", "memory_get"])
 
     def test_unknown_readback_keeps_id(self):
-        self.fail = "memory_get"
+        self.fail_tool = "memory_get"
         result = self.save()
         self.assertEqual(result["error"], "readback_unverified")
         self.assertEqual(result["id"], self.proposal["id"])
-        self.fail = None
+        self.fail_tool = None
         self.assertEqual(self.save()["state"], "pending")
         self.assertEqual(self.calls, ["memory_add", "memory_get", "memory_get"])
 
@@ -218,6 +220,233 @@ class Actions(unittest.TestCase):
         with patch.dict(self.source, summary="Captured evidence:\nwrong"):
             self.assertEqual(self.save()["error"], "readback_unverified")
         self.assertEqual(self.save()["state"], "pending")
+
+
+    def decisions(self):
+        self.row["decisions"] = "allura-decisions-v1"
+        self.write_config()
+        self.cap.update(decisionContract=self.row["decisions"], generation=1)
+        now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        self.receipt.update(accepted_at=now, indexing="pending", proposal="not_generated")
+        native = dict(proposalId=self.proposal["id"], receiptId=self.receipt["receipt_id"],
+                      eventId=self.receipt["event_id"], digest=self.receipt["digest"], acceptedAt=now)
+        self.policy = dict(state="approved", actor="policy", receiptId=uid(), sourceId="garden",
+                           version=1, policyRevision=1, decidedAt=now, reason="eligible routine evidence")
+        self.header = dict(groupId=self.row["group"], workspaceId=self.row["workspace"],
+                           contract=self.row["decisions"], machineId=self.machine,
+                           generation=1, native=native, verifiedAt=now)
+        self.answer = dict(self.policy, title="Garden", decision="Use rain barrels.", why="Save water.")
+        del self.answer["reason"]
+        self.search = dict(item=self.answer, query="Next steps", requested="Auto", effective="Auto", coverage="complete")
+        self.get_policy = self.policy
+        self.native_coverage = dict(eligible=5, indexed=2)
+
+        def extended(method, params, **kw):
+            response = self.rpc(method, params, **kw)
+            if method == "initialize":
+                self.assertEqual(params["capabilities"]["experimental"]["allura/decisions"]["contract"],
+                                 self.row["decisions"])
+            if method == "tools/call":
+                name = params["name"]
+                extra = self.search if name == "memory_search" else dict(
+                    policy=self.get_policy if name == "memory_get" else self.policy)
+                if name == "memory_get" and hasattr(self, "approval"):
+                    extra.update(approval=self.approval)
+                response["_meta"] = dict(self.native_coverage, decisions=dict(self.header, **extra))
+            return response
+        self.enterContext(patch.object(app.Session, "rpc", side_effect=extended))
+
+    def test_independent_review_is_separate_from_immutable_hold(self):
+        self.decisions()
+        self.policy.update(actor="agent", state="held", reason="independent review")
+        self.answer.update(actor="human", receiptId=uid())
+        self.search.update(requested="SOC 2", effective="SOC 2")
+        saved = self.save()
+        self.assertEqual(saved["policy"], self.policy)
+        self.proposal.update(state="approved")
+        self.assertEqual(set(self.check()), {"project", "error"})
+        self.approval = dict(self.answer)
+        self.assertEqual(self.ask(project="garden")["decision"], self.approval)
+        self.assertEqual(self.save()["approval"], self.answer)
+        self.assertEqual(self.calls.count("memory_add"), 1)
+        checked = self.check()
+        self.assertEqual(checked["historical_policy"], self.policy)
+        self.assertEqual(checked["native"], saved["native"])
+        self.assertIsNone(checked["policy"])
+        self.assertEqual(checked["approval"], self.answer)
+        for changes in (dict(sourceId="different"), dict(version=True), dict(policyRevision=2),
+                        dict(actor="policy"), dict(receiptId=self.policy["receiptId"]),
+                        dict(receiptId=self.receipt["event_id"]), dict(state="held"),
+                        dict(why=" "), dict(secret="unexpected"), dict(decidedAt="2022-01-01T00:00:00.000Z")):
+            with patch.dict(self.approval, changes):
+                self.assertEqual(set(self.check()), {"project", "error"})
+        for state in ("rejected", "pending", "needs_evidence"):
+            with patch.dict(self.proposal, state=state):
+                self.assertEqual(set(self.check()), {"project", "error"})
+        for changes in (dict(effective="Held"), dict(requested="Auto", effective="Auto")):
+            with patch.dict(self.search, changes):
+                self.assertEqual(set(self.ask(project="garden")), {"project", "error"})
+        with patch.dict(self.answer, actor="policy"):
+            self.assertEqual(set(self.ask(project="garden")), {"project", "error"})
+        with patch.dict(self.get_policy, receiptId=uid()):
+            self.assertEqual(set(self.check()), {"project", "error"})
+
+    def test_auto_requires_bound_independent_evidence_for_human_head(self):
+        self.decisions()
+        self.answer.update(actor="human", receiptId=uid())
+        self.assertEqual(set(self.ask(project="garden")), {"project", "error"})
+        review = dict(receiptId=self.answer["receiptId"], policyRevision=1, sourceId="garden", version=1,
+                      decision="human-review-v1")
+        self.search.update(review=review)
+        self.assertEqual(self.ask(project="garden")["decision"], self.answer)
+        for changes in (dict(receiptId=uid()), dict(sourceId="other"), dict(policyRevision=2),
+                        dict(version=True), dict(decision="policy"), dict(extra=True)):
+            with patch.dict(review, changes):
+                self.assertEqual(set(self.ask(project="garden")), {"project", "error"})
+        with patch.dict(self.answer, actor="policy"):
+            self.assertEqual(set(self.ask(project="garden")), {"project", "error"})
+        self.save()
+        self.proposal.update(state="approved")
+        self.approval = dict(self.answer)
+        self.assertEqual(set(self.check()), {"project", "error"})
+        self.header.update(review=review)
+        self.assertEqual(self.check()["approval"], self.answer)
+        with patch.dict(review, sourceId="other"):
+            self.assertEqual(set(self.check()), {"project", "error"})
+
+    def test_extension_required_before_writing(self):
+        self.row["decisions"] = "allura-decisions-v1"
+        self.write_config()
+        self.assertEqual(self.save()["error"], "decision_contract_unavailable")
+        self.cap.update(decisionContract="v2", generation=1)
+        self.assertEqual(self.save()["error"], "decision_contract_unavailable")
+        self.assertEqual(self.calls, [])
+
+    def test_separate_native_and_policy_receipts(self):
+        self.decisions()
+        saved = self.save()
+        self.assertEqual(saved["state"], "pending")
+        self.assertEqual(saved["policy"], self.policy)
+        self.assertEqual(saved["native"]["receiptId"], self.receipt["receipt_id"])
+        self.assertEqual(self.check()["policy"], saved["policy"])
+        self.assertEqual(self.save(), saved)
+        self.assertEqual(self.calls.count("memory_add"), 1)
+        self.get_policy = dict(self.policy, receiptId=uid())
+        self.assertEqual(self.save()["error"], "readback_unverified")
+        self.get_policy = None
+        self.assertEqual(self.save()["error"], "readback_unverified")
+        self.assertEqual(set(self.check()), {"project", "error"})
+        self.assertEqual(self.calls.count("memory_add"), 1)
+
+    def test_approved_search_and_decision_coverage(self):
+        self.decisions()
+        self.items.append(dict(id=uid(), knowledgeId=uid(), state="approved", excerpt="Native."))
+        result = self.ask(project="garden", include_history=True)
+        self.assertEqual(result["items"], self.items)
+        self.assertEqual(result["decision"], self.answer)
+        self.assertEqual(result["history"], "unavailable")
+        self.assertEqual(result["index_coverage"], "partial")
+        self.assertEqual(result["coverage"], "partial")
+        self.search.update(coverage="partial", item=None)
+        self.header["native"] = None
+        self.items.clear()
+        result = self.ask(project="garden")
+        self.assertEqual(result["status"], "coverage_incomplete")
+        self.assertEqual(result["coverage"], "partial")
+
+    def test_foreign_stale_and_malformed_decisions_disclose_nothing(self):
+        self.decisions()
+        for obj, changes in [(self.header, dict(groupId="other")), (self.header, dict(machineId=uid())),
+                             (self.header, dict(generation=True)), (self.header, dict(workspaceId=uid())),
+                             (self.header, dict(contract="older")),
+                             (self.header, dict(verifiedAt="2020-01-01T00:00:00.000Z")),
+                             (self.search, dict(query="other")), (self.search, dict(coverage="unknown")),
+                             (self.answer, dict(content="secret")), (self.answer, dict(version=True)),
+                             (self.answer, dict(why=" ")), (self.answer, dict(state="pending")),
+                             (self.answer, dict(receiptId=self.receipt["receipt_id"]))]:
+            with patch.dict(obj, changes):
+                result = self.ask(project="garden")
+                self.assertEqual(set(result), {"project", "error"})
+        for field in ("eventId", "receiptId", "proposalId", "digest", "acceptedAt"):
+            with patch.dict(self.header["native"], {field: uid()}):
+                self.assertEqual(set(self.check()), {"project", "error"})
+        self.get_policy = dict(self.policy, receiptId=uid())
+        self.assertEqual(self.save()["error"], "readback_unverified")
+        self.assertEqual(self.calls.count("memory_add"), 1)
+
+
+    def test_version_and_provider_limits_apply_only_on_selected_route(self):
+        self.other["decisions"] = "future"
+        self.write_config()
+        self.assertEqual(self.ask(project="garden")["status"], "no_approved_match")
+        self.assertEqual(self.ask(project="other")["error"], "decision_contract_unavailable")
+        self.row["decisions"] = app.DECISIONS
+        self.write_config()
+        for provider in ("x" * 201, "🌽" * 100 + "x"):
+            self.assertEqual(self.save(source=provider)["error"], "invalid_size")
+        self.assertEqual(self.start.call_count, 1)
+        self.assertFalse((self.path.parent / "receipts").exists())
+
+    def test_uncertain_delivery_cannot_downgrade(self):
+        self.decisions()
+        self.fail_tool = "memory_add"
+        self.assertEqual(self.save(), dict(project="Rain Garden", error="save_unverified",
+                         reconcile="Keep the same key, source and content. Do not start a new save. "
+                                   "If delivery remains unclear, verify it with the project owner or operator."))
+        self.assertEqual(self.calls, ["memory_add"])
+        del self.row["decisions"], self.cap["decisionContract"]
+        self.write_config()
+        self.fail_tool = None
+        with patch.object(app.Session, "rpc", side_effect=self.rpc):
+            self.assertEqual(self.save()["error"], "operation_key_conflict")
+        self.assertEqual(self.calls, ["memory_add"])
+
+    def test_check_pins_original_receipts_across_native_review(self):
+        self.decisions()
+        self.assertEqual(self.save()["state"], "pending")
+        with patch.dict(self.receipt, receipt_id=uid()):
+            with patch.dict(self.header["native"], receiptId=self.receipt["receipt_id"]):
+                self.assertEqual(set(self.check()), {"project", "error"})
+        self.get_policy = dict(self.policy, receiptId=uid())
+        self.assertEqual(set(self.check()), {"project", "error"})
+        self.get_policy = self.policy
+        for state, version in [("approved", 1), ("rejected", 1), ("pending", 2)]:
+            self.proposal.update(state=state, currentVersion=version)
+            reviewed = self.check()
+            self.assertEqual(reviewed["state"], state)
+            self.assertEqual(reviewed["historical_policy"], self.policy)
+            self.assertIsNone(reviewed["policy"])
+            self.assertEqual(self.save()["state"], state)
+            for invalid in (None, dict(self.policy, receiptId=uid())):
+                self.get_policy = invalid
+                self.assertEqual(set(self.check()), {"project", "error"})
+                self.assertEqual(self.save()["error"], "readback_unverified")
+            self.get_policy = self.policy
+        self.assertEqual(self.calls.count("memory_add"), 1)
+
+    def test_degraded_native_index_is_never_an_empty_complete_search(self):
+        self.decisions()
+        self.native_coverage.update(indexed=5, degraded=True)
+        self.search.update(item=None)
+        self.header.update(native=None)
+        result = self.ask(project="garden")
+        self.assertEqual(result["index_coverage"], "degraded")
+        self.assertEqual(result["coverage"], "degraded")
+        self.assertEqual(result["status"], "coverage_incomplete")
+
+    def test_complete_native_coverage_cannot_mask_partial_decisions_or_staleness(self):
+        self.decisions()
+        self.native_coverage.update(indexed=5)
+        self.search.update(coverage="partial")
+        self.assertEqual(self.ask(project="garden")["coverage"], "partial")
+        with patch.dict(self.search, item=None), patch.dict(self.header, native=None):
+            empty = self.ask(project="garden")
+            self.assertEqual(empty["index_coverage"], "complete")
+            self.assertEqual(empty["status"], "coverage_incomplete")
+            self.assertEqual(empty["items"], [])
+        for date in ("2020-01-01T00:00:00.000Z", "2099-01-01T00:00:00.000Z"):
+            self.header["verifiedAt"] = self.header["native"]["acceptedAt"] = self.answer["decidedAt"] = date
+            self.assertEqual(set(self.ask(project="garden")), {"project", "error"})
 
 
 class Stdio(unittest.TestCase):

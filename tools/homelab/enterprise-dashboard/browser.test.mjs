@@ -65,6 +65,13 @@ async function scenario(width){
       return route.fulfill({path:join(bundle,path.slice(8))});
     }
     const json=value=>route.fulfill({json:value});
+    if(path==='/auth/local/workspace/decision'){
+      const {groupId,workspaceId}=req.postDataJSON();
+      if(!scopes.some(s=>s.groupId===groupId&&s.workspaceId===workspaceId&&s.capabilities.includes('memory:read'))){
+        errors.push('unexpected Home scope');
+      }
+      return route.fulfill({status:404});
+    }
     if(path==='/auth/local/profile'){return json(mode);}
     if(path==='/auth/local/session'){sessionReads++;return json({contract,state:'ready',self:{displayName:'Alex Morgan',loginName},
       installation,checkedAt:new Date().toISOString(),displayContract,accountRevision:1,scopes,csrfToken:token,
@@ -499,6 +506,20 @@ async function scenario(width){
       assert.equal(submissions,1);
       await visit('Review');await button('Open review queue').waitFor();
       console.log('PASS manager-only, reviewer without approval, contributor submission, no-history graph and refreshed inspection');
+    }
+    if(process.argv.includes('--resume')){
+      mode=profile;
+      const {checkResume}=await import('./resume-browser.mjs');
+      await checkResume({page,origin,token,installation,studio,garden,blocked,manager,
+        setScopes:value=>{scopes=value;},reload,button,picker,focused,fits,picture,hold,width});
+      mode={...profile,workspaceGrants:true};
+      const {checkConnections}=await import('./connections-browser.mjs');
+      await checkConnections({page,origin,studio,garden,manager,key,heading,visit,
+        setScopes:value=>{scopes=value;},reload,button,picker,focused,fits,picture,hold,width});
+      await page.unroute(origin+'/auth/local/machines**');
+      const {checkBuzz}=await import('./buzz-browser.mjs');
+      await checkBuzz({page,origin,token,installation,studio,garden,key,heading,visit,
+        setScopes:value=>{scopes=value;},reload,button,picker,focused,fits,picture,hold,width});
     }
     scopes=[{...studio,kind:'home'}];
     mode={contract,origin,mode:'identity-only',installationLabel:'Studio laptop',location:'laptop',displayContract};

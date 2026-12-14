@@ -1,0 +1,267 @@
+--- a/src/local-identity-init.ts
++++ b/src/local-identity-init.ts
+@@ -9,3 +9,3 @@
+ import {LocalSecurityAnchor,rotationDigest,type SecurityHead} from './local-identity-anchor.ts';
+-import {migrationManifestMatches,displayMigrationManifestMatches,captureMigrationManifestMatches,workspaceMigrationManifestMatches,reviewMigrationManifestMatches,historyMigrationManifestMatches,laptopMigrationManifestMatches,policyMigrationManifestMatches,profilesMigrationManifestMatches,managerMigrationManifestMatches,workspaceGrantsManifestMatches,approvedSemanticManifestMatches,ownerCapacityManifestMatches,ownerInvitationManifestMatches,accessMigrationManifestMatches,exactKeys,localDigest,localGroup,localUUID,localAssert,newLocalToken,tokenDigest,publicDigest,type LocalIdentityConfig} from './local-identity-contract.ts';
++import {migrationManifestMatches,displayMigrationManifestMatches,captureMigrationManifestMatches,workspaceMigrationManifestMatches,reviewMigrationManifestMatches,historyMigrationManifestMatches,laptopMigrationManifestMatches,policyMigrationManifestMatches,profilesMigrationManifestMatches,managerMigrationManifestMatches,systemLifetimeManifestMatches,workspaceGrantsManifestMatches,approvedSemanticManifestMatches,ownerCapacityManifestMatches,ownerInvitationManifestMatches,accessMigrationManifestMatches,exactKeys,localDigest,localGroup,localUUID,localAssert,newLocalToken,tokenDigest,publicDigest,type LocalIdentityConfig} from './local-identity-contract.ts';
+ import {assertLocalIdentityPrivileges,withReservedIdentityTransaction} from './local-identity-persistence.ts';
+@@ -27,6 +27,6 @@
+  const [version]=await tx`SELECT max(version) AS latest FROM allura.schema_migrations`;
+- const workspaceGrants=version.latest===52,semantic=workspaceGrants||version.latest===51,capacity=semantic||version.latest===49,ownerInvites=capacity||version.latest===48,manager=ownerInvites||version.latest===47,profiles=manager||version.latest===46,policy=profiles||version.latest===45,laptop=policy||version.latest===44,history=laptop||version.latest===43,review=history||version.latest===42,access=review||version.latest===41,workspace=access||version.latest===40;
+- const expected=(await readMigrationManifest(true,true,true,true,workspace,access,review,history,laptop,policy,profiles,manager,ownerInvites,capacity,semantic,workspaceGrants)).map(({version,digest})=>({version,digest}));
++ const systemLifetime=version.latest===53,workspaceGrants=systemLifetime||version.latest===52,semantic=workspaceGrants||version.latest===51,capacity=semantic||version.latest===49,ownerInvites=capacity||version.latest===48,manager=ownerInvites||version.latest===47,profiles=manager||version.latest===46,policy=profiles||version.latest===45,laptop=policy||version.latest===44,history=laptop||version.latest===43,review=history||version.latest===42,access=review||version.latest===41,workspace=access||version.latest===40;
++ const expected=(await readMigrationManifest(true,true,true,true,workspace,access,review,history,laptop,policy,profiles,manager,ownerInvites,capacity,semantic,workspaceGrants,systemLifetime)).map(({version,digest})=>({version,digest}));
+  const actual=await tx`SELECT version,digest FROM allura.schema_migrations ORDER BY version`;
+- localAssert((workspaceGrants?workspaceGrantsManifestMatches:semantic?approvedSemanticManifestMatches:capacity?ownerCapacityManifestMatches:ownerInvites?ownerInvitationManifestMatches:manager?managerMigrationManifestMatches:profiles?profilesMigrationManifestMatches:policy?policyMigrationManifestMatches:laptop?laptopMigrationManifestMatches:history?historyMigrationManifestMatches:review?reviewMigrationManifestMatches:access?accessMigrationManifestMatches:workspace?workspaceMigrationManifestMatches:captureMigrationManifestMatches)(actual,expected),'conflict');
++ localAssert((systemLifetime?systemLifetimeManifestMatches:workspaceGrants?workspaceGrantsManifestMatches:semantic?approvedSemanticManifestMatches:capacity?ownerCapacityManifestMatches:ownerInvites?ownerInvitationManifestMatches:manager?managerMigrationManifestMatches:profiles?profilesMigrationManifestMatches:policy?policyMigrationManifestMatches:laptop?laptopMigrationManifestMatches:history?historyMigrationManifestMatches:review?reviewMigrationManifestMatches:access?accessMigrationManifestMatches:workspace?workspaceMigrationManifestMatches:captureMigrationManifestMatches)(actual,expected),'conflict');
+  await assertRestrictedIdentityRole(tx);
+@@ -198,4 +198,12 @@
+-export async function upgradeLocalWorkspace(owner:SQL,config:LocalIdentityConfig,access=false,review=false,history=false,operation?:HistoryOperation,laptop=false,policy=false,profiles=false,manager=false,ownerInvites=false,capacity=false,selection?:{installationId:string;ownerLogin:string},requiredCapacityDigest?:string,semantic=false,semanticDigests?:readonly string[],workspaceGrants=false,grantsDigest?:string){
++export async function upgradeLocalWorkspace(owner:SQL,config:LocalIdentityConfig,access=false,review=false,history=false,operation?:HistoryOperation,laptop=false,policy=false,profiles=false,manager=false,ownerInvites=false,capacity=false,selection?:{installationId:string;ownerLogin:string},requiredCapacityDigest?:string,semantic=false,semanticDigests?:readonly string[],workspaceGrants=false,grantsDigest?:string,lifetimePins?:readonly string[]){
++ let systemLifetime=lifetimePins!==undefined;
+  await ownerCheck(owner);
+- const expected=await readMigrationManifest(true,true,true,true,true,access,review,history,laptop||!!operation,policy||!!operation,profiles||!!operation,manager||!!operation,ownerInvites||!!operation,capacity||!!operation,semantic||!!operation,workspaceGrants||!!operation);
++ const expected=await readMigrationManifest(true,true,true,true,true,access,review,history,laptop||!!operation,policy||!!operation,profiles||!!operation,manager||!!operation,ownerInvites||!!operation,capacity||!!operation,semantic||!!operation,workspaceGrants||!!operation,systemLifetime||!!operation);
++ if(systemLifetime){
++  localAssert(Array.isArray(lifetimePins),'conflict');
++  localAssert(!operation&&!selection&&config.origin==='https://allura.home.arpa:8443'&&
++   config.location==='laptop'&&config.profileId==='local-direct-tls-v1'&&workspaceGrants&&grantsDigest!==undefined
++   &&systemLifetimeManifestMatches(expected.map(({version,digest})=>({version,digest})),expected)&&
++   lifetimePins.length===15&&expected.slice(38).every((row,index)=>row.digest===lifetimePins[index]),'conflict');
++ }
+  if(requiredCapacityDigest!==undefined){localAssert(capacity&&expected[48]?.digest===requiredCapacityDigest,'conflict');}
+@@ -224,6 +232,6 @@
+     head:i.security_head,committedAt:new Date(r.created_at).toISOString()};
+-  await anchor.reconcile(before,{id:r.id,sequence:Number(r.security_sequence),command:r.command,commandDigest:Buffer.from(r.request_digest).toString('hex')});
+   const actual=await tx`SELECT version,digest FROM allura.schema_migrations ORDER BY version`;
+   if(operation){
+-   workspaceGrants=actual.length===52;
++   systemLifetime=actual.length===53;
++   workspaceGrants=systemLifetime||actual.length===52;
+    semantic=workspaceGrants||actual.length===51;
+@@ -235,9 +243,10 @@
+    laptop=policy||actual.length===44;
+-   digests=digests.slice(0,workspaceGrants?52:semantic?51:capacity?49:ownerInvites?48:manager?47:profiles?46:policy?45:laptop?44:43);
+-  }
+-  const installed=(workspaceGrants?workspaceGrantsManifestMatches:semantic?approvedSemanticManifestMatches:capacity?ownerCapacityManifestMatches:ownerInvites?ownerInvitationManifestMatches:manager?managerMigrationManifestMatches:profiles?profilesMigrationManifestMatches:policy?policyMigrationManifestMatches:laptop?laptopMigrationManifestMatches:history?historyMigrationManifestMatches:review?reviewMigrationManifestMatches:access?accessMigrationManifestMatches:workspaceMigrationManifestMatches)(actual,digests);
+-  localAssert(installed||(workspaceGrants?approvedSemanticManifestMatches(actual,digests.slice(0,51)):semantic?ownerCapacityManifestMatches(actual,digests.slice(0,49)):capacity?ownerInvitationManifestMatches(actual,digests.slice(0,48)):ownerInvites?managerMigrationManifestMatches(actual,digests.slice(0,47)):manager?profilesMigrationManifestMatches(actual,digests.slice(0,46)):profiles?policyMigrationManifestMatches(actual,digests.slice(0,45)):policy?laptopMigrationManifestMatches(actual,digests.slice(0,44)):laptop?historyMigrationManifestMatches(actual,digests.slice(0,43)):history?reviewMigrationManifestMatches(actual,digests.slice(0,42)):review?accessMigrationManifestMatches(actual,digests.slice(0,41)):access?workspaceMigrationManifestMatches(actual,digests.slice(0,40)):captureMigrationManifestMatches(actual,digests.slice(0,39))),'conflict');
++   digests=digests.slice(0,systemLifetime?53:workspaceGrants?52:semantic?51:capacity?49:ownerInvites?48:manager?47:profiles?46:policy?45:laptop?44:43);
++  }
++  const installed=(systemLifetime?systemLifetimeManifestMatches:workspaceGrants?workspaceGrantsManifestMatches:semantic?approvedSemanticManifestMatches:capacity?ownerCapacityManifestMatches:ownerInvites?ownerInvitationManifestMatches:manager?managerMigrationManifestMatches:profiles?profilesMigrationManifestMatches:policy?policyMigrationManifestMatches:laptop?laptopMigrationManifestMatches:history?historyMigrationManifestMatches:review?reviewMigrationManifestMatches:access?accessMigrationManifestMatches:workspaceMigrationManifestMatches)(actual,digests);
++  localAssert(installed||(systemLifetime?workspaceGrantsManifestMatches(actual,digests.slice(0,52)):workspaceGrants?approvedSemanticManifestMatches(actual,digests.slice(0,51)):semantic?ownerCapacityManifestMatches(actual,digests.slice(0,49)):capacity?ownerInvitationManifestMatches(actual,digests.slice(0,48)):ownerInvites?managerMigrationManifestMatches(actual,digests.slice(0,47)):manager?profilesMigrationManifestMatches(actual,digests.slice(0,46)):profiles?policyMigrationManifestMatches(actual,digests.slice(0,45)):policy?laptopMigrationManifestMatches(actual,digests.slice(0,44)):laptop?historyMigrationManifestMatches(actual,digests.slice(0,43)):history?reviewMigrationManifestMatches(actual,digests.slice(0,42)):review?accessMigrationManifestMatches(actual,digests.slice(0,41)):access?workspaceMigrationManifestMatches(actual,digests.slice(0,40)):captureMigrationManifestMatches(actual,digests.slice(0,39))),'conflict');
+   await assertLocalIdentityPrivileges(tx,'conflict',true,true,access||installed,review||(access&&installed),history||(review&&installed),history&&(installed||laptop),laptop&&(installed||policy),policy&&(installed||profiles),profiles&&(installed||manager),semantic&&(installed||workspaceGrants));
++  if(operation){localAssert(history&&installed,'conflict');}
++  await anchor.reconcile(before,{id:r.id,sequence:Number(r.security_sequence),command:r.command,commandDigest:Buffer.from(r.request_digest).toString('hex')});
+   if(operation){
+-   localAssert(history&&installed,'conflict');
+    const command=operation.kind==='create-business'?'workspace_create_business':'history_'+operation.kind;
+@@ -271,3 +280,3 @@
+   if(!installed){
+-   const first=workspaceGrants?51:semantic?49:capacity?48:ownerInvites?47:manager?46:profiles?45:policy?44:laptop?43:history?42:review?41:access?40:39;
++   const first=systemLifetime?52:workspaceGrants?51:semantic?49:capacity?48:ownerInvites?47:manager?46:profiles?45:policy?44:laptop?43:history?42:review?41:access?40:39;
+    for(const migration of expected.slice(first)){
+--- a/src/local-identity-contract.ts
++++ b/src/local-identity-contract.ts
+@@ -185 +185,12 @@
+ }
++
++export function systemLifetimeManifestMatches(actual:unknown,expected:readonly {version:number;digest:string}[]):boolean{
++ if(!Array.isArray(actual)||actual.length!==53||expected.length!==53||
++    !workspaceGrantsManifestMatches(actual.slice(0,52),expected.slice(0,52))){return false;}
++ const row=actual[52];
++ return !!row&&Object.keys(row).sort().join(',')==='digest,version'&&row.version===53&&expected[52]?.version===53&&
++  createHash('sha256').update(JSON.stringify(expected.slice(0,52).map(r=>r.digest))).digest('hex')===
++   'b4fb8596efba1e41a4c9728f451261f5ec514461d606a4513c745bf9ae60cfda'&&
++  row.digest==='31e4ce65c41c873f0f6ea0688ab2af8ce6e73e837cc6b0674279545104b37042'&&
++  /^[a-f0-9]{64}$/.test(row.digest)&&row.digest===expected[52].digest;
++}
+--- a/src/local-machine-contract.ts
++++ b/src/local-machine-contract.ts
+@@ -9,3 +9,4 @@
+ export function machineActions(value:unknown):MachineAction[]{localAssert(Array.isArray(value)&&value.length>=1&&value.length<=2&&value.includes('memory:read')&&value.every(x=>x==='memory:read'||x==='memory:capture')&&new Set(value).size===value.length);return (value as MachineAction[]).slice().sort();}
+-export function parseMachineCommand(command:MachineCommand,value:unknown,reviewReady=false):Record<string,unknown>{
++export const systemGroup='allura-system',systemWorkspace='__PINNED_SYSTEM_WORKSPACE__';
++export function parseMachineCommand(command:MachineCommand,value:unknown,reviewReady=false,systemLifetimeReady=false):Record<string,unknown>{
+  if(command==='machine_grant'||command==='machine_ungrant'){
+@@ -24,3 +25,9 @@
+  if(Object.hasOwn(input,'approvedSearch')){localAssert(input.approvedSearch===true);out.approvedSearch=true;}
+- if(command==='machine_enroll'){const label=localLabel(input.label);localAssert(Buffer.byteLength(label)<=80);Object.assign(out,{groupId:localGroup(input.groupId),workspaceId:localUUID(input.workspaceId),label,ceiling:machineActions(input.ceiling),expiresAt:localISO(input.expiresAt)});}else{out.machineId=localUUID(input.machineId);}
++ if(command==='machine_enroll'){
++  const persistent=input.expiresAt==='until-revoked';
++  if(persistent){
++   localAssert(systemLifetimeReady&&reviewReady&&
++    (input.groupId===systemGroup)===(input.workspaceId===systemWorkspace));
++  }
++  const label=localLabel(input.label);localAssert(Buffer.byteLength(label)<=80);Object.assign(out,{groupId:localGroup(input.groupId),workspaceId:localUUID(input.workspaceId),label,ceiling:machineActions(input.ceiling),expiresAt:persistent?input.expiresAt:localISO(input.expiresAt)});}else{out.machineId=localUUID(input.machineId);}
+  if(command==='machine_rotate'){out.expectedGeneration=localRevision(input.expectedGeneration);}
+--- a/src/local-account-view.ts
++++ b/src/local-account-view.ts
+@@ -24,3 +24,3 @@
+   viewAssert(typeof grant.approvedSearch==='boolean'&&validDeviceCeiling(grant.ceiling));
+-  if(row.projectClient==='codex-dell'){
++  if(row.instanceDigest!==undefined){
+    viewAssert(projectWorkspace({groupId:grant.groupId,workspaceId:grant.workspaceId}));
+@@ -31,3 +31,3 @@
+   }
+-  viewAssert(grant.ceiling.includes('memory:read')||(row.projectClient==='codex-dell'&&!grant.ceiling.length));
++  viewAssert(grant.ceiling.includes('memory:read')||(row.instanceDigest!==undefined&&!grant.ceiling.length));
+   const scope=grant.groupId+'/'+grant.workspaceId;
+@@ -37,3 +37,3 @@
+ }
+-export type LocalMachineRow={projectClient?:'codex-dell';grantCount?:number;occupiesSlot?:boolean;grants?:MachineWorkspaceGrant[];credentialCeiling?:DeviceCeiling;machineId:string;label:string;groupId:string;workspaceId:string;generation:number;status:'current'|'revoked'|'expired';expiresAt:string;ceiling:DeviceCeiling};
++export type LocalMachineRow={instanceDigest?:string;grantCount?:number;occupiesSlot?:boolean;grants?:MachineWorkspaceGrant[];credentialCeiling?:DeviceCeiling;machineId:string;label:string;groupId:string;workspaceId:string;generation:number;status:'current'|'revoked'|'expired';expiresAt:string;ceiling:DeviceCeiling};
+ export function deviceActions(row:Pick<LocalMachineRow,'expiresAt'>,localSystemRotation:boolean):readonly ('rotate'|'revoke')[]{
+@@ -53,10 +53,12 @@
+   Object.keys(v).filter(key=>key!=='installerEligible').sort().join(',')===(summary?'capacity,contract,grantDetails,history,machines':hasCapacity?'capacity,contract,history,machines':'contract,history,machines')&&
+-  v.history==='all-unrevoked-and-eight-recent-revoked'&&Array.isArray(v.machines)&&v.machines.length<=(hasCapacity?33:20));
+- const seen=new Set<string>();
++  v.history==='all-unrevoked-and-eight-recent-revoked'&&Array.isArray(v.machines)&&v.machines.length<=(hasCapacity?33:19));
++ const seen=new Set<string>(),instances=new Set<string>();
+  const rows=v.machines.map(raw=>{
+   const row=object(raw);
+-  const project=Object.hasOwn(row,'projectClient');
+-  if(project){
+-   viewAssert(hasCapacity&&row.projectClient==='codex-dell'&&row.expiresAt==='until-revoked'&&
+-    projectWorkspace({groupId:row.groupId,workspaceId:row.workspaceId}));
++  const bound=Object.hasOwn(row,'instanceDigest');
++  viewAssert(bound===(row.expiresAt==='until-revoked'));
++  if(bound){
++   viewAssert(hasCapacity&&typeof row.instanceDigest==='string'&&/^[a-f0-9]{64}$/.test(row.instanceDigest)
++    &&!instances.has(row.instanceDigest));
++   instances.add(row.instanceDigest);
+   }
+@@ -70,3 +72,3 @@
+   viewAssert(!Object.hasOwn(row,'credentialCeiling')||validDeviceCeiling(row.credentialCeiling));
+-  const keys=Object.keys(row).filter(key=>key!==(summary?'grantCount':'grants')&&key!=='credentialCeiling'&&key!=='projectClient').sort().join(',');
++  const keys=Object.keys(row).filter(key=>key!==(summary?'grantCount':'grants')&&key!=='credentialCeiling'&&key!=='instanceDigest').sort().join(',');
+   viewAssert(keys===(hasCapacity?'ceiling,expiresAt,generation,groupId,label,machineId,occupiesSlot,status,workspaceId':
+@@ -85,3 +87,3 @@
+   }
+-  if(project){
++  if(bound){
+    const credential=row.credentialCeiling;
+@@ -89,14 +91,10 @@
+    viewAssert(row.status!=='expired'&&(!row.ceiling.length||(row.status==='current'&&row.ceiling.includes('memory:read'))));
+-  }else if(row.expiresAt==='until-revoked'){
++  }
++  if(bound&&!projectWorkspace({groupId:row.groupId,workspaceId:row.workspaceId})){
+    viewAssert(row.groupId==='allura-system'&&row.workspaceId==='__PINNED_SYSTEM_WORKSPACE__'
+     &&row.status!=='expired'&&(summary?row.grantCount===0:Array.isArray(row.grants)&&row.grants.length===0));
+-  }else{viewISO(row.expiresAt);}
++  }else if(!bound){viewISO(row.expiresAt);}
+   return row as unknown as LocalMachineRow;
+  });
+- const dedicated=rows.filter(row=>!row.projectClient&&row.expiresAt==='until-revoked'&&row.status==='current');
+- viewAssert(dedicated.length<=1);
+- if(!hasCapacity){
+-  viewAssert(rows.length-dedicated.length<=19);
+-  return {rows};
+- }
++ if(!hasCapacity){return {rows};}
+  const capacity=object(v.capacity);
+@@ -112,14 +110,17 @@
+ }
+-export type LocalMachineMutation={projectClient?:'codex-dell';contract:'allura-local-machine-v1';outcome:'enrolled'|'rotated'|'revoked';machineId:string;generation:number;expiresAt:string;machineSecret?:string;secretUnavailable?:true};
+-export function readLocalMachineMutation(value:unknown,action:'enroll'|'rotate'|'revoke',target?:Pick<LocalMachineRow,'machineId'|'generation'>&Partial<Pick<LocalMachineRow,'expiresAt'>>,enrollmentExpiry?:unknown,projectClient?:unknown):LocalMachineMutation{
++export type LocalMachineMutation={instanceDigest?:string;approvedSearch?:boolean;ceiling?:DeviceCeiling;contract:'allura-local-machine-v1';outcome:'enrolled'|'rotated'|'revoked';machineId:string;generation:number;expiresAt:string;machineSecret?:string;secretUnavailable?:true};
++export function readLocalMachineMutation(value:unknown,action:'enroll'|'rotate'|'revoke',target?:Pick<LocalMachineRow,'machineId'|'generation'>&Partial<Pick<LocalMachineRow,'expiresAt'>>,enrollmentExpiry?:unknown,instanceDigest?:unknown):LocalMachineMutation{
+  const v=object(value);
+- if(Object.hasOwn(v,'projectClient')||projectClient!==undefined){
+-  viewAssert(action==='enroll'&&enrollmentExpiry==='until-revoked'&&v.projectClient==='codex-dell'&&projectClient===v.projectClient);
++ if(action==='enroll'&&enrollmentExpiry==='until-revoked'){
++  viewAssert(typeof instanceDigest==='string'&&/^[a-f0-9]{64}$/.test(instanceDigest)&&v.instanceDigest===instanceDigest);
++  viewAssert(typeof v.approvedSearch==='boolean'&&validDeviceCeiling(v.ceiling)&&v.ceiling.includes('memory:read'));
++ }else{
++  viewAssert(!['instanceDigest','approvedSearch','ceiling'].some(key=>Object.hasOwn(v,key)));
+  }
+- const expected={enroll:'enrolled',rotate:'rotated',revoke:'revoked'}[action],hasSecret=Object.hasOwn(v,'machineSecret'),replay=Object.hasOwn(v,'secretUnavailable');if(v.contract!=='allura-local-machine-v1'||v.outcome!==expected||typeof v.machineId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v.machineId)||!Number.isSafeInteger(v.generation)||(v.generation as number)<1||typeof v.expiresAt!=='string'||((action==='enroll'?enrollmentExpiry:target?.expiresAt)==='until-revoked'?v.expiresAt!=='until-revoked':!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v.expiresAt)||!Number.isFinite(Date.parse(v.expiresAt)))||Object.keys(v).some(k=>!['contract','outcome','machineId','generation','expiresAt','projectClient','machineSecret','secretUnavailable'].includes(k))||(action==='enroll'?v.generation!==1:!target||v.machineId!==target.machineId||(action==='rotate'?v.generation!==target.generation+1:(v.generation as number)<target.generation))||(replay&&v.secretUnavailable!==true)||(action==='revoke'?hasSecret:hasSecret===replay)||(hasSecret&&(typeof v.machineSecret!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(v.machineSecret)))){throw new Error('invalid machine result');}return v as unknown as LocalMachineMutation;}
+-export function verifyMachineGrantMutation(value:unknown,action:'grant'|'revoke',row:Pick<LocalMachineRow,'machineId'|'generation'|'projectClient'>,scope:{groupId:string;workspaceId:string},capture=false,approvedSearch=false):void{
++ const expected={enroll:'enrolled',rotate:'rotated',revoke:'revoked'}[action],hasSecret=Object.hasOwn(v,'machineSecret'),replay=Object.hasOwn(v,'secretUnavailable');if(v.contract!=='allura-local-machine-v1'||v.outcome!==expected||typeof v.machineId!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v.machineId)||!Number.isSafeInteger(v.generation)||(v.generation as number)<1||typeof v.expiresAt!=='string'||((action==='enroll'?enrollmentExpiry:target?.expiresAt)==='until-revoked'?v.expiresAt!=='until-revoked':!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(v.expiresAt)||!Number.isFinite(Date.parse(v.expiresAt)))||Object.keys(v).some(k=>!['contract','outcome','machineId','generation','expiresAt','instanceDigest','approvedSearch','ceiling','machineSecret','secretUnavailable'].includes(k))||(action==='enroll'?v.generation!==1:!target||v.machineId!==target.machineId||(action==='rotate'?v.generation!==target.generation+1:(v.generation as number)<target.generation))||(replay&&v.secretUnavailable!==true)||(action==='revoke'?hasSecret:hasSecret===replay)||(hasSecret&&(typeof v.machineSecret!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(v.machineSecret)))){throw new Error('invalid machine result');}return v as unknown as LocalMachineMutation;}
++export function verifyMachineGrantMutation(value:unknown,action:'grant'|'revoke',row:Pick<LocalMachineRow,'machineId'|'generation'|'instanceDigest'>,scope:{groupId:string;workspaceId:string},capture=false,approvedSearch=false):void{
+  const result=object(value);
+- const project=action==='grant'&&row.projectClient==='codex-dell';
+- if(project){viewAssert(result.projectClient===row.projectClient&&projectWorkspace(scope));}
+- const keys=action==='grant'?'approvedSearch,ceiling,contract,generation,groupId,machineId,outcome,'+(project?'projectClient,':'')+'workspaceId':'contract,generation,groupId,machineId,outcome,workspaceId';
++ const project=action==='grant'&&row.instanceDigest!==undefined;
++ if(project){viewAssert(result.instanceDigest===row.instanceDigest&&projectWorkspace(scope));}
++ const keys=action==='grant'?'approvedSearch,ceiling,contract,generation,groupId,'+(project?'instanceDigest,':'')+'machineId,outcome,workspaceId':'contract,generation,groupId,machineId,outcome,workspaceId';
+  viewAssert(Object.keys(result).sort().join(',')===keys);
+--- a/src/local-identity-api.ts
++++ b/src/local-identity-api.ts
+@@ -1 +1,2 @@
++import {confirmInstance,type Observations} from './native-lifetime.ts';
+ import {createLocalMachineHandler} from './local-machine-api.ts';
+@@ -105,4 +106,7 @@
+ }
+-export function createLocalIdentityHandler(service:LocalIdentityService,config:LocalIdentityConfig,peer:(request:Request)=>string|null,now:()=>number=Date.now,machine?:LocalMachineService,laptopLogin?:string,codexMachines?:string):(request:Request)=>Promise<Response>{
+- const machineHandler=machine?createLocalMachineHandler(machine,config.origin,peer,service.limiterNow,codexMachines):undefined;
++export function createLocalIdentityHandler(service:LocalIdentityService,config:LocalIdentityConfig,peer:(request:Request)=>string|null,now:()=>number=Date.now,machine?:LocalMachineService,laptopLogin?:string,codexMachines?:string,observations?:Observations):(request:Request)=>Promise<Response>{
++ const systemChannel=(request:Request)=>!!observations&&config.location==='laptop'&&config.profileId==='local-direct-tls-v1'
++  &&config.origin==='https://allura.home.arpa:8443'&&new URL(request.url).origin===config.origin
++  &&peer(request)===observations.peer&&![...request.headers.keys()].some(key=>/^(?:cf-|forwarded$|x-forwarded-|x-real-ip$|x-allura-access-|via$)/i.test(key));
++ const machineHandler=machine?createLocalMachineHandler(machine,config.origin,peer,service.limiterNow,codexMachines,systemChannel,observations):undefined;
+  const machineRoutes:Readonly<Record<string,MachineCommand>>={'/auth/local/machines/enroll':'machine_enroll','/auth/local/machines/rotate':'machine_rotate','/auth/local/machines/revoke':'machine_revoke',
+@@ -286,3 +290,14 @@
+     context.csrfHex=Buffer.from(localToken(request.headers.get('X-Allura-CSRF')),'base64url').toString('hex');
+-    const input=parseMachineCommand(machineCommand,await body(request,controller.signal),machine.reviewReady);
++    const input=parseMachineCommand(machineCommand,await body(request,controller.signal),machine.reviewReady,machine.systemLifetimeReady);
++    if(observations?.requests.has(request)){localAssert(input.expiresAt==='until-revoked','denied');}
++    if(input.expiresAt==='until-revoked'){
++     localAssert(systemChannel(request)&&context.sessionDigest&&observations,'denied');
++     confirmInstance(observations,request,config.installationId,context.sessionDigest,input);
++    }
++    if(machine.systemLifetimeReady&&!systemChannel(request)&&
++       (machineCommand==='machine_rotate'||machineCommand==='machine_grant')){
++     const devices=(await machine.list(context)).machines;
++     localAssert(Array.isArray(devices)&&devices.some(row=>row.machineId===input.machineId&&
++       typeof row.expiresAt==='string'&&Number.isFinite(Date.parse(row.expiresAt))),'denied');
++    }
+     const result=await machine.execute(machineCommand,input,context);
+--- a/src/local-machine-api.ts
++++ b/src/local-machine-api.ts
+@@ -1 +1,2 @@
++import {observeMachine,type Observations} from './native-lifetime.ts';
+ import {createHash} from 'node:crypto';
+@@ -20,3 +21,3 @@
+    (t.name==='memory_add'&&ceiling.includes('memory:capture'))||
+-   (t.name==='memory_search'&&reviewReady&&identity.approvedSearch!==false))
++   (t.name==='memory_search'&&reviewReady&&(identity.expiresAt==='until-revoked'?identity.approvedSearch===true:identity.approvedSearch!==false)))
+   .map(t=>t.name==='memory_search'?LOCAL_APPROVED_SEARCH_TOOL:t);
+@@ -51,3 +52,3 @@
+ }
+-export function createLocalMachineHandler(service:LocalMachineService,origin:string,peer:(request:Request)=>string|null,now:()=>number=Date.now,codexMachines?:string,systemChannel:(request:Request)=>boolean=()=>false):(request:Request)=>Promise<Response>{
++export function createLocalMachineHandler(service:LocalMachineService,origin:string,peer:(request:Request)=>string|null,now:()=>number=Date.now,codexMachines?:string,systemChannel:(request:Request)=>boolean=()=>false,observations?:Observations):(request:Request)=>Promise<Response>{
+  const codex=new Map<string,string>();
+@@ -72,2 +73,6 @@
+   const authorization=request.headers.get('Authorization');localAssert(authorization&&/^Bearer [A-Za-z0-9_-]{43}$/.test(authorization),'unauthorized');let secret:string;try{secret=localToken(authorization.slice(7));}catch{throw new LocalIdentityError('unauthorized');}const proof=service.proof(secret),scope=machineScope(url);
++  if(observations&&systemChannel(request)){
++   const observation=observeMachine(observations,request);
++   if(observation){Object.assign(proof,{observation});}
++  }
+   // A pin never substitutes for the live proof. The dedicated system
+@@ -127,3 +132,3 @@
+   const server=new Server({name:'allura-local-machine',version:CONSUMER_VERSION},{capabilities:{resources:{},...(capture?{tools:{}}:{}),experimental:{[CONSUMER_CAPABILITY]:capture?CAPTURE_DESCRIPTOR:CONSUMER_DESCRIPTOR}},instructions:capture?localDisclosure:'Only current identity/capability readback is available. Recorded memory ceilings do not activate memory, review, sharing or administration.'});
+-  server.setRequestHandler(ListResourcesRequestSchema,async()=>{const current=await currentCapabilities();return {resources:[...(capture&&service.semanticReady&&current.approvedSearch!==false?[{uri:APPROVED_COVERAGE,name:'Current approved search coverage',mimeType:'application/json'}]:[]),{uri:MACHINE_RESOURCE,name:'Current device capabilities',mimeType:'application/json'}]};});
++  server.setRequestHandler(ListResourcesRequestSchema,async()=>{const current=await currentCapabilities();return {resources:[...(capture&&service.semanticReady&&(current.expiresAt==='until-revoked'?current.approvedSearch===true:current.approvedSearch!==false)?[{uri:APPROVED_COVERAGE,name:'Current approved search coverage',mimeType:'application/json'}]:[]),{uri:MACHINE_RESOURCE,name:'Current device capabilities',mimeType:'application/json'}]};});
+   server.setRequestHandler(ReadResourceRequestSchema,async request=>{
+@@ -136,3 +141,3 @@
+    let text=localWire(current);
+-   if(capture){
++   if(capture&&current.expiresAt==='until-revoked'){
+     const {identity,tools}=memoryDiscovery(current,scope,service.reviewReady);
+@@ -182,3 +187,5 @@
+   const transport=new WebStandardStreamableHTTPServerTransport({enableJsonResponse:true,maxRequestBodySize:LOCAL_LIMITS.body});
+-  try{await server.connect(transport);const response=await transport.handleRequest(request,{parsedBody:body});localAssert(!controller.signal.aborted,'unknown');const output=new Headers(response.headers);for(const [name,value]of Object.entries(headers)){if(name!=='Content-Type'){output.set(name,value);}}const bytes=await response.arrayBuffer();localAssert(bytes.byteLength<=LOCAL_LIMITS.response&&!controller.signal.aborted,'unknown');return new Response(response.status===202?null:bytes,{status:response.status,headers:output});}finally{try{await server.close();}finally{await Promise.allSettled(work);}}
++  try{await server.connect(transport);const response=await transport.handleRequest(request,{parsedBody:body});localAssert(!controller.signal.aborted,'unknown');const output=new Headers(response.headers);for(const [name,value]of Object.entries(headers)){if(name!=='Content-Type'){output.set(name,value);}}const bytes=await response.arrayBuffer();
++   if('observation' in proof){await currentCapabilities();}
++   localAssert(bytes.byteLength<=LOCAL_LIMITS.response&&!controller.signal.aborted,'unknown');return new Response(response.status===202?null:bytes,{status:response.status,headers:output});}finally{try{await server.close();}finally{await Promise.allSettled(work);}}
+  }catch(error){const outcome=controller.signal.aborted?'unknown':error instanceof LocalIdentityError?error.outcome:'unavailable';return json({contract:MACHINE_CONTRACT,outcome},outcome==='unauthorized'?401:outcome==='invalid'?400:outcome==='denied'?403:outcome==='limited'?429:503);}
+--- a/src/local-machine.ts
++++ b/src/local-machine.ts
+@@ -22,3 +22,5 @@
+  async execute(command:MachineCommand,input:Record<string,unknown>,context:LocalRequestContext):Promise<{wire:string;replay:boolean}>{
+-  this.check(context.signal);const prepared:Record<string,unknown>={...input,publicDigest:publicDigest(command,Object.entries(input).sort(([a],[b])=>a.localeCompare(b)))};let secret:string|undefined;
++  this.check(context.signal);
++  const fields=Object.entries(input).filter(([key])=>key!=='observedAt');
++  const prepared:Record<string,unknown>={...input,publicDigest:publicDigest(command,fields.sort(([a],[b])=>a.localeCompare(b)))};let secret:string|undefined;
+   if(command==='machine_enroll'||command==='machine_rotate'){secret=newLocalToken();Object.assign(prepared,{credentialId:randomUUID(),credentialDigest:machineDigest(secret)});}
