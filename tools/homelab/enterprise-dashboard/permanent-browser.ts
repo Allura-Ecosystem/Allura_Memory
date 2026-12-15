@@ -1,21 +1,22 @@
 // Packaged dashboard on the same pinned origin used by the other TLS visits.
 import {createHash,X509Certificate} from 'node:crypto';
-import {join} from 'node:path';
-import {tmpdir} from 'node:os';
+import type {LocalIdentityConfig} from '../src/local-identity-contract.ts';
 import {runBrowserScenario} from './resume-browser-runtime.ts';
 
-export async function connectInBrowser(handler:(r:Request)=>Promise<Response>,
- account:{origin:string;loginName:string;password:string;choice:string}){
- const cert=join(tmpdir(),'owner.pem'),key=join(tmpdir(),'owner-key.pem');
+export async function fixtureTls(config:LocalIdentityConfig){
+ const {certificateFile:cert,privateKeyFile:key}=config.tls;
  const tls=Bun.spawnSync(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,
   '-out',cert,'-days','1','-subj','/CN=allura.home.arpa','-addext','subjectAltName=DNS:allura.home.arpa'],{stdout:'pipe',stderr:'pipe'});
  if(tls.exitCode!==0){throw new Error('TLS unavailable');}
- const publicKey=new X509Certificate(await Bun.file(cert).text()).publicKey;
+ const leaf=new X509Certificate(await Bun.file(cert).text());
+ config.tlsRootSha256=config.tlsLeafSha256=createHash('sha256').update(leaf.raw).digest('hex');
+}
+
+export async function connectInBrowser(port:number,config:LocalIdentityConfig,
+ account:{origin:string;loginName:string;password:string;choice:string}){
+ const publicKey=new X509Certificate(await Bun.file(config.tls.certificateFile).text()).publicKey;
  const spki=createHash('sha256').update(publicKey.export({type:'spki',format:'der'})).digest('base64');
- const server=Bun.serve({hostname:'127.0.0.1',port:0,tls:{cert:Bun.file(cert),key:Bun.file(key)},fetch:handler,
-  maxRequestBodySize:8192,idleTimeout:10,error:()=>new Response(null,{status:503})});
- try{
-  return await runBrowserScenario({...account,port:server.port,spki},{},async({page,expect,data,path})=>{
+ return runBrowserScenario({...account,port,spki},{},async({page,expect,data,path})=>{
    page.setDefaultTimeout(5000);
    const button=(name:string)=>page.getByRole('button',{name,exact:true});
    const startup=['/auth/local/session','/auth/local/enrollment','/auth/local/context?purpose=reset']
@@ -79,5 +80,4 @@ export async function connectInBrowser(handler:(r:Request)=>Promise<Response>,
     expect(errors).toBe(0);
    }finally{await page.goto('about:blank');}
   });
- }finally{await server.stop(true);}
 }

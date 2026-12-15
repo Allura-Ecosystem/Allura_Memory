@@ -81,6 +81,12 @@ def supervisor(output, root, base, inputs):
         render_scoped("resume-permanent-worker.test.ts", donor_files(DONOR)))
     for name in ("resume-permanent.test.ts", "permanent-browser.ts", "permanent-pair.ts"):
         shutil.copy2(HERE / name, tests / name)
+    # Install the throwaway certificate before the fixture pins its profile.
+    fixture = tests / "local-account-browser-fixture.ts"
+    setup = once(fixture.read_text(), "displayPreparation=false,capturePreparation=false){",
+                 "displayPreparation=false,capturePreparation=false,prepareTls?:(config:LocalIdentityConfig)=>Promise<void>){")
+    fixture.write_text(once(setup, "config.profileDigest=identityProfileDigest(config);",
+                            "await prepareTls?.(config);config.profileDigest=identityProfileDigest(config);"))
     runner = tests / "resume-owned.ts"
     runner.write_text(once(runner.read_text(), "worker:'inventory'", "worker:'permanent'|'inventory'"))
     browser = tests / "inventory-browser.ts"
@@ -89,7 +95,16 @@ def supervisor(output, root, base, inputs):
     browser.write_text(once(source, "createDashboardHandler(api,assets,", "createDashboardHandler(api,'dashboard',"))
     upgrade = tests / "resume-upgrade.ts"
     start = "  return LocalIdentityPersistence.start"
-    upgrade.write_text(once(upgrade.read_text(), start, """  const target=(await readMigrationManifest(true,true,true,true,true,true,true,true,
+    prepared = once(upgrade.read_text(), ">>,ownerLogin?:string){",
+                    ">>,ownerLogin?:string,checkOffline=false){")
+    upgrade.write_text(once(prepared, start, """  if(checkOffline){
+    const {offlineIdentityWitness}=await import('../src/core-server.ts');
+    const identity=await offlineIdentityWitness(config,52);
+    expect(identity).toMatch(/^[a-f0-9]{64}$/);
+    expect(await offlineIdentityWitness(config,52,identity)).toBe(identity);
+    await expect(offlineIdentityWitness(config,53)).rejects.toThrow('recovery_profile_mismatch');
+  }
+  const target=(await readMigrationManifest(true,true,true,true,true,true,true,true,
     true,true,true,true,true,true,true,true,true)).map(({version,digest})=>({version,digest}));
   expect(target.slice(0,52)).toEqual(migrations);
   expect(target).toHaveLength(53);

@@ -7,9 +7,9 @@ import {existsSync} from 'node:fs';
 import {LocalIdentityService} from '../src/local-identity.ts';
 import {LocalMachineService} from '../src/local-machine.ts';
 import {createLocalIdentityHandler} from '../src/local-identity-api.ts';
-import {tokenDigest,type LocalIdentityConfig} from '../src/local-identity-contract.ts';
+import {tokenDigest,identityProfileDigest,type LocalIdentityConfig} from '../src/local-identity-contract.ts';
 import type {LocalIdentityPersistence} from '../src/local-identity-persistence.ts';
-import {startPermanentApplication,type PermanentHost} from '../src/core-server.ts';
+import {offlineIdentityWitness,startPermanentApplication,startPermanentListener,type PermanentHost} from '../src/core-server.ts';
 import {reviewDigest,observeMachine,type Instance,type Observations} from '../src/native-lifetime.ts';
 import {readLocalSession} from '../src/local-account-view.ts';
 import {IdentityBrowserClient,localIdentityFixture} from './local-account-browser-fixture.ts';
@@ -18,7 +18,7 @@ import {upgradeFixture} from './resume-upgrade.ts';
 import {provision,provisionAuto} from './resume-journal-fixture.ts';
 import {reviewFixture} from './resume-review-fixture.ts';
 import {recoveryFixture} from './permanent-pair.ts';
-import {connectInBrowser} from './permanent-browser.ts';
+import {connectInBrowser,fixtureTls} from './permanent-browser.ts';
 import {privateClient} from './resume-client-fixture.ts';
 import {enableAuto} from './resume-auto.ts';
 import {appsPath,validateApps,type AppSummary,type AppRequest,type ResumeScope} from './resume-contract.ts';
@@ -115,6 +115,9 @@ async function visit(data:Visit){
    codexMachines:device.id+':'+createHash('sha256').update('Bearer '+device.secret).digest('hex')};
   if(phase==='save'){
    stage='refuse-start';
+   const wrong={...config,tlsLeafSha256:'0'.repeat(64)};
+   wrong.profileDigest=identityProfileDigest(wrong);
+   await expect(startPermanentListener({...host,config:wrong},'loopback')).rejects.toThrow('permanent_tls_mismatch');
    await expect(startPermanentApplication({...host,config:{...config,location:'cloud'}}))
     .rejects.toThrow('permanent_hosted_unsupported');
    await expect(startPermanentApplication({...host,clients:{...clients,managedIds:[]}}))
@@ -133,7 +136,9 @@ async function visit(data:Visit){
   const cwd=process.cwd();
   try{
    if(phase==='save'){process.chdir('..');}
-   service=await startPermanentApplication(host);
+   service=await startPermanentListener(host,'loopback');
+   expect(service.port).toBeGreaterThan(0);
+   await expect(offlineIdentityWitness(config,53)).rejects.toThrow('recovery_requires_offline');
    if(phase==='save'){
     const asset=await service.fetch(new Request(config.origin+'/assets/app.js'));
     expect(asset.status).toBe(200);
@@ -199,7 +204,7 @@ async function visit(data:Visit){
    expect((await owner.request('/auth/local/session')).status).toBe(401);
    if(phase==='save'){
     stage='browser';
-    const count=await connectInBrowser(application,{origin:config.origin,loginName,password:data.password!,
+    const count=await connectInBrowser(service.port!,config,{origin:config.origin,loginName,password:data.password!,
      choice:scope.groupId+'/'+scope.workspaceId});
     expect(count).toBeGreaterThan(25);
     expect(await events()).toBe(1);
@@ -276,7 +281,7 @@ async function visit(data:Visit){
 }
 
 async function exercise(url:string){
- const f=await localIdentityFixture(undefined,false,true,true);
+ const f=await localIdentityFixture(undefined,false,true,true,fixtureTls);
  const {config}=f;
  const recovery=await recoveryFixture(url,f.dir);
  const admin=new SQL(recovery.journal,{max:1});
@@ -286,7 +291,7 @@ async function exercise(url:string){
   stage='bootstrap';
   const password=randomUUID();
   await f.service.execute('bootstrap',{setupProof:f.setupProof,loginName,displayName:'Owner',passphrase:password},{source:peer});
-  native=await upgradeFixture(f,loginName);
+  native=await upgradeFixture(f,loginName,true);
   const observations:Observations={peer,requests:new WeakMap()};
   const identity=new LocalIdentityService(native),machine=new LocalMachineService(native,config);
   const handler=createLocalIdentityHandler(identity,config,()=>peer,Date.now,machine,undefined,undefined,observations);
@@ -347,13 +352,20 @@ async function exercise(url:string){
    let current=data;
    if(phase==='read'||phase==='after'){
     stage=phase+'-clone';
+    const original=await offlineIdentityWitness(data.config,53);
     const {restored,expected}=await recovery.copy(data,source);
+    expect(await offlineIdentityWitness(restored.config,53,original)).toBe(original);
+    await expect(offlineIdentityWitness(restored.config,52)).rejects.toThrow('recovery_profile_mismatch');
+    await expect(offlineIdentityWitness(restored.config,53,'0'.repeat(64))).rejects.toThrow('recovery_witness_mismatch');
     if(phase==='read'){
      firstCopy=restored;
      await expect(recovery.verify(restored,{...source,why:'Changed'},expected)).rejects.toThrow();
     }else{
      stage='refuse-rollback';
      expect(firstCopy).toBeDefined();
+     await expect(offlineIdentityWitness(firstCopy!.config,53,original)).rejects.toThrow('recovery_witness_mismatch');
+     await expect(offlineIdentityWitness({...restored.config,securityDirectory:firstCopy!.config.securityDirectory},
+       53,original)).rejects.toThrow();
      await expect(recovery.verify(firstCopy!,source,expected)).rejects.toThrow();
      await expect(recovery.verify({...restored,writer:firstCopy!.writer,reader:firstCopy!.reader,
       consent:firstCopy!.consent},source,expected)).rejects.toThrow();

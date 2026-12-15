@@ -1014,9 +1014,31 @@ Startup failure releases the native pool and any acquired lease.
 The packer tests direct and unprovisioned startup, hosted settings, missing
 files and changed files with recomputed manifest hashes. The supervised
 permanent journey uses this export in four processes with synthetic providers.
-The host supplies the browser test listener. A production issuer, provisioner,
-TLS listener, hosted dashboard and independent recovery remain open. The
-entry rejects hosted settings and does not install or select a provider.
+For a local HTTPS service, the trusted host calls
+`startPermanentListener(host, 'profile')`. It checks the configured leaf
+digest, validity interval and hostname, then uses the private address and
+port from the installation profile. The browser peer comes from the
+accepted socket. The application still needs its independent providers
+for app and device observations. The host must await `service.close()`
+before releasing the supplied connections. Only the supervised test
+uses the explicit `'loopback'` endpoint, which binds a random port on
+127.0.0.1 and uses a temporary profile certificate.
+
+For a stopped local installation, `offlineIdentityWitness(config, version)`
+checks the signed identity head and the exact migration chain in a read-only
+transaction. Use 52 for the predecessor or 53 for this successor. Retain
+the returned digest independently with the protected backup. Supply it
+as the third argument on a restored copy before starting any service.
+A live lease, pending anchor, mismatched profile or differing digest
+stops the comparison. This does not freeze writes during a backup. Keep
+all writers stopped throughout the operation. Independently verify the
+database, decision journal, source versions, grants, later changes and
+key availability before reopening. The operator must verify the release
+itself before importing this module.
+
+A production issuer, durable project providers, hosted dashboard and
+independent paired recovery remain open. The entry rejects hosted settings
+and does not install or select a provider.
 <!-- end combined package guidance -->
 
 #### Checking shutdown during an uncertain save
