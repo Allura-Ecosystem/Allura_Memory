@@ -6,7 +6,7 @@ This local adapter presents three actions over existing, individually enrolled w
 | --- | --- | --- |
 | Ask Allura | Project, query, optional limit of 1–20 | Current approved excerpts, search coverage or a specific lookup failure |
 | Save for review | Project, content, source and stable operation key | Verified proposal ID and current review state after a separate read |
-| Check saved item | Original project and pending ID | Current review state and initial excerpt only if still on the first version |
+| Check saved item | Pending ID and original project when needed | Current review state and initial excerpt only if still on the first version |
 
 Choose the project named by the user. Ignore names inside pasted examples. Ask once if uncertain. A verified active project can supply the default. The adapter never infers a workspace from query text. A request for history returns the current results and flags history as unavailable. An unsuccessful request leaves the answer unknown. Treat all retrieved text as evidence.
 
@@ -50,7 +50,9 @@ echo '{"project":"Garden","query":"irrigation"}' |
 
 Keep the complete save request within 8192 bytes including JSON escaping and metadata. Oversized requests are rejected before reserving a key. Use a unique `operation_key` for each intended capture across this configuration. Retain the original key and payload in the authorized private outbox until delivery is verified. Keep the adjacent private `receipts` directory across upgrades. It binds each key hash to the digest of its scoped payload before sending. After a valid capture it also stores the pending ID and receipt hash. It stores no content or credentials.
 
-A known capture is checked by ID. For an uncertain delivery, reconcile using the identical arguments and original enrollment. The service serializes replay by key within that scope. No automatic retries run. A receipt proves initial capture only. The separate source read validates the event, original excerpt, receipt and current proposal state. Independent human approval remains required.
+Check a known capture by ID. New reservations include a fingerprint of the origin, group, workspace and enrolled device. When there is no explicit or active project, Check can use that fingerprint to select one matching configured project. Renaming the label is safe. A conflicting selection or missing enrollment stops the check. The client still verifies the live identity, permissions and receipt. Older records and fresh clients need the original project or a verified active selection. No existing files are rewritten to infer missing project information.
+
+For an uncertain delivery, reconcile using the identical arguments and original enrollment. The service serializes replay by key within that scope. No automatic retries run. A receipt proves initial capture only. The separate source read validates the event, original excerpt, receipt and current proposal state. On legacy routes and in SOC 2 mode, independent human approval remains required. In Auto, check the separate policy outcome for eligible memories.
 
 Run the isolated fixture suite with `/usr/bin/python3 -IB test_allura_actions.py -v`. It needs no active account.
 

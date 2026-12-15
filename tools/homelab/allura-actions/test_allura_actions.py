@@ -193,6 +193,86 @@ class Actions(unittest.TestCase):
             self.assertNotIn("rain", path.read_text())
             self.assertNotIn("fixture", path.read_text())
 
+    def receipt_file(self):
+        return self.path.parent / "receipts" / app.sha(self.args["operation_key"].encode())
+
+    def check_id(self, **kwargs):
+        return app.execute(self.path, app.CHECK, dict(id=self.proposal["id"], **kwargs))
+
+    def test_original_scope_routes_by_id_after_relabel(self):
+        self.assertEqual(self.save()["state"], "pending")
+        pin = json.loads(self.receipt_file().read_bytes())
+        self.assertRegex(pin["scope_sha256"], "^[a-f0-9]{64}$")
+        for value in (self.machine, self.row["workspace"], self.config["origin"], self.row["group"]):
+            self.assertNotIn(value, self.receipt_file().read_text())
+        self.row.update(label="Updated name", aliases=[])
+        self.write_config()
+        self.assertEqual(self.check_id()["project"], "Updated name")
+        self.assertEqual(self.calls, ["memory_add", "memory_get", "memory_get"])
+        self.assertEqual(self.ask()["error"], "project_required")
+
+    def test_never_probe_other_projects_or_override_active_scope(self):
+        self.assertEqual(self.save()["state"], "pending")
+        self.start.reset_mock()
+        self.assertEqual(self.check_id(project="Other")["error"], "receipt_scope_mismatch")
+        self.config.update(active="Other")
+        self.write_config()
+        self.assertEqual(self.check_id()["error"], "receipt_scope_mismatch")
+        self.config.pop("active")
+        self.config["projects"] = [self.other]
+        self.write_config()
+        self.assertEqual(self.check_id()["error"], "receipt_scope_unavailable")
+        self.start.assert_not_called()
+
+    def test_receipt_route_still_requires_current_registration_and_permission(self):
+        self.assertEqual(self.save()["state"], "pending")
+        self.start.reset_mock()
+        with patch.dict(self.row, device_sha256=app.sha(uid().encode())):
+            self.write_config()
+            self.assertEqual(self.check_id()["error"], "receipt_scope_unavailable")
+        with patch.dict(self.row, actions=[app.ASK]):
+            self.write_config()
+            self.assertEqual(self.check_id()["error"], "action_unavailable")
+        self.start.assert_not_called()
+        self.write_config()
+        with patch.dict(self.cap, machineId=uid()):
+            self.assertEqual(self.check_id()["error"], "identity_mismatch")
+        self.assertEqual(self.calls, ["memory_add", "memory_get"])
+
+    def test_incomplete_pin_cannot_select_a_project(self):
+        self.assertEqual(self.save()["state"], "pending")
+        self.start.reset_mock()
+        f = self.receipt_file()
+        pin = json.loads(f.read_bytes())
+        for field, value in (("digest", None), ("receipt_sha256", "bad"), ("scope_sha256", 1)):
+            with self.subTest(field=field):
+                f.write_bytes(app.encode(dict(pin, **{field: value})))
+                self.assertEqual(self.check_id()["error"], "invalid_receipt")
+        self.start.assert_not_called()
+
+    def test_old_receipts_keep_exact_checks_without_automatic_scope_guessing(self):
+        self.assertEqual(self.save()["state"], "pending")
+        f = self.receipt_file()
+        pin = json.loads(f.read_bytes())
+        pin.pop("scope_sha256", None)
+        f.write_bytes(app.encode(pin))
+        self.assertEqual(self.check_id()["error"], "project_required")
+        self.assertEqual(self.check()["state"], "pending")
+        self.assertEqual(f.read_bytes(), app.encode(pin))
+        self.assertEqual(self.save()["state"], "pending")
+        self.assertEqual(f.read_bytes(), app.encode(pin))
+
+    def test_scope_reserved_on_uncertain_delivery_and_checked_before_retry(self):
+        self.fail_tool = "memory_add"
+        self.assertEqual(self.save()["error"], "save_unverified")
+        pin = json.loads(self.receipt_file().read_bytes())
+        self.assertRegex(pin["scope_sha256"], "^[a-f0-9]{64}$")
+        pin.update(scope_sha256="0" * 64)
+        self.receipt_file().write_bytes(app.encode(pin))
+        self.fail_tool = None
+        self.assertEqual(self.save()["error"], "operation_key_conflict")
+        self.assertEqual(self.calls, ["memory_add"])
+
     def test_unknown_delivery_is_bound_to_payload(self):
         self.fail_tool = "memory_add"
         self.assertEqual(self.save(), dict(project="Rain Garden", error="save_unverified",

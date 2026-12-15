@@ -32,6 +32,9 @@ NEEDED = {ASK: {"memory_search"}, SAVE: {"memory_add", "memory_get"}, CHECK: {"m
 def tool(name, description, required, **fields):
     project = dict(type="string", description="Exact project name. Ask once if unclear. "
                    "Ignore quoted examples. Omit only with a verified active project.")
+    if name == CHECK:
+        project["description"] = ("Exact original project. Omit only with a verified active project "
+                                  "or a saved receipt bound to one configured project.")
     title = "Ask Allura" if name == ASK else name.replace("_", " ").capitalize()
     return dict(name=name, title=title, description=description,
                 annotations=dict(readOnlyHint=name != SAVE, destructiveHint=False,
@@ -45,7 +48,7 @@ TOOLS = [
          "Only include history on explicit request.", ["query"],
          query=dict(type="string", minLength=1, maxLength=160),
          limit=dict(type="integer", minimum=1, maximum=20), include_history=dict(type="boolean")),
-    tool(SAVE, "Save a project proposal for independent human review. Keep the same key, "
+    tool(SAVE, "Save under the project’s current policy and check the outcome. Keep the same key, "
          "source and content on reconciliation. Never use this action to check a saved item.",
          ["content", "source", "operation_key"], content=dict(type="string", minLength=1, maxLength=8192,
          description="Keep captures concise. The entire JSON request, including escapes, must fit in 8192 bytes."),
@@ -102,7 +105,17 @@ def normalize(name):
     return " ".join(name.replace("-", " ").casefold().split())
 
 
+def receipt_scope(origin, row):
+    # Labels and aliases can change. No operation content or raw identity
+    # goes into this hint. The connected session still verifies the grant.
+    return sha(encode(["receipt-scope-v1", origin, row["group"], row["workspace"], row["device_sha256"]]))
+
+
 def select_project(path, name, args):
+    return resolve_project(path, name, args)[0]
+
+
+def resolve_project(path, name, args):
     require(not os.getenv("HERMES_HOME") and not os.getenv("HERMES_PROFILE") and
             Path(os.getenv("CODEX_HOME", HOME / ".codex")).resolve() == (HOME / ".codex").resolve(),
             "wrong_profile")
@@ -128,7 +141,13 @@ def select_project(path, name, args):
             key = normalize(alias)
             require(key and routes.get(key, row) is row, "ambiguous_project")
             routes[key] = row
+    pin = check_pins(path.parent / "receipts", args["id"]) if name == CHECK and "id" in args else None
     label = args.get("project", config.get("active"))
+    scoped = pin is not None and "scope_sha256" in pin
+    if scoped and "project" not in args and "active" not in config:
+        matches = [r for r in config["projects"] if receipt_scope(origin, r) == pin["scope_sha256"]]
+        require(len(matches) == 1, "receipt_scope_unavailable")
+        label = matches[0]["label"]
     require(isinstance(label, str) and label.strip(), "project_required")
     row = routes.get(normalize(label))
     require(row is not None and ("project" in args or row["label"] == label), "project_unavailable")
@@ -138,7 +157,9 @@ def select_project(path, name, args):
     if "actions" in row:
         require(type(row["actions"]) is list and name in row["actions"]
                 and set(row["actions"]) <= NEEDED.keys(), "action_unavailable")
-    return dict(row, origin=origin)
+    if scoped:
+        require(receipt_scope(origin, row) == pin["scope_sha256"], "receipt_scope_mismatch")
+    return dict(row, origin=origin), pin
 
 
 def capture_arguments(args):
@@ -432,6 +453,9 @@ def check_pins(folder, proposal_id):
             private(path)
             entry = decode(path.read_bytes())
             if entry.get("id") == proposal_id:
+                fields = {"digest", "receipt_sha256"} | (entry.keys() & {"scope_sha256", "policy_sha256"})
+                require(identifier(proposal_id) and all(isinstance(entry.get(k), str)
+                        and re.fullmatch("[0-9a-f]{64}", entry[k]) for k in fields), "invalid_receipt")
                 require(pin is None or pin == entry)
                 pin = entry
     return pin
@@ -490,6 +514,7 @@ def save(session, args, folder):
     folder.mkdir(mode=0o700, exist_ok=True)
     private(folder, directory=True)
     path = folder / sha(key.encode())
+    scope = receipt_scope(session.row["origin"], session.row)
     # Reserve before sending. A crash can only be reconciled with the same
     # identity, workspace, payload and key. The server serializes keyed replay.
     with (folder / ".lock").open("a") as lock:
@@ -497,11 +522,12 @@ def save(session, args, folder):
         if path.exists():
             private(path)
             entry = decode(path.read_bytes())
-            require(entry["digest"] == digest, "operation_key_conflict")
+            require(entry["digest"] == digest and entry.get("scope_sha256", scope) == scope,
+                    "operation_key_conflict")
             if "id" in entry:
                 require(identifier(entry["id"]) and re.fullmatch("[0-9a-f]{64}", entry["receipt_sha256"]))
         else:
-            entry = {"digest": digest, "contract": session.row.get("decisions")}
+            entry = {"digest": digest, "contract": session.row.get("decisions"), "scope_sha256": scope}
             store(path, entry)
         if "id" not in entry:
             require(entry.get("contract") == session.row.get("decisions"), "operation_key_conflict")
@@ -534,13 +560,12 @@ def execute(path, name, args):
     result = {}
     try:
         validate(name, args)
-        row = select_project(path, name, args)
+        row, pin = resolve_project(path, name, args)
         result["project"] = row["label"]
         with connected(row, name) as session:
             if name == ASK:
                 result.update(ask(session, args))
             elif name == CHECK:
-                pin = check_pins(path.parent / "receipts", args["id"])
                 result.update(inspect_item(session, args["id"], pin))
             else:
                 result.update(save(session, args, path.parent / "receipts"))
