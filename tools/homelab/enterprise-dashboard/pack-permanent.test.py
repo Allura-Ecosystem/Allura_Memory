@@ -12,7 +12,7 @@ import tempfile
 
 from prepare import HERE, once
 from fixture_sources import DONOR, donor_files, render_scoped
-from release_inputs import DASHBOARD, SERVER, permanent_readme, permanent_server, verify_origins
+from release_inputs import DASHBOARD, SERVER, check_profiles, permanent_readme, permanent_server, verify_origins
 
 pilot = runpy.run_path(str(HERE / "pack-resume.test.py"))
 sha, read, require = (pilot[k] for k in ("sha", "read", "require"))
@@ -161,6 +161,11 @@ def check_startup(root, dest):
         shutil.copytree(dest, copy, dirs_exist_ok=True)
         (copy / "node_modules").symlink_to(root / "node_modules", target_is_directory=True)
         run("direct", "bun", copy / SERVER, direct=True)
+        # An ordinary core configuration path cannot opt into a listener.
+        config = copy / "config.json"
+        config.write_text("{}")
+        run("direct-config", "bun", copy / SERVER, config, direct=True)
+        config.unlink()
         manifest = copy / "release.json"
         release = read(manifest)
         run("startup", "bun", "-e", """
@@ -279,7 +284,21 @@ def main():
     """)
     origins = verify_origins(inputs, pilot["ADDITIONS"], COMBINED, root)
     (out / "origins.json").write_text(json.dumps(origins, indent=2) + "\n")
+    # The configured core's consumer is the historical SDK. Its packer
+    # must run from the original source tree, never the composed 053 tree.
+    standard = read(base / "baseline/release.json")
+    pilot["verify_files"](base / "baseline", standard["inputs"])
+    core_packer = sha(base / "foundation/scripts/pack-core.ts")
+    check_profiles(standard, release, core_packer, sha(script), origins[SERVER]["sha256"])
     check_startup(root, dest)
+    profiles = {}
+    for role, directory, archive in (("configured-core", base / "baseline", read(base / "original.log")),
+                                    ("managed", dest, receipt)):
+        bundle_path = Path(archive["tarball"])
+        require(sha(bundle_path) == archive["sha256"], "Profile archive changed")
+        profiles[role] = {"manifest": sha(directory / "release.json"),
+                          "archive": archive["sha256"], "server": sha(directory / SERVER)}
+    (out / "profiles.json").write_text(json.dumps(profiles, indent=2) + "\n")
     runtime = supervisor(out, root, base / "foundation", inputs)
     shutil.copytree(runtime / "tests", root / "tests", symlinks=True, dirs_exist_ok=True)
     run("types", "bun", "run", "typecheck")

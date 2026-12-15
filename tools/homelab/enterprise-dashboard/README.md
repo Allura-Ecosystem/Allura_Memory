@@ -1084,3 +1084,26 @@ outcome within three seconds of reaching the first pause. Closing the
 service must wait for both pauses, then release the lease. The fixture
 issues no retry. Review `shutdown-evidence.json` and `shutdown.supervisor.log`
 in the printed directory. This single visit supplies no recovery evidence.
+
+#### Checking the two startup profiles
+
+The private verifier also runs the historical SDK test from the configured
+core source tree. It verifies all files and the manifest from the archive
+that the SDK test actually used. The managed application requires the
+trusted in-process host even when given a configuration path. Its six
+tests exercise the application separately. Inspect `profiles.json`,
+`configured-core.log`, `direct-config.log` and `journeys.json` in the
+printed directory. A pass for one profile cannot qualify the other.
+
+Keep the two original build trees. Use the configured core's original
+`scripts/pack-core.ts` for the SDK and core release tests. Use the
+managed application's `scripts/pack-resume.ts` for the combined package.
+Never copy one builder over the other. There is no runtime fallback
+between them. These are isolated development artifacts. No additional
+installed listener is required.
+
+The SDK test performs a frozen installation and model preparation in a
+temporary directory. With a verified dependency cache and the pinned model
+available, the historical test also supports `ALLURA_TEST_OFFLINE_PACKAGE_CACHE`
+on Linux hosts with network namespace isolation. The test copies that cache
+privately. Offline results do not exercise the public download path.

@@ -106,3 +106,27 @@ def verify_origins(inputs, additions, combined, prepared):
                           binding="foundation/src/local-account-view.ts", donor=DONOR)
         rows[name] = dict(**record, sha256=output)
     return rows
+
+
+def check_profiles(standard, managed, core_packer, managed_packer, managed_server):
+    """Compare two independently verified manifests. Neither may select the other at runtime."""
+    old, new = standard["inputs"], managed["inputs"]
+    if (any(standard[k] != managed[k] for k in ("sourceHead", "sourceDirty", "sourcePackageSha256"))
+            or core_packer == managed_packer
+            or standard["packScriptSha256"] != core_packer or managed["packScriptSha256"] != managed_packer
+            or old.get(SERVER) != PILOT_SERVER or new.get(SERVER) != managed_server or managed_server == PILOT_SERVER
+            or "bun.lock" not in old or old["bun.lock"] != new.get("bun.lock")):
+        raise ValueError("Mismatched core and permanent build inputs")
+
+    def migrations(inputs):
+        return sorted(name for name in inputs if name.startswith("migrations/"))
+
+    predecessor = migrations(old)
+    successor = "migrations/053-system-device-lifetime.sql"
+    services = {"src/resume-app.ts", "src/native-lifetime.ts"}
+    if (len(predecessor) != 52 or any(not k.startswith(f"migrations/{i:03}-")
+                                      for i, k in enumerate(predecessor, 1))
+            or migrations(new) != [*predecessor, successor]
+            or any(new[k] != old[k] for k in predecessor)
+            or services.intersection(old) or not services <= new.keys()):
+        raise ValueError("Unexpected application or migration history")
