@@ -1036,9 +1036,40 @@ database, decision journal, source versions, grants, later changes and
 key availability before reopening. The operator must verify the release
 itself before importing this module.
 
-A production issuer, durable project providers, hosted dashboard and
-independent paired recovery remain open. The entry rejects hosted settings
-and does not install or select a provider.
+#### Durable source evidence
+
+The combined server module in `src/resume.ts` exposes three server-side
+functions for one enabled folder. Keep its private directory outside the
+release and web root. Files contain source text and audit records. Use a
+protected encrypted volume, a dedicated service account and a directory
+owned by that account with mode 0700. The storage layer itself uses no
+encryption. Only a trusted first-party importer can supply these records.
+
+1. Call `stageEvidence(directory, folder, previous, batch)` in a separate
+   importer process. Use null only for a new enrollment. Stage exact source
+   versions, explicit withdrawals and independently verified completed audits.
+   Atomically publish the returned digest in the trusted control store only
+   if its current digest still equals previous. A failed comparison requires
+   reconciliation. Do not infer a head from file names or timestamps.
+2. Pass the repository and locator returned by
+   `openEvidence(directory, current, active, resolve)` into the application.
+   The host supplies live callbacks for the independently stored digest,
+   folder consent and account grants. A running reader checks lineage on
+   changes. A new reader needs a current digest independent of the copy.
+   The ordinary assessment, enrollment and authorization checks still apply.
+3. Back up the entire directory and its trusted head together with the
+   matching installation and journal. Before reopening a restored copy, run
+   `verifyEvidenceHistory(directory, folder, pin)` against the retained
+   digest. It checks reachable revisions, withdrawals and audit files. No
+   older snapshot is selected automatically. Protect historical versions
+   under the same access and retention rules as the original evidence.
+
+Individual objects and manifests are limited to 32 MiB. The reader loads
+the current folder on a head change. Measure the intended folder sizes
+before rollout. These functions do not classify free text, provide an audit
+dataset or import pending notes. The production issuer, trusted source feed,
+control store, hosted dashboard and independent paired recovery remain open.
+The entry rejects hosted settings and does not install or select a provider.
 <!-- end combined package guidance -->
 
 #### Checking shutdown during an uncertain save

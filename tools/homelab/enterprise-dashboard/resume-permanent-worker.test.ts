@@ -3,7 +3,8 @@
 import {SQL} from 'bun';
 import {test,expect} from 'bun:test';
 import {randomUUID,createHash} from 'node:crypto';
-import {existsSync} from 'node:fs';
+import {existsSync,mkdirSync,cpSync} from 'node:fs';
+import {join} from 'node:path';
 import {LocalIdentityService} from '../src/local-identity.ts';
 import {LocalMachineService} from '../src/local-machine.ts';
 import {createLocalIdentityHandler} from '../src/local-identity-api.ts';
@@ -23,7 +24,7 @@ import {privateClient} from './resume-client-fixture.ts';
 import {enableAuto} from './resume-auto.ts';
 import {appsPath,validateApps,type AppSummary,type AppRequest,type ResumeScope} from './resume-contract.ts';
 import {clientPartition,type ClientProvision,type VerifiedClient} from './client-consent.ts';
-import {sourceBinding,type FirstPartySource,type Repository,type Folder} from './resume-assessment.ts';
+import {openEvidence,stageEvidence,verifyEvidenceHistory,type FirstPartySource,type Folder,type CompletedAudit} from '../src/resume.ts';
 import type {Grant,NativeEvidence} from './resume.ts';
 import type {Lifecycle} from './resume-client.ts';
 
@@ -35,30 +36,26 @@ type Setup={
  device:{id:string;secret:string};key:string;writer:string;reader:string;consent:{url:string;key:string};
 };
 type Receipt={id:string;receipt:string;native:string};
-type Visit=Setup&{source:FirstPartySource;phase:'save'|'read'|'revoke'|'after';receipt?:Receipt;password?:string};
+type Catalog={directory:string;pin:string};
+type Visit=Setup&{catalog:Catalog;content?:string;answerHash:string;phase:'save'|'read'|'revoke'|'after';receipt?:Receipt;password?:string};
 let stage='init';
-function options(data:Setup,source?:FirstPartySource){
+function decisionHash(source:{decision:string;why:string;sourceId:string;version:number}){
+ return createHash('sha256').update(JSON.stringify([source.sourceId,source.version,source.decision,source.why])).digest('hex');
+}
+function enabledFolder({scope,config,instance}:Setup):Folder{
+ return {...scope,installationId:config.installationId,folder:'archives',system:'test',category:'routine',policyRevision:1,
+   audienceRevision:1,consentRevision:1,readers:[instance.ownerAccount],enabled:true,consent:true};
+}
+function options(data:Setup,catalog:Catalog){
  const {config,device,instance,scope,accountRevision}=data;
  const partition={...scope,installationId:config.installationId},owner=instance.ownerAccount;
  const policy:Grant['policy']={revision:1,requested:'Auto',enabled:true,rule:{above:0.72}};
- const context:Folder={...partition,folder:'archives',system:'test',category:'routine',policyRevision:1,
-   audienceRevision:1,consentRevision:1,readers:[owner],enabled:true,consent:true};
- const repository:Repository={
-   resolve(id,target){
-     if(id!==device.id||target.groupId!==scope.groupId||target.workspaceId!==scope.workspaceId){return;}
-     return {...partition,principal:id,device:id,kind:'agent',owner,account:owner,accountRevision,
-       coverage:'complete',policy,rights:['read','capture']};
-   },
-   folder:()=>context,
-   record:(_,ref)=>source&&ref.version===1&&ref.sourceId===source.sourceId?{source,binding:sourceBinding(source)}:undefined,
-   audit:()=>({context,status:'complete',startedAt:100,completedAt:1_500_000_000_000,expiresAt:4_000_000_000_000,
-     outcomes:Array.from({length:20},(_,i)=>({id:'review-'+i,sourceId:'sample-'+i,author:'writer',
-       authorPrincipal:'writer-principal',reviewer:'peer',reviewerPrincipal:'peer-principal',reviewerKind:'human' as const,
-       authorized:true,at:1_400_000_000_000,result:'approved' as const}))}),
- };
- return {partition,device:device.id,repository,key:Buffer.from(data.key,'hex'),
-   locate:(_grant:Grant,system:string,content:string)=>source&&source.context.system===system&&source.content===content?
-     {sourceId:source.sourceId,version:1}:undefined};
+ const evidence=openEvidence(catalog.directory,()=>catalog.pin,()=>enabledFolder(data),(id,target)=>{
+   if(id!==device.id||target.groupId!==scope.groupId||target.workspaceId!==scope.workspaceId){return;}
+   return {...partition,principal:id,device:id,kind:'agent',owner,account:owner,accountRevision,
+     coverage:'complete',policy,rights:['read','capture']};
+ });
+ return {partition,device:device.id,key:Buffer.from(data.key,'hex'),...evidence};
 }
 async function login(owner:IdentityBrowserClient,passphrase:string){
  expect((await owner.context('login')).status).toBe(200);
@@ -68,7 +65,8 @@ function mark(data:Pick<Setup,'instance'|'device'>,channel:Observations,request:
  channel.requests.set(request,[{...data.instance,kind:'use',observedAt:Date.now(),generation,machineId:data.device.id}]);
 }
 async function visit(data:Visit){
- const {config,device,scope,instance,accountRevision,source,phase}=data;
+ const {config,device,scope,instance,accountRevision,phase}=data;
+ if(phase!=='save'){expect(data.content).toBeUndefined();}
  const requestKey={installationId:config.installationId,accountId:instance.ownerAccount};
  const reader=new SQL(data.reader,{max:1}),writer=new SQL(data.writer,{max:1});
  const records=new SQL(data.consent.url,{max:2});
@@ -110,7 +108,7 @@ async function visit(data:Visit){
     process.send!({kind:'lookup',grant,native,id});
    });
   };
-  const host:PermanentHost={config,observations,clients,options:options(data,source),
+  const host:PermanentHost={config,observations,clients,options:options(data,data.catalog),
    writer,reader,observe,human:()=>undefined,peer:()=>peer,offer:r=>{onOffer?.();return offers.get(r);},
    codexMachines:device.id+':'+createHash('sha256').update('Bearer '+device.secret).digest('hex')};
   if(phase==='save'){
@@ -232,7 +230,7 @@ async function visit(data:Visit){
   expect((await caps({...candidate(),nativeGeneration:2})).status).toBe(403);
   if(phase==='save'){
    stage='save';
-   const saved=await client(device,'save_for_review',{content:source.content,source:'test',operation_key:randomUUID()});
+   const saved=await client(device,'save_for_review',{content:data.content!,source:'test',operation_key:randomUUID()});
    expect(saved.writes).toBe(1);
    expect(saved.response.status).toBe('verified');
    expect(saved.response.policy.state).toBe('approved');
@@ -246,10 +244,17 @@ async function visit(data:Visit){
   stage='recall';
   const answer=await client(device,'ask_allura',question);
   expect(answer.response).toMatchObject({requested:'Auto',effective:'Auto',status:'approved_matches',
-   decision:{receiptId:receipt.receipt,decision:source.decision,why:source.why,sourceId:source.sourceId,
-    version:source.version,actor:'policy',policyRevision:1,state:'approved'}});
+   decision:{receiptId:receipt.receipt,actor:'policy',policyRevision:1,state:'approved'}});
+  expect(decisionHash(answer.response.decision)).toBe(data.answerHash);
   expect(Number.isFinite(Date.parse(answer.response.decision.decidedAt))).toBe(true);
   expect(answer.response.native).toEqual(JSON.parse(receipt.native));
+  expect(await events()).toBe(1);
+  stage='withdraw-source';
+  const {sourceId,version}=answer.response.decision;
+  data.catalog.pin=stageEvidence(data.catalog.directory,enabledFolder(data),data.catalog.pin,{withdraw:[{sourceId,version}]});
+  const withdrawn=await client(device,'ask_allura',question);
+  expect(withdrawn.response?.status).toBe('no_approved_match');
+  expect(withdrawn.response?.decision).toBeFalsy();
   expect(await events()).toBe(1);
   // Close synchronously from the existing capability read. Hold its first
   // consent check so the service must refuse new calls but finish this one.
@@ -326,7 +331,15 @@ async function exercise(url:string){
   await admin`GRANT INSERT ON resume.events TO resume_settings`;
   const data:Setup={config,scope,instance,device,accountRevision:session.accountRevision,consent,
     writer:access.writer,reader:access.reader,key:access.key.toString('hex')};
-  const app=options(data);
+  const folder=enabledFolder(data);
+  const audit:CompletedAudit={context:folder,status:'complete',startedAt:100,completedAt:1_500_000_000_000,expiresAt:4_000_000_000_000,
+   outcomes:Array.from({length:20},(_,i)=>({id:'review-'+i,sourceId:'sample-'+i,author:'writer',
+    authorPrincipal:'writer-principal',reviewer:'peer',reviewerPrincipal:'peer-principal',reviewerKind:'human' as const,
+    authorized:true,at:1_400_000_000_000,result:'approved' as const}))};
+  const directory=join(f.dir,'folder');
+  mkdirSync(directory,{mode:0o700});
+  const initial=stageEvidence(directory,folder,null,{audits:[audit]});
+  const app=options(data,{directory,pin:initial});
   const setup=new SQL(access.setup,{max:1});
   stage='activation';
   try{
@@ -341,6 +354,8 @@ async function exercise(url:string){
     title:'Archive produce',version:1,content:'Refrigerate the vegetables. Cold storage prevents spoilage.'+' '.repeat(1510)+'Last bytes.',
     context:app.repository.folder(app.repository.resolve(device.id,scope)!)!,createdAt:Date.now(),state:'available',
     principal:device.id,author:accountId,readers:[accountId],firstParty:true,classification:'routine'};
+  const catalog={directory,pin:stageEvidence(directory,folder,initial,{sources:[source]})};
+  const answerHash=decisionHash(source);
   await admin.close();
   await f.owner.close();
   await f.app.close();
@@ -349,7 +364,7 @@ async function exercise(url:string){
   let receipt:Receipt|undefined;
   for(const phase of ['save','read','revoke','after'] as const){
    stage=phase;
-   let current=data;
+   let current=data,restoredCatalog=catalog;
    if(phase==='read'||phase==='after'){
     stage=phase+'-clone';
     const original=await offlineIdentityWitness(data.config,53);
@@ -370,12 +385,22 @@ async function exercise(url:string){
      await expect(recovery.verify({...restored,writer:firstCopy!.writer,reader:firstCopy!.reader,
       consent:firstCopy!.consent},source,expected)).rejects.toThrow();
     }
+    restoredCatalog={...catalog,directory:join(f.dir,'folder-'+phase)};
+    cpSync(directory,restoredCatalog.directory,{recursive:true,force:false,errorOnExist:true});
+    expect(verifyEvidenceHistory(restoredCatalog.directory,folder,catalog.pin))
+     .toEqual({snapshots:2,versions:1,withdrawn:0,audits:1});
     current=restored;
     stage=phase;
    }
    activeOwner=recovery.nativeOwner(current);
    const reviews=reviewFixture({...f,owner:activeOwner},partition,accountId,device);
-   const payload:Visit={...current,phase,source,...(phase==='save'||phase==='revoke'?{password}:{}),...(phase==='read'?{receipt:receipt!}:{})};
+   const payload:Visit={...current,phase,catalog:restoredCatalog,answerHash,...(phase==='save'?{content:source.content}:{}),
+     ...(phase==='save'||phase==='revoke'?{password}:{}),...(phase==='read'?{receipt:receipt!}:{})};
+   if(phase==='read'||phase==='after'){
+    expect(restoredCatalog.directory).not.toBe(directory);
+    expect(JSON.stringify(payload)).not.toContain(source.why);
+    expect(JSON.stringify(payload)).not.toContain('reviewerPrincipal');
+   }
    let finished=false;
    const child=Bun.spawn([process.execPath,'test','tests/resume-permanent-worker.test.ts'],{
     stdin:'ignore',stdout:'pipe',stderr:'pipe',
@@ -419,7 +444,7 @@ async function exercise(url:string){
   const checkAdmin=new SQL(recovery.journal,{max:1});
   try{expect((await checkAdmin`SELECT count(*)::int AS n FROM resume.auto WHERE kind='activation'`)[0].n).toBe(1);}
   finally{await checkAdmin.close();}
-  await Bun.write('../permanent.json',JSON.stringify({processes,checks,oneActivation:true,oneNativeSave:true,receiptMatched:true,revocationPersisted:true,matchedCopies:2,stalePairRefused:true,mixedPairRefused:true}));
+  await Bun.write('../permanent.json',JSON.stringify({processes,checks,oneActivation:true,oneNativeSave:true,receiptMatched:true,evidenceRestored:true,withdrawalObserved:true,revocationPersisted:true,matchedCopies:2,stalePairRefused:true,mixedPairRefused:true}));
  }finally{
   try{
    await activeOwner?.close();

@@ -75,7 +75,7 @@ def supervise(out, lane, installed):
         proof = json.loads((root.parent / "permanent.json").read_text())
         require(len(set(proof["processes"])) == 4 and len(proof["checks"]) == 4 and min(proof["checks"]) > 0
                 and proof["matchedCopies"] == 2 and all(proof[k] is True for k in (
-                    "oneActivation", "oneNativeSave", "receiptMatched", "revocationPersisted",
+                    "oneActivation", "oneNativeSave", "receiptMatched", "evidenceRestored", "withdrawalObserved", "revocationPersisted",
                     "stalePairRefused", "mixedPairRefused")), "Incomplete recovery evidence")
         report["appChecks"] = proof["checks"]
     print(json.dumps(report), flush=True)

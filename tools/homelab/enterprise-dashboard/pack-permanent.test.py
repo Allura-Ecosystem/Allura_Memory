@@ -17,7 +17,7 @@ from release_inputs import DASHBOARD, SERVER, permanent_readme, permanent_server
 pilot = runpy.run_path(str(HERE / "pack-resume.test.py"))
 sha, read, require = (pilot[k] for k in ("sha", "read", "require"))
 inventory = runpy.run_path(str(HERE / "prepare-inventory.test.py"))
-COMBINED = ("src/resume-contract.ts", "src/resume.ts", "src/resume-assessment.ts")
+COMBINED = ("src/resume-contract.ts", "src/resume.ts", "src/resume-assessment.ts", "src/resume-evidence.ts")
 
 
 def compose(root, base, assets):
@@ -25,7 +25,7 @@ def compose(root, base, assets):
     for name, text in modules.items():
         require(text == (HERE / Path(name).name).read_text(), "Overlay changed " + name)
 
-    # The native package already uses its input budget. Join these three
+    # The native package already uses its input budget. Join these four
     # modules without changing any non-import statement or adding exclusions.
     def body(text):
         return "".join(line for line in text.splitlines(keepends=True) if not line.startswith("import "))
@@ -35,7 +35,8 @@ def compose(root, base, assets):
             text = once(text, line + "\n", "")
         return text
 
-    contract, store, assessment = COMBINED
+    contract, store, assessment, evidence = COMBINED
+    extra = (HERE / Path(evidence).name).read_text()
     joined = "\n".join([
         modules[contract],
         strip(modules[store], ["import {overviewLimits} from './resume-contract.ts';",
@@ -43,8 +44,14 @@ def compose(root, base, assets):
         strip(modules[assessment], ["import {createHash} from 'node:crypto';",
               "import {digest,type Authority,type Evidence,type Grant} from './resume.ts';",
               "import type {ResumeScope,ResumeVersion} from './resume-contract.ts';"]),
+        strip(extra, ["import {createHash,randomUUID} from 'node:crypto';",
+              "import {isDeepStrictEqual} from 'node:util';",
+              "import {sourceBinding,type CompletedAudit,type FirstPartySource,type Folder,type Repository} from './resume-assessment.ts';",
+              "import {validateCaptureSource,type Grant} from './resume.ts';",
+              "import type {ResumeVersion} from './resume-contract.ts';"]),
     ])
-    require(body(joined) == "\n".join(body(modules[k]) for k in COMBINED), "Unexpected source change")
+    require(body(joined) == "\n".join(body(k) for k in (modules[contract], modules[store],
+            modules[assessment], extra)), "Unexpected source change")
     for name, text in modules.items():
         if name in (contract, assessment):
             continue

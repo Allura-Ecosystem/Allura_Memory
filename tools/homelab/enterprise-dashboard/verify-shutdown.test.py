@@ -37,7 +37,7 @@ def worker(text):
    stage='timeout';
    const operation_key=randomUUID();
    const report=await probe.exercise(service,config.origin,requestKey,()=>
-    client(device,'save_for_review',{content:source.content,source:'test',operation_key}));
+    client(device,'save_for_review',{content:data.content!,source:'test',operation_key}));
    expect(await events()).toBe(1);
    return report;
   }
@@ -49,7 +49,7 @@ def worker(text):
   let report:Awaited<ReturnType<typeof visit>>;
 """)
     text = section(text, '   const payload:Visit=', '   let finished=false;', """
-   const payload:Visit={...current,phase,source,password};
+   const payload:Visit={...current,phase,catalog,answerHash,content:source.content,password};
 """)
     text = once(text, "if(packet.receipt){receipt=packet.receipt;}", "report=packet.receipt;")
     text = once(text, "receipt?:Receipt};\n     if(packet.kind", "receipt?:Awaited<ReturnType<typeof visit>>};\n     if(packet.kind")
