@@ -74,6 +74,143 @@ export async function connectInBrowser(port:number,config:LocalIdentityConfig,
     await expect(apps).toContainText('Device registered until revoked');
     await expect(pending).toHaveCount(0);
     await expect(apps).not.toContainText(/Invalid Date|[a-f0-9]{8}-[a-f0-9]{4}-/);
+    // Verify the owner’s account inventory in Settings.
+    // Keep the review scoped. Cancelling a native action must not revoke consent.
+    await button('Open account settings').press('Enter');
+    await expect(page.getByRole('heading',{level:1,name:'Settings'})).toBeVisible();
+    const devices=page.getByRole('region',{name:'Bounded devices'});
+    await expect(devices).toContainText('Device list unverified');
+    await expect(button('Enroll bounded device')).toBeDisabled();
+    await button('Refresh device list').press('Enter');
+    await expect(devices).toContainText('1 of 25 account slots used');
+    const registration=devices.getByRole('article');
+    await expect(registration).toHaveCount(1);
+    await expect(registration).toContainText('Until revoked');
+    await registration.getByRole('button',{name:/Revoke/}).press('Enter');
+    await expect(devices.getByRole('form',{name:'Confirm device action'})).toBeFocused();
+    await button('Cancel device action').press('Enter');
+    await expect(button('Refresh device list')).toBeFocused();
+    await expect(devices.getByRole('form',{name:'Confirm device action'})).toHaveCount(0);
+
+    // An invited reader has their own recovery kit, device inventory and ceiling.
+    // Keep all synthetic invitation material in these isolated browser contexts.
+    await button('Policies and roles').press('Enter');
+    const recipient='Fixture reader';
+    await page.getByLabel('Intended recipient',{exact:true}).fill(recipient);
+    await page.getByRole('checkbox',{name:'Read permitted knowledge',exact:true}).check();
+    await button('Issue invitation for these capabilities').press('Enter');
+    const invitation=page.getByLabel('Invitation proof',{exact:true});
+    const guestContext=await page.context().browser()!.newContext({ignoreHTTPSErrors:false,
+      viewport:{width:390,height:844},reducedMotion:'reduce'});
+    try{
+     const guest=await guestContext.newPage();
+     guest.setDefaultTimeout(5000);
+     guest.on('pageerror',()=>errors++);
+     const choose=(name:string)=>guest.getByRole('button',{name,exact:true});
+     const field=(name:string)=>guest.getByLabel(name,{exact:true});
+     // Compare each screen with the response that populated it. Retain only the time.
+     const observeCheckedAt=async(route:string,method:string,action:string)=>{
+      const [at]=await Promise.all([
+       guest.waitForResponse(reply=>reply.url()===data.origin+'/auth/local/'+route&&
+        reply.request().method()===method&&reply.frame()===guest.mainFrame()).then(async reply=>{
+        expect(reply.status()).toBe(200);
+        const {checkedAt,scopes}=await reply.json();
+        if(route==='session'){
+         type Scope={groupId:string;workspaceId:string;kind:string;capabilities:string[]};
+         const choices=scopes as Scope[];
+         expect(choices).toHaveLength(2);
+         expect(choices.filter(row=>row.kind==='personal')).toHaveLength(1);
+         const shared=choices.filter(row=>row.groupId+'/'+row.workspaceId===data.choice);
+         expect(shared).toHaveLength(1);
+         expect(shared[0]!.capabilities).toEqual(['memory:read']);
+        }
+        expect(checkedAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+        return checkedAt as string;
+       }),
+       choose(action).press('Enter'),
+      ]);
+      return at;
+     };
+     const checkTime=async(region:ReturnType<typeof guest.locator>,at:string)=>{
+      const time=region.getByText(/^Checked:/).locator('time');
+      await expect(time).toHaveCount(1);
+      await expect(time).toHaveAttribute('datetime',at);
+      await expect(time).toHaveAttribute('title',at);
+     };
+     const guestStartup=['session','enrollment','context?purpose=reset'].map(route=>
+       guest.waitForResponse(data.origin+'/auth/local/'+route));
+     expect((await guest.goto(data.origin+'/dashboard'))?.status()).toBe(200);
+     for(const response of await Promise.all(guestStartup)){expect(response.status()).toBe(401);}
+     await choose('Use an invitation').press('Enter');
+     await field('Invitation code').fill(await invitation.innerText());
+     await button('Clear invitation proof').press('Enter');
+     await expect(invitation).toHaveCount(0);
+     const previewAt=await observeCheckedAt('invitations/preview','POST','Preview invitation');
+     const review=guest.getByRole('region',{name:'Invitation review'});
+     await expect(review).toContainText('Read permitted knowledge');
+     await expect(review).not.toContainText('Add evidence');
+     await expect(review).toContainText('Context: Household');
+     await checkTime(review,previewAt);
+     const login='fixturereader',password=globalThis.crypto.randomUUID();
+     await field('Your name').fill(recipient);
+     await field('Login name').fill(login);
+     await field('Passphrase').fill(password);
+     await field('Confirm passphrase').fill(password);
+     await review.getByRole('checkbox',{name:/I reviewed these exact capabilities/}).check();
+     const enrolledAt=await observeCheckedAt('enrollment','GET','Create account and accept invitation');
+     const waiting=guest.getByRole('region',{name:'Pending enrollment'});
+     await expect(waiting).toContainText('Waiting for Owner to confirm');
+     await expect(waiting).toContainText('Context: Household');
+     await checkTime(waiting,enrolledAt);
+     await guest.reload();
+     await expect(waiting).toBeVisible();
+     await button('Refresh invitation status').press('Enter');
+     await page.getByRole('checkbox',{name:/I confirm Fixture reader is the intended person/}).check();
+     await button('Confirm this person').press('Enter');
+     await expect(page.getByText('Invitation confirmed. The person can now sign in.',{exact:true})).toBeVisible();
+     await choose('Check confirmation').press('Enter');
+     await expect(waiting).toHaveCount(0);
+     await field('Login name').fill(login);
+     await field('Passphrase').fill(password);
+     await choose('Sign in').press('Enter');
+     await expect(choose('Generate recovery kit')).toBeEnabled();
+     await expect(choose('Enroll bounded device')).toHaveCount(0);
+     await choose('Generate recovery kit').press('Enter');
+     await expect(guest.locator('ol code')).toHaveCount(8);
+     const sessionAt=await observeCheckedAt('session','GET','I saved my recovery codes');
+     await expect(guest.getByRole('heading',{level:1,name:'Home'})).toBeVisible();
+     await expect(guest.locator('ol code')).toHaveCount(0);
+     const menu=choose('Menu · Home');
+     await expect(menu).toHaveAttribute('aria-expanded','false');
+     await menu.press('Enter');
+     await expect(menu).toHaveAttribute('aria-expanded','true');
+     await expect(choose('Home')).toBeFocused();
+     await choose('Settings').press('Enter');
+     await expect(choose('Menu · Settings')).toHaveAttribute('aria-expanded','false');
+     const available=guest.getByRole('heading',{name:'Available workspaces',exact:true}).locator('..');
+     await expect(available).toContainText('Context: Household');
+     await expect(available).toContainText('Read permitted knowledge');
+     const listed=available.locator(':scope > ul > li');
+     await expect(listed).toHaveCount(2);
+     for(const row of await listed.all()){await checkTime(row,sessionAt);}
+     const inventory=guest.getByRole('region',{name:'Bounded devices'});
+     await expect(inventory).toContainText('Device list unverified');
+     await expect(choose('Enroll bounded device')).toBeDisabled();
+     await choose('Refresh device list').press('Enter');
+     await expect(inventory).toContainText('no enrolled devices');
+     await expect(inventory).toContainText('0 of 8 account slots used');
+     await expect(inventory.getByRole('article')).toHaveCount(0);
+     await expect(inventory).not.toContainText(/Fixture app|Until revoked|1 of 25/);
+     const workspaces=field('Device workspace');
+     await workspaces.selectOption(data.choice.split('/')[1]!);
+     await expect(inventory.getByRole('checkbox',{name:'Include memory capture'})).toBeDisabled();
+     await expect(choose('Enroll bounded device')).toBeDisabled();
+     expect(await guest.locator('html').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(390);
+     await choose('Sign out').press('Enter');
+     await expect(choose('Sign in')).toBeVisible();
+     await expect(inventory).toHaveCount(0);
+    }finally{await guestContext.close();}
+
     await button('Sign out').press('Enter');
     await expect(button('Sign in')).toBeVisible();
     await expect(apps).toHaveCount(0);

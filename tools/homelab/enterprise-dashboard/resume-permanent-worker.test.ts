@@ -204,7 +204,7 @@ async function visit(data:Visit){
     stage='browser';
     const count=await connectInBrowser(service.port!,config,{origin:config.origin,loginName,password:data.password!,
      choice:scope.groupId+'/'+scope.workspaceId});
-    expect(count).toBeGreaterThan(25);
+    expect(count).toBeGreaterThanOrEqual(102);
     expect(await events()).toBe(1);
    }
   }
@@ -428,7 +428,7 @@ async function exercise(url:string){
    expect(finished).toBe(true);
    if(phase==='save'){
     const browserAssertions=Number(output.match(/"browserAssertions":(\d+)/)?.[1]);
-    expect(browserAssertions).toBeGreaterThan(25);
+    expect(browserAssertions).toBeGreaterThanOrEqual(102);
     console.log(JSON.stringify({browserAssertions}));
    }
    expect(receipt?.id).toBeTruthy();

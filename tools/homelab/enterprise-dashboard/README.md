@@ -984,11 +984,18 @@ used to render the migration without disclosing the workspace value. Keep these 
 stops the build. Compare every file named in `unpacked/release.json`
 and the manifest itself across builds. Archive timestamps can vary.
 
-The signed-in combined profile tests a permanent app grant with a
-synthetic issuer. It restores a stopped pair of databases on one
-disposable server. The separate inventory profile still omits app
-consent. Neither profile changes the installed service or qualifies
-a production backup, enrollment or cutover.
+The signed-in combined profile uses a synthetic issuer. It exercises
+permanent app consent and a cancelled device revocation. A second browser
+accepts a read-only invitation, waits for owner confirmation and sets up
+account recovery. The test matches displayed times to server observations,
+checks the private and shared workspace grants separately and verifies
+that the reader's shared workspace cannot enable capture. The reader
+sees an empty device list only after the server verifies it.
+
+The same test restores a stopped pair of databases on one disposable
+server. The separate inventory profile still omits app consent. Keep
+live enrollment, backup, recovery and cutover acceptance separate from
+these development results.
 
 #### Starting the combined private package
 
