@@ -1,4 +1,7 @@
 // Shared disposable 042/051 proof. The native owner's connection stays in the test authority.
+import {expect} from 'bun:test';
+import {SEARCH_METHODS,type LocalMachineService} from '../src/local-machine.ts';
+import type {MachineContext} from '../src/local-machine-contract.ts';
 import type {localIdentityFixture} from './local-account-browser-fixture.ts';
 import type {ReviewEvidence,Reviews} from './resume-client.ts';
 import type {ResumeScope} from './resume-contract.ts';
@@ -23,6 +26,8 @@ export function reviewFixture(f:Awaited<ReturnType<typeof localIdentityFixture>>
         jsonb_build_object('proposalId',a.proposal_id,'receiptId',r.id,'eventId',e.id,'digest',r.digest,
           'acceptedAt',allura.local_iso_v1(r.created_at)) AS native,
         s.state,s.current_version AS "currentVersion",e.payload->>'content' AS content,
+        CASE WHEN rev.version IS NOT NULL THEN jsonb_build_object('proposalId',rev.proposal_id,
+          'version',rev.version,'requester',rev.requester_id,'producer',rev.producer_id) END AS revision,
         e.payload->>'trace_type' AS trace_type,e.payload->'metadata' AS metadata,e.payload->'threshold' AS threshold,
         CASE WHEN sub.receipt_id IS NOT NULL THEN jsonb_build_object('receiptId',sub.receipt_id,'submitter',sub.submitter,
           'version',sub.version,'proposalId',sub.proposal_id,'at',sub.submitted_at) END AS submission,
@@ -39,6 +44,11 @@ export function reviewFixture(f:Awaited<ReturnType<typeof localIdentityFixture>>
           AND allura.local_account_valid_v1(oa.id)
         JOIN allura.proposal_state s ON (s.group_id,s.workspace_id,s.id,s.requester_id)=
           (a.group_id,a.workspace_id,a.proposal_id,a.device_principal_id)
+        LEFT JOIN allura.proposal_versions rev ON (rev.group_id,rev.workspace_id,rev.proposal_id,rev.version,rev.requester_id)=
+          (s.group_id,s.workspace_id,s.id,s.current_version,s.requester_id) AND rev.version>a.initial_version
+          AND EXISTS(SELECT FROM allura.proposal_audit log WHERE
+            (log.group_id,log.workspace_id,log.proposal_id,log.version,log.actor_id,log.state)=
+            (rev.group_id,rev.workspace_id,rev.proposal_id,rev.version,rev.producer_id,'pending'))
         JOIN allura.events e ON (e.group_id,e.workspace_id,e.id,e.actor_id,e.kind)=
           (a.group_id,a.workspace_id,a.event_id,a.device_principal_id,'capture')
         JOIN allura.capture_receipts r ON (r.group_id,r.workspace_id,r.id,r.event_id,r.principal_id)=
@@ -90,4 +100,63 @@ export function reviewFixture(f:Awaited<ReturnType<typeof localIdentityFixture>>
       return rows;
     },
   };
+}
+
+// Rehearse an imported 004 revision in a disposable database. Leave
+// the 039 capture, original evidence, receipts and grants untouched.
+async function revisedFixture(f:Awaited<ReturnType<typeof localIdentityFixture>>,
+  scope:ResumeScope,proposalId:string,writer:string,producer:string){
+  const {groupId,workspaceId}=scope;
+  await f.owner.begin(async tx=>{
+    const rows=await tx`INSERT INTO allura.proposal_versions
+      (group_id,workspace_id,proposal_id,version,requester_id,producer_id,summary,confidence,confidence_origin,assertion_kind)
+      SELECT group_id,workspace_id,proposal_id,2,requester_id,${producer}::uuid,
+        'Revised note from a later conversation',0,'unscored','observation'
+      FROM allura.proposal_versions
+      WHERE group_id=${groupId} AND workspace_id=${workspaceId}::uuid AND proposal_id=${proposalId}::uuid
+        AND requester_id=${writer}::uuid AND version=1 RETURNING proposal_id`;
+    if(rows.length!==1){throw new Error('Expected original version');}
+    const copied=await tx`INSERT INTO allura.proposal_evidence(group_id,workspace_id,proposal_id,version,event_id)
+      SELECT group_id,workspace_id,proposal_id,2,event_id FROM allura.proposal_evidence
+      WHERE group_id=${groupId} AND workspace_id=${workspaceId}::uuid AND proposal_id=${proposalId}::uuid AND version=1
+      RETURNING event_id`;
+    if(copied.length!==1){throw new Error('Expected capture evidence');}
+    const advanced=await tx`UPDATE allura.proposal_state SET current_version=2
+      WHERE group_id=${groupId} AND workspace_id=${workspaceId}::uuid AND id=${proposalId}::uuid
+        AND current_version=1 AND state='pending' AND requester_id=${writer}::uuid RETURNING current_version`;
+    if(advanced.length!==1){throw new Error('Expected pending proposal');}
+    await tx`INSERT INTO allura.proposal_audit(group_id,workspace_id,proposal_id,version,actor_id,state)
+      VALUES(${groupId},${workspaceId}::uuid,${proposalId}::uuid,2,${producer}::uuid,'pending')`;
+    await tx`INSERT INTO allura.events(group_id,workspace_id,actor_id,kind,payload)
+      VALUES(${groupId},${workspaceId}::uuid,${producer}::uuid,'proposal',
+        jsonb_build_object('proposalId',${proposalId}::uuid,'version',2,'state','pending'))`;
+  });
+}
+
+// Use a new database revision, without changing any existing signed receipt.
+export async function verifyRevisedReceipt(input:{
+  f:Awaited<ReturnType<typeof localIdentityFixture>>;scope:ResumeScope;service:LocalMachineService;id:string;
+  writer:{id:string;proof:MachineContext};reader:{proof:MachineContext};producer:string;state:'held'|'approved';
+}){
+  const {f,scope,service,id,writer,reader,producer,state}=input;
+  const metadata=(value:Record<string,unknown>)=>
+    ((value as Record<symbol,unknown>)[SEARCH_METHODS] as {decisions:{
+      policy:{state:string;receiptId:string};historical?:boolean;approval?:unknown;review?:unknown}}).decisions;
+  const check=()=>service.pendingRead(writer.proof,scope,id);
+  const before=await check();
+  expect(before.pending).toEqual({id,version:1,currentVersion:1,state:'pending'});
+  const policy=metadata(before).policy;
+  expect(policy.state).toBe(state);
+  expect(metadata(before).historical).toBeUndefined();
+  await revisedFixture(f,scope,id,writer.id,producer);
+  const after=await check();
+  expect(after.pending).toEqual({id,version:1,currentVersion:2,state:'pending'});
+  expect(after.captureReceipt===before.captureReceipt).toBe(true);
+  expect(after.source).toEqual(before.source);
+  expect(metadata(after).policy).toEqual(policy);
+  expect(metadata(after).historical).toBe(true);
+  expect(metadata(after).approval).toBeUndefined();
+  expect(metadata(after).review).toBeUndefined();
+  await expect(service.pendingRead(reader.proof,scope,id)).rejects.toThrow();
+  return check;
 }

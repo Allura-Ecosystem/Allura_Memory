@@ -6,11 +6,11 @@ import {randomBytes,randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {createHash,X509Certificate} from 'node:crypto';
 import {runBrowserScenario} from './resume-browser-runtime.ts';
-import {reviewFixture} from './resume-review-fixture.ts';
+import {reviewFixture,verifyRevisedReceipt} from './resume-review-fixture.ts';
 import {policyPath,policies} from './resume-policy.ts';
 import {LocalIdentityService} from '../src/local-identity.ts';
 import {tokenDigest} from '../src/local-identity-contract.ts';
-import {LocalMachineService} from '../src/local-machine.ts';
+import {LocalMachineService,SEARCH_METHODS} from '../src/local-machine.ts';
 import {createLocalIdentityHandler} from '../src/local-identity-api.ts';
 import {readLocalSession} from '../src/local-account-view.ts';
 import {IdentityBrowserClient,localIdentityFixture} from './local-account-browser-fixture.ts';
@@ -20,7 +20,7 @@ import {provisionAuto} from './resume-journal-fixture.ts';
 import {sourceBinding,type FirstPartySource,type Folder,type Repository} from './resume-assessment.ts';
 import type {Grant} from './resume.ts';
 import {enableAuto} from './resume-auto.ts';
-import {type Lifecycle} from './resume-client.ts';
+import {decisionMachine,type Lifecycle} from './resume-client.ts';
 import {unattendedDecisions} from './resume-native.ts';
 import {privateClient} from './resume-client-fixture.ts';
 import {buildDashboard} from '../scripts/build-dashboard.ts';
@@ -493,6 +493,20 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
       expect(hidden.response.items).toHaveLength(0);
       expect((await caller(writer,'check_saved_item',{id:saved.id})).response.error).toBe('action_rejected');
     }
+    stage='revised-auto';
+    const scoped=decisionMachine(native,f.config,db,options,observe,()=>true,reviews,undefined,snapshots.snapshot);
+    const prior=await verifyRevisedReceipt({f,scope,writer,reader,service:scoped,
+      id:next.id,producer:principal,state:'approved'});
+    expect((await read({overview:true})).overview?.items).toHaveLength(0);
+    expect((await endpoint(later,decisionPath,{evidence:{sourceId:third.source.sourceId,
+      version:1,receiptId:next.policy.receiptId}})).status).toBe(409);
+    const revisedSearch=await scoped.approvedSearch(reader.proof,scope,'fresh coffee',5);
+    const observed=(revisedSearch as Record<symbol,unknown>)[SEARCH_METHODS] as {decisions:{item:unknown}};
+    expect(observed.decisions.item).toBeNull();
+    disagree=next.id;
+    await expect(prior()).rejects.toThrow();
+    disagree='';
+    expect((await prior()).pending).toMatchObject({currentVersion:2});
     stage='interrupted-activation';
     const current=await summary();
     fault='interruption';

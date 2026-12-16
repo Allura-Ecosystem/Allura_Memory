@@ -481,6 +481,26 @@ class Actions(unittest.TestCase):
             self.assertEqual(self.save()["error"], "operation_key_conflict")
         self.assertEqual(self.calls, ["memory_add"])
 
+    def test_revised_proposal_withholds_approval_and_excerpt(self):
+        self.decisions()
+        self.policy.update(actor="agent", state="held", reason="independent review")
+        saved = self.save()
+        self.proposal["currentVersion"] = 2
+        self.header["historical"] = True
+        checked = self.check()
+        self.assertEqual(checked["review_version"], 2)
+        self.assertEqual(checked["state"], "pending")
+        self.assertEqual(checked["historical_policy"], saved["policy"])
+        self.assertEqual(checked["native"], saved["native"])
+        self.assertIsNone(checked["policy"])
+        self.assertNotIn("original_excerpt", checked)
+        self.assertNotIn("approval", checked)
+        self.assertEqual(self.save(), checked)
+        self.assertEqual(self.calls.count("memory_add"), 1)
+        self.proposal["state"] = "approved"
+        self.approval = dict(self.answer, actor="human", receiptId=uid())
+        self.assertEqual(set(self.check()), {"project", "error"})
+
     def test_check_pins_original_receipts_across_native_review(self):
         self.decisions()
         self.assertEqual(self.save()["state"], "pending")

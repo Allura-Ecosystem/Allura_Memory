@@ -1,4 +1,4 @@
-import {reviewFixture} from './resume-review-fixture.ts';
+import {reviewFixture,verifyRevisedReceipt} from './resume-review-fixture.ts';
 // Private synthetic fixture. The authority can inspect native evidence.
 // Application connections retain the pilot role and journal RLS.
 import {SQL} from 'bun';
@@ -611,6 +611,31 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
     expect((await home(later,exact)).status).toBe(403);
     policy.requested='SOC 2';policy.rule=null;
     expect((await read(exact)).item?.receiptId).toBe(receiptId);
+    stage='revised-receipt';
+    const edited={...source,sourceId:'later',content:source.content+' Additional note.'};
+    records.set(edited.sourceId,{source:edited,binding:sourceBinding(edited)});
+    const earlier=await decisions.capturePending(writer.proof,scope,{
+      content:edited.content,metadata:{source:'test'},idempotency_key:randomUUID()});
+    const {id:editedId}=earlier.pending as {id:string};
+    const inspectEdited=await verifyRevisedReceipt({f,scope,writer,reader,service:decisions,
+      id:editedId,producer:principal,state:'held'});
+    const mismatches:((row:ReviewEvidence)=>void)[]=[
+      row=>{row.revision=null;},row=>{row.revision!.version++;},
+      row=>{row.revision!.requester=principal;},row=>{row.revision!.proposalId=randomUUID();},
+      row=>{row.currentVersion=1;},row=>{row.state='approved';},row=>{row.operationKey=randomUUID();},
+      row=>{row.content+=' Changed after the visible excerpt.';},
+    ];
+    for(const mismatch of mismatches){
+      change=row=>{if(row.native.proposalId===editedId){mismatch(row);}};
+      await expect(inspectEdited()).rejects.toThrow();
+    }
+    change=undefined;
+    expect((await inspectEdited()).pending).toMatchObject({currentVersion:2});
+    expect((await read({overview:true})).overview?.items.some(item=>item.sourceId===edited.sourceId)).toBe(false);
+    expect((await read(exact)).item?.receiptId).toBe(receiptId);
+    edited.state='withdrawn';
+    await expect(inspectEdited()).rejects.toThrow();
+    expect((await db`SELECT seq FROM resume.events`).length).toBe(3);
     stage='revocation';
     expect((await later.request('/auth/local/machines/revoke',{machineId:reader.id,operationKey:randomUUID()})).status).toBe(200);
     expect((await client(reader,'ask_allura',query)).failure).toBe(401);

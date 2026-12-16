@@ -58,6 +58,7 @@ type Verdict={receiptId:string;reviewer:string;reviewerAccount:string;kind:strin
 export type ReviewEvidence=ResumeScope&{
   installationId:string;account:string;accountRevision:number;ownerPrincipal:string;writer:string;
   operationKey:string;native:NativeEvidence;currentVersion:number;state:string;
+  revision?:{proposalId:string;version:number;requester:string;producer:string}|null;
   content:string;trace_type:string;threshold:number|null;metadata:unknown;
   submission:{receiptId:string;submitter:string;version:number;proposalId:string;at:string}|null;
   decision:Record<string,unknown>|null;
@@ -82,7 +83,7 @@ export function verifiedReview(options:Omit<AutoOptions,'machine'>,provider?:Rev
     try{
       check(row.installationId===grant.installationId&&row.account===grant.owner&&row.accountRevision===grant.accountRevision&&
         row.groupId===grant.groupId&&row.workspaceId===grant.workspaceId&&row.writer===options.device&&
-        row.writer===record.source.principal&&ref.version===1&&row.currentVersion===1&&isDeepStrictEqual(row.native,native)&&
+        row.writer===record.source.principal&&ref.version===1&&isDeepStrictEqual(row.native,native)&&
         content===record.source.content&&typeof trace_type==='string'&&threshold===null&&metadata&&localUUID(row.ownerPrincipal)&&
         row.ownerPrincipal!==row.writer&&(grant.kind!=='human'||grant.principal===row.ownerPrincipal));
       const normalized=normalizeCapture({content,metadata,trace_type,threshold,idempotency_key:operationKey});
@@ -96,6 +97,16 @@ export function verifiedReview(options:Omit<AutoOptions,'machine'>,provider?:Rev
         check(localUUID(submission.receiptId)&&submission.submitter===row.ownerPrincipal&&submission.version===ref.version&&
           submission.proposalId===native.proposalId&&Date.parse(submission.at)>=Date.parse(native.acceptedAt));
       }
+      // Only 039's original capture is pinned. A later pending version
+      // needs its own 004 row and audit, and never supplies an approval.
+      const {currentVersion,revision}=row;
+      if(currentVersion!==1){
+        check(Number.isSafeInteger(currentVersion)&&currentVersion>1&&revision&&revision.version===currentVersion&&
+          revision.proposalId===native.proposalId&&revision.requester===row.writer&&localUUID(revision.producer)&&
+          state==='pending'&&decision===null&&eligible===null&&verdict===null);
+        return {operationKey,state,submitted:!!submission,successor:currentVersion,head:null};
+      }
+      check(revision===null||revision===undefined);
       if(state==='pending'&&decision===null&&eligible===null&&verdict===null){return {operationKey,state,submitted:!!submission,head:null};}
       check(submission&&decision&&verdict&&verdict.kind==='human');
       const {reviewer,reviewerAccount,receiptId}=verdict;
@@ -232,12 +243,15 @@ export function decisionMachine(store:Store,config:Config,db:SQL,options:Omit<Au
     const proposal=data.pending as {currentVersion:number;state:string};
     check(proposal.currentVersion===currentVersion&&proposal.state===state&&
       (data.source as {summary:string}).summary==='Captured evidence:\n'+Array.from(content).slice(0,1490).join(''));
-    if(review){check(currentVersion===1&&state===binding.reviewState&&(state==='pending'||submitted));}
+    if(review){
+      check(state===binding.reviewState&&currentVersion===(binding.successor??1)&&(state==='pending'||submitted));
+      if(binding.successor){check(binding.historical&&!binding.current&&!binding.approval&&state==='pending');}
+    }
     if(!review&&state==='pending'&&currentVersion===1&&(submitted||decision.state==='approved'&&!binding.current)){throw new Error('stale');}
     const policy={...ref,receiptId:decision.receiptId,state:decision.state,decidedAt:decision.at,
       actor:decision.actor.kind,policyRevision:decision.policyRevision,reason:decision.reason};
     return {data,header,policy,...(binding.approval?{approval:binding.approval}:{}),
-      ...(options.snapshot&&binding.historical?{historical:true}:{}),
+      ...(binding.successor||options.snapshot&&binding.historical?{historical:true}:{}),
       ...(options.snapshot&&binding.approval?{review:humanEvidence(binding.approval)}:{})};
   }
   const selected=(scope:ResumeScope)=>negotiated()&&configured(scope);

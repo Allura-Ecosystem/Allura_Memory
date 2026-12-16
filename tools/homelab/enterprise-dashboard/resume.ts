@@ -34,8 +34,9 @@ export type NativeEvidence={
 // Verified 042/051 observations are scoped to one replay. Never append
 // them as new journal events or relabel the original hold.
 export type ReviewedHead={receiptId:string;reviewer:string;at:string;semanticId:string;knowledgeId:string};
+type ObservedReview={state:string;submitted?:boolean;successor?:number;head:ReviewedHead|null};
 export type ReviewLookup=(grant:Grant,ref:ResumeVersion,native:NativeEvidence,signal:AbortSignal)=>
-  Promise<{operationKey:string;state:string;submitted?:boolean;head:ReviewedHead|null}|undefined>;
+  Promise<(ObservedReview&{operationKey:string})|undefined>;
 type Audit=ResumeVersion&ResumeScope&{
   native?:NativeEvidence;
   eventId:string;digest:string;author:string;account:string;device:string;installationId:string;
@@ -124,7 +125,7 @@ function receipt(grant:Grant,state:Receipt['state'],reason:string,automated=fals
 
 export function createDecisionStore(authority:Authority,journal?:Journal){
   let sequence=0;
-  const reviewed=new Map<string,{state:string;submitted?:boolean;head:ReviewedHead|null}>();
+  const reviewed=new Map<string,ObservedReview>();
   let partial=false;
   const projects=new Map<string,Map<string,History>>();
   const operations=new Map<string,{entry:Entry;action:Right;receipt:Receipt}>();
@@ -287,7 +288,14 @@ export function createDecisionStore(authority:Authority,journal?:Journal){
         if(!row||!key(row.operationKey)||operation({...grant,principal:audit.author,account:audit.account},project,row.operationKey)!==op){
           partial=true;return;
         }
-        const {head}=row;
+        const {head,successor}=row;
+        if(successor!==undefined){
+          // A later pending proposal retains the writer's receipt. It cannot
+          // inherit the capture's Auto head or a decision on another version.
+          requireValid(Number.isSafeInteger(successor)&&successor>ref.version&&row.state==='pending'&&head===null);
+          reviewed.set(audit.native.proposalId,{state:row.state,submitted:!!row.submitted,successor,head});
+          return;
+        }
         if(head){
           requireValid(!receiptIds.has(head.receiptId)&&head.receiptId!==receipt.receiptId&&head.at>=receipt.at);
           receiptIds.add(head.receiptId);
@@ -355,8 +363,8 @@ export function createDecisionStore(authority:Authority,journal?:Journal){
       }
     }
     const observed=reviewed.get(audit.native.proposalId);
-    const historical=audit.policy.revision!==grant.policy.revision||!!observed?.submitted||receipt.state==='approved'&&!current;
-    return structuredClone({native:audit.native,receipt,historical,ref:entry.ref,writer:audit.device,current,approval,reviewState:reviewed.get(audit.native.proposalId)?.state});
+    const historical=!!observed?.successor||audit.policy.revision!==grant.policy.revision||!!observed?.submitted||receipt.state==='approved'&&!current;
+    return structuredClone({native:audit.native,receipt,historical,ref:entry.ref,writer:audit.device,current,approval,reviewState:observed?.state,successor:observed?.successor});
   }
   function review(proof:string,scope:ResumeScope,input:Capture,action:'submit'|'approve'){
     const {grant,records,project}=authorize(proof,scope,action);
@@ -550,7 +558,7 @@ export function createDecisionStore(authority:Authority,journal?:Journal){
       if(writer){
         const {audit}=entry;
         const observation=audit.native&&reviewed.get(audit.native.proposalId);
-        if(!observation||observation.head||observation.state==='rejected'||grant.kind!=='human'||
+        if(!observation||observation.head||observation.successor||observation.state==='rejected'||grant.kind!=='human'||
           grant.account!==grant.owner||grant.account!==audit.account||audit.author!==writer||audit.device!==writer){continue;}
         const current=eligibleHead(grant,entry);
         if(!current?.folderEnabled){continue;}
