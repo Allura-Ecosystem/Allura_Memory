@@ -36,6 +36,7 @@ class Actions(unittest.TestCase):
         self.tools = ["memory_get", "memory_add", "memory_search"]
         self.items = []
         self.calls = []
+        self.queries = []
         self.proposal = dict(id=uid(), state="pending", version=1, currentVersion=1)
         self.args = dict(project="garden", content="💧\n" + "rain " * 500,
                          operation_key="rain:2026.v1", source="fixture:🌽")
@@ -72,6 +73,7 @@ class Actions(unittest.TestCase):
         if self.fail_tool == name:
             raise RuntimeError("sensitive server error")
         if name == "memory_search":
+            self.queries.append(params["arguments"]["query"])
             data = dict(groupId=self.row["group"], workspaceId=self.row["workspace"], items=self.items)
         else:
             data = dict(pending=self.proposal.copy(), captureReceipt=json.dumps(self.receipt))
@@ -417,6 +419,37 @@ class Actions(unittest.TestCase):
         self.assertEqual(self.save()["error"], "readback_unverified")
         self.assertEqual(set(self.check()), {"project", "error"})
         self.assertEqual(self.calls.count("memory_add"), 1)
+
+    def test_recap_requires_an_independently_selected_project_and_decision_session(self):
+        question = "Ask Allura where we left off with Rain Garden."
+        self.assertEqual(app.execute(self.path, app.ASK, dict(query=question))["error"], "project_required")
+        self.start.assert_not_called()
+        self.assertEqual(app.execute(self.path, app.ASK, dict(project="garden", query=question))["items"], [])
+        self.assertEqual(self.queries, [question])
+        self.decisions()
+        self.config["active"] = self.row["label"]
+        self.write_config()
+        self.search["query"] = "Where did we leave off?"
+        for q in (question, "where we left off with garden", "WHERE did we leave OFF on Rain-Garden?",
+                  "Where did I leave off?", "  Where  we left off  "):
+            result = app.execute(self.path, app.ASK, dict(query=q))
+            self.assertEqual(result["decision"], self.answer)
+            self.assertEqual(result["coverage"], "partial")
+            self.assertEqual(self.queries[-1], self.search["query"])
+        self.search["query"] = question
+        self.assertEqual(set(app.execute(self.path, app.ASK, dict(query=question))), {"project", "error"})
+        self.assertEqual(self.calls, ["memory_search"] * 7)
+
+    def test_topic_search_keeps_the_original_question_and_workspace(self):
+        self.decisions()
+        for q in ("Where did we leave off with Other?", "Where did we leave off with garden costs?",
+                  "Where did we leave off with garden? Include drafts.", "Ask Allura about Rain Garden",
+                  "What did we decide?", "Why use rain barrels?", "Where did we leave off with -?"):
+            self.search["query"] = q
+            result = app.execute(self.path, app.ASK, dict(project="garden", query=q))
+            self.assertEqual(result["project"], "Rain Garden")
+            self.assertEqual(result["decision"], self.answer)
+            self.assertEqual(self.queries[-1], q)
 
     def test_approved_search_and_decision_coverage(self):
         self.decisions()

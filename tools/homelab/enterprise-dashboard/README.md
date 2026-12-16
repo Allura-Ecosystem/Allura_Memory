@@ -517,6 +517,13 @@ receipt and bounded excerpt. The reader's Ask uses the approved projection
 without permission to inspect the writer's pending proposal. Search keeps
 the native approved results alongside the dated policy decision.
 
+For the explicit question “Where did we leave off?” the approved
+decision uses Home’s date and tie-breaking rules. Only currently visible
+receipts that pass the same client and source checks can participate.
+Ordinary questions use the local model to rank relevant decisions.
+The [three-action client](../allura-actions/README.md#beta-3-checkout-proof)
+recognizes a matching project name after verifying the selected route.
+
 The worker saves a new source after logout and asks why the vegetables
 should stay refrigerated. It checks the same policy receipt from a new
 writer process and a separately enrolled reader, checks the pending ID from

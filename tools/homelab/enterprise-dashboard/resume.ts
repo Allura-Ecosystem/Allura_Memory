@@ -506,6 +506,12 @@ export function createDecisionStore(authority:Authority,journal?:Journal){
       candidates.push(head.entry);
     }
     if(beforeEmbed){await beforeEmbed();refresh();}
+    // A project recap asks for Home's latest decision. Equal ranks preserve
+    // its date and tie-break ordering within the already filtered receipts.
+    if(question.trim().toLowerCase()==='where did we leave off?'){
+      refresh();
+      return read(proof,request,new Map(candidates.map(entry=>[entry.approval!.receiptId,0])));
+    }
     const unavailable=()=>({...read(proof,request),item:null,coverage:'partial' as const});
     const query=await model.embed(question);
     if(!query){refresh();return unavailable();}

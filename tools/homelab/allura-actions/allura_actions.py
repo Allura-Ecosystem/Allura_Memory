@@ -385,9 +385,22 @@ def bound_policy(session, meta, receipt, pending):
     return dict(native=row["native"], policy=policy)
 
 
+def decision_query(row, query):
+    # Only shorten a recap after selecting and verifying the workspace.
+    # A different name or a subject in the question stays a topic search.
+    recap = re.fullmatch(r"(?:ask allura )?where (?:(?:we|i) left|did (?:we|i) leave) off"
+                         r"(?: (?:with|on) (.+?))?[.?!]?", " ".join(query.split()), re.IGNORECASE)
+    if recap:
+        name = recap.group(1)
+        if not name or normalize(name) in {normalize(n) for n in [row["label"], *row.get("aliases", [])]}:
+            return "Where did we leave off?"
+    return query
+
+
 def ask(session, args):
     limit = args.get("limit", 5)
-    data, meta = session.call("memory_search", query=args["query"], limit=limit)
+    query = decision_query(session.row, args["query"]) if session.decisions else args["query"]
+    data, meta = session.call("memory_search", query=query, limit=limit)
     items = data["items"]
     require(session.scoped(data) and type(items) is list and len(items) <= limit)
     seen = set()
@@ -408,7 +421,7 @@ def ask(session, args):
     result = dict(status="approved_matches" if items else "no_approved_match", items=items,
                   index_coverage=coverage, history="unavailable" if args.get("include_history") else "off")
     if session.decisions:
-        row = decision_header(session, meta, query=args["query"])
+        row = decision_header(session, meta, query=query)
         combined = row["coverage"] if coverage == "complete" else coverage
         result.update(coverage=combined, decision_coverage=row["coverage"], decision=row["item"],
                       requested=row["requested"], effective=row["effective"], verified_at=row["verifiedAt"],

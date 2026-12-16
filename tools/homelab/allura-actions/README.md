@@ -100,6 +100,14 @@ The client rejects observations older than 60 seconds or in the future.
   authorized reader gets the approved answer without the writer's
   native pending identifiers or excerpt. History remains opt-in and
   unavailable.
+* For a project recap, ask “Where did we leave off?” The decision
+  follows Home’s ordering and visibility rules. After the client verifies
+  the selected project, it also recognizes a matching label or alias, as
+  in “Where did we leave off with Rain Garden?” The client sends the
+  shorter question once and checks that the reply matches that question.
+  A topic or another name keeps the original search text. The question
+  cannot select or switch projects. Older connections keep their original
+  search behavior.
 
 Run `/usr/bin/python3 -IB tools/homelab/allura-actions/test_allura_actions.py`
 from the checkout. For the supervised integration proof see

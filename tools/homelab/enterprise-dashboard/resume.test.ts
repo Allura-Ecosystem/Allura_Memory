@@ -204,6 +204,67 @@ test('wrong scope, late nonce, inconsistent or stale envelopes never validate',(
   }
 });
 
+test('a project recap returns the Home decision in a new session even if the older text is closer',async()=>{
+  const {store,sessions,source,sources,read}=setup();
+  store.capture('first',scope,capture);
+  sources.set('latest/1',{...source,decision:'Keep the current service running.',why:'Recovery needs verification.',
+    owner:'Operations',next:'Run the restore.',change:'Updated the dashboard.',blocker:'Review pending.'});
+  const latest=store.capture('first',scope,{...capture,operationKey:'current',sourceId:'latest'});
+  sources.set('draft/1',{...source,decision:'Where did we leave off?',assessment:{...source.assessment,score:null}});
+  const draft=store.capture('first',scope,{...capture,operationKey:'private',sourceId:'draft'});
+  expect(draft.state).toBe('held');
+  sessions.delete('first');
+  const request={...scope,requestId:'continue'};
+  let calls=0;
+  const model={async embed(text:string){
+    calls++;
+    return [text.startsWith('Keep')?0:1,...Array(383).fill(0)];
+  }};
+  const result=await store.ask('second',request,'Where did we leave off?',model);
+  expect(result.item).toEqual(read('second').item);
+  expect(result.item?.receiptId).toBe(latest.receiptId);
+  expect(result.item).not.toHaveProperty('content');
+  expect(calls).toBe(0);
+  expect((await store.ask('second',request,'Where did we leave off with shipping?',model)).item?.sourceId).toBe('memo');
+  expect(calls).toBe(3);
+});
+
+test('recap rechecks visibility, identity, coverage and native eligibility',async()=>{
+  const {store,source,sessions,grant}=setup();
+  const ask=(recheck?:()=>Promise<void>,filter?:()=>Promise<boolean>)=>store.ask(
+    'first',{...scope,requestId:'continue'},'Where did we leave off?',{async embed(){return null;}},recheck,filter);
+  expect((await ask()).item).toBeNull();
+  store.capture('first',scope,capture);
+  expect((await ask(undefined,async()=>true)).item).toBeNull(); // This entry has no native receipt.
+  grant.coverage='partial';
+  const partial=await ask();
+  expect(partial.coverage).toBe('partial');
+  expect(partial.item?.sourceId).toBe('memo');
+  expect((await ask(async()=>{source.readers=[];})).item).toBeNull();
+  await expect(ask(async()=>{sessions.delete('first');})).rejects.toThrow('denied');
+});
+
+test('an explicit SOC 2 recap needs the current independently approved version',async()=>{
+  const {store,grant,sources,source}=setup();
+  grant.policy.requested='SOC 2';
+  const ask=()=>store.ask('second',{...scope,requestId:'continue'},'Where did we leave off?',{async embed(){return null;}});
+  store.capture('first',scope,capture);
+  store.submit('first',scope,selection);
+  expect((await ask()).item).toBeNull();
+  const approved=store.approve('peer',scope,selection);
+  expect((await ask()).item).toMatchObject({receiptId:approved.receiptId,actor:'human'});
+  const changed={...source,decision:'Use the canal.'};
+  sources.set('memo/2',changed);
+  store.capture('first',scope,{...capture,version:2,operationKey:'correction'});
+  expect((await ask()).item).toMatchObject({receiptId:approved.receiptId,version:1,decision:source.decision});
+  const update={...selection,version:2,operationKey:'review-next'};
+  store.submit('first',scope,update);
+  const replacement=store.approve('peer',scope,update);
+  expect((await ask()).item).toMatchObject({receiptId:replacement.receiptId,version:2,decision:changed.decision});
+  changed.state='withdrawn';
+  expect((await ask()).item).toBeNull();
+});
+
 test('semantic relevance precedes recency, unlike Home',async()=>{
   const {store,source,sources,read}=setup();
   const first=store.capture('first',scope,capture);
