@@ -24,7 +24,7 @@ import {decisionMachine,type Lifecycle} from './resume-client.ts';
 import {unattendedDecisions} from './resume-native.ts';
 import {privateClient} from './resume-client-fixture.ts';
 import {buildDashboard} from '../scripts/build-dashboard.ts';
-import {createResumeApplication} from './resume-app.ts';
+import {createResumeApplication,type ProjectProvision} from './resume-app.ts';
 import {decisionPath} from './resume-session.ts';
 import type {ResumeResult,PolicySummary} from './resume-contract.ts';
 
@@ -93,9 +93,60 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
       return matches.length===1?{sourceId:matches[0]!.source.sourceId,version:1}:undefined;
     }};
   stage='setup';
-  const setup=new SQL(access.setup,{max:1});
   const auth={context:{source:'127.0.0.1',sessionDigest:tokenDigest('session',owner.cookies.get('__Host-allura_session')!)},
     identity,csrf:owner.csrf,proof:writer.proof,consent:true};
+  // The same authorized owner and device may participate in more than one
+  // project. No enrollment derives access from the device's primary scope.
+  stage='additional-grant';
+  const extra=session.scopes.find(s=>s.workspaceId!==workspaceId&&s.capabilities.includes('memory:capture'))!;
+  const target={groupId:extra.groupId,workspaceId:extra.workspaceId};
+  const additional={...target,installationId:partition.installationId};
+  const secondProject=JSON.stringify([additional.installationId,additional.groupId,additional.workspaceId]);
+  const extraAccess=await provisionAuto(url,secondProject,true,true);
+  const extraContext={...context,...additional,folder:'second-archive'};
+  const item:FirstPartySource={sourceId:'vegetables',version:1,context:extraContext,title:'Second vegetable shipment',
+    decision:'Use green crates for peppers.',why:'Keep shipments separate.',
+    content:'Use green crates for peppers. Keep shipments separate.',state:'available',createdAt:Date.now(),
+    principal:writer.id,author:accountId,readers:[accountId],firstParty:true,classification:'routine'};
+  let live=true;
+  const extraRepository:Repository={
+    resolve(device,selection){
+      if(device!==writer.id||selection.groupId!==target.groupId||selection.workspaceId!==target.workspaceId){return;}
+      return {...additional,principal:device,device,kind:'agent',owner:accountId,account:accountId,accountRevision,
+        coverage:'complete',policy,rights:['read','capture']};
+    },
+    folder:()=>extraContext,
+    record:(_,ref)=>live&&ref.sourceId===item.sourceId&&ref.version===1?{source:item,binding:sourceBinding(item)}:undefined,
+    audit(folder,before){
+      const original=repository.audit(folder,before);
+      return original&&{...original,context:extraContext};
+    },
+  };
+  const extraOptions={partition:additional,device:writer.id,repository:extraRepository,key:extraAccess.key,
+    locate:(_grant:Grant,system:string,content:string)=>live&&system===extraContext.system&&content===item.content?
+      {sourceId:item.sourceId,version:1}:undefined};
+  const setupTwo=new SQL(extraAccess.setup,{max:1});
+  const verifyEnrollment=()=>enableAuto(setupTwo,{...extraOptions,machine},auth);
+  try{
+    await expect(verifyEnrollment()).rejects.toThrow();
+    expect(await setupTwo`SELECT * FROM resume.auto`).toHaveLength(0);
+    expect((await owner.request('/auth/local/machines/workspace/grant',{...target,machineId:writer.id,
+      expectedGeneration:1,ceiling:['memory:read'],consent:true,operationKey:randomUUID()})).status).toBe(200);
+    expect((await machine.capabilities(writer.proof,target)).ceiling).toEqual(['memory:read']);
+    await expect(verifyEnrollment()).rejects.toThrow();
+    expect(await setupTwo`SELECT * FROM resume.auto`).toHaveLength(0);
+    expect((await owner.request('/auth/local/machines/workspace/revoke',{...target,machineId:writer.id,
+      expectedGeneration:2,operationKey:randomUUID()})).status).toBe(200);
+    expect((await owner.request('/auth/local/machines/workspace/grant',{...target,machineId:writer.id,
+      expectedGeneration:3,approvedSearch:true,ceiling:['memory:capture','memory:read'],consent:true,operationKey:randomUUID()})).status).toBe(200);
+    const caps=await machine.capabilities(writer.proof,target);
+    expect(caps).toMatchObject({...target,machineId:writer.id});
+    expect(caps.ceiling).toContain('memory:capture');
+    stage='additional-enrollment';
+    await verifyEnrollment();
+    expect(await setupTwo`SELECT * FROM resume.auto`).toHaveLength(2);
+  }finally{await setupTwo.close();}
+  const setup=new SQL(access.setup,{max:1});
   try{
     const enrollment={...options,machine};
     await enableAuto(setup,enrollment,auth);
@@ -141,7 +192,8 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
     const dashboard=packaged?'dashboard':join(f.dir,'assets');
     if(!packaged){await buildDashboard(dashboard);}
     const offers=new WeakMap<Request,unknown>(),peers=new WeakMap<Request,string>();
-    const start=()=>createResumeApplication({
+    const start=(additionalProjects:readonly ProjectProvision[]=[])=>createResumeApplication({
+      additionalProjects,
       store:native,config:f.config,peer:r=>peers.get(r)??'127.0.0.1',offer:r=>offers.get(r),
       dashboard,writer:db,reader:readDb,settings:fault?interrupted:settings,options,observe,reviews,
       human(account){
@@ -545,6 +597,112 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
     expect((await client(writer,'save_for_review',heldInput.args)).response.error).toBeDefined();
     await save(register('after-gap','Review the stock.','Quarter-end count.'),4,'held');
     await login(later);
+    stage='additional-startup';
+    const writeTwo=new SQL(extraAccess.writer,{max:1}),readTwo=new SQL(extraAccess.reader,{max:1});
+    const settingsTwo=new SQL(extraAccess.policyUrl,{max:1});
+    try{
+      const reviewTwo=reviewFixture(f,additional,accountId,writer);
+      let ownerAccess=true;
+      const projectTwo:ProjectProvision={
+        writer:writeTwo,reader:readTwo,settings:settingsTwo,options:extraOptions,reviews:reviewTwo,
+        async observe(grant,link){
+          const row=await reviewTwo.read(grant,link,AbortSignal.timeout(2000));
+          if(!row){throw new Error('stale');}
+          return {...row,submitted:!!row.submission};
+        },
+        human(account){
+          if(!ownerAccess||account.accountId!==accountId||account.principalId!==principal){return;}
+          return {...additional,account:accountId,principal,owner:accountId,device:'home',kind:'human',
+            rights:['read','capture'],accountRevision,coverage:'complete',policy};
+        },
+      };
+      const invalid=[
+        {...projectTwo,writer:db},{...projectTwo,reader:settings},{...projectTwo,settings:readDb},
+        {...projectTwo,options:{...extraOptions,partition}},
+        {...projectTwo,options:{...extraOptions,partition:{...additional,installationId:randomUUID()}}},
+        {...projectTwo,options:{...extraOptions,partition:{...additional,groupId:''}}},
+        {...projectTwo,options:{...extraOptions,repository:{...extraRepository,audit:undefined}}},
+        {...projectTwo,options:{...extraOptions,snapshot:initial}},
+      ];
+      for(const bad of invalid){await expect(start([bad as ProjectProvision])).rejects.toThrow();}
+      await expect(start([projectTwo,projectTwo])).rejects.toThrow();
+      const selected=[projectTwo];
+      application=await start(selected);
+      selected.length=0;
+      const secondClient=privateClient(handler,f.config.origin,target);
+      const secondSummary=async()=>{
+        const response=await endpoint(later,policyPath,target);
+        expect(response.status).toBe(200);
+        return await response.json() as PolicySummary;
+      };
+      stage='additional-policy';
+      const main=await summary(),otherPolicy=await secondSummary();
+      expect(main).toMatchObject({...scope,effective:'SOC 2',revision:4});
+      expect(otherPolicy).toMatchObject({...target,effective:'Auto',revision:1,folder:extraContext.folder});
+      const beforeTwo=await read(target);
+      expect(beforeTwo.item).toBeNull();
+      expect((await endpoint(later,policyPath,{...target,change:{
+        revision:1,mode:'SOC 2',confirmation:main.confirmation}})).status).toBe(409);
+      expect((await secondSummary()).revision).toBe(1);
+      const primaryRows=await db`SELECT project,seq,mac FROM resume.events ORDER BY seq`;
+      expect(primaryRows.length).toBeGreaterThan(0);
+      expect(await readTwo`SELECT project FROM resume.events`).toHaveLength(0);
+      stage='additional-save';
+      item.createdAt=Date.now();
+      // Same device, source id and operation key. The source and decision belong to this project alone.
+      const input={...firstAuto.args,content:item.content};
+      const secondSave=await secondClient(writer,'save_for_review',input);
+      expect(secondSave.writes).toBe(1);
+      const savedTwo=secondSave.response;
+      expect(savedTwo).toMatchObject({status:'verified',policy:{state:'approved',policyRevision:1}});
+      expect(savedTwo.id).not.toBe(firstSave.id);
+      expect(savedTwo.policy.receiptId).not.toBe(firstSave.policy.receiptId);
+      expect((await secondClient(writer,'check_saved_item',{id:savedTwo.id})).response.original_excerpt).toBe(item.content);
+      expect((await client(writer,'check_saved_item',{id:savedTwo.id})).response.status).not.toBe('verified');
+      expect((await secondClient(writer,'check_saved_item',{id:firstSave.id})).response.status).not.toBe('verified');
+      const found=await secondClient(writer,'ask_allura',{query:'Which crates are used to ship peppers?'});
+      expect(found.response.decision).toMatchObject({receiptId:savedTwo.policy.receiptId,decision:item.decision});
+      expect((await read(target)).item).toEqual(found.response.decision);
+      expect(JSON.stringify(await read({overview:true}))).not.toContain(savedTwo.policy.receiptId);
+      expect(await db`SELECT project,seq,mac FROM resume.events ORDER BY seq`).toEqual(primaryRows);
+      const rows=await readTwo`SELECT DISTINCT project FROM resume.events`;
+      expect(rows).toHaveLength(1);
+      expect(rows[0].project).toBe(secondProject);
+      stage='additional-restart';
+      application=await start([projectTwo]);
+      expect((await secondClient(writer,'save_for_review',input)).response.id).toBe(savedTwo.id);
+      expect((await read(target)).item).toEqual(found.response.decision);
+      expect((await secondSummary()).effective).toBe('Auto');
+      expect((await summary()).effective).toBe('SOC 2');
+      ownerAccess=false;
+      expect((await endpoint(later,decisionPath,target)).status).toBe(403);
+      expect((await endpoint(later,policyPath,target)).status).toBe(403);
+      expect((await summary()).revision).toBe(4);
+      ownerAccess=true;
+      stage='additional-withdrawal';
+      live=false;
+      expect((await read(target)).item).toBeNull();
+      const hidden=await secondClient(writer,'ask_allura',{query:'Which crates are used to ship peppers?'});
+      expect(hidden.response.decision).toBeNull();
+      expect(hidden.response.decision_coverage).toBe('partial');
+      expect(JSON.stringify(hidden.response)).not.toContain(item.decision);
+      stage='additional-change';
+      const last=await secondSummary();
+      const change=await endpoint(later,policyPath,{...target,change:{
+        revision:last.revision,mode:'SOC 2',confirmation:last.confirmation}});
+      expect(change.status).toBe(200);
+      application=await start([projectTwo]);
+      expect(await secondSummary()).toMatchObject({...target,revision:2,effective:'SOC 2'});
+      expect((await read(target)).item).toBeNull();
+      expect((await summary()).revision).toBe(4);
+      expect(await log()).toEqual(journal);
+    }finally{
+      await settingsTwo.close();
+      await readTwo.close();
+      await writeTwo.close();
+    }
+    application=await start();
+    stage='primary-revocations';
     expect((await later.request('/auth/local/machines/revoke',{machineId:reader.id,operationKey:randomUUID()})).status).toBe(200);
     expect((await client(reader,'ask_allura',{query:question})).failure).toBe(401);
     expect((await later.request('/auth/local/machines/revoke',{machineId:writer.id,operationKey:randomUUID()})).status).toBe(200);

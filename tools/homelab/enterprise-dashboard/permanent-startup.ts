@@ -30,15 +30,32 @@ async function permanentMigrations(){
   return migrations;
 }
 
+type PermanentProject=NonNullable<PermanentHost['additionalProjects']>[number];
+
+function copyProject<T extends PermanentProject>(source:T){
+  const value={...source};
+  // Keep the host's live providers. Pin routing inputs before asynchronous
+  // startup, including the list of provisioned workspaces.
+  const options=value.options;
+  return {...value,options:{...options,partition:{...options?.partition}}};
+}
+
 function requireProvision(input:PermanentHost){
-  const {clients,observations,options}=input;
-  if(!clients?.db||!input.reader||!input.writer||!observations?.peer||!(observations.requests instanceof WeakMap)||
-    !clients.managedIds?.includes(options?.device)||typeof input.codexMachines!=='string'||
-    !input.codexMachines.split(',').some(pin=>pin.split(':')[0]===options.device)||
-    [input.peer,input.observe,input.human,input.offer,clients.observe,clients.candidates,clients.account,clients.now,
-      options?.locate,options?.repository?.resolve,options?.repository?.folder,options?.repository?.record,
-      options?.repository?.audit].some(provider=>typeof provider!=='function')){
+  const {clients,observations}=input;
+  const pins=input.codexMachines;
+  if(!clients?.db||!observations?.peer||!(observations.requests instanceof WeakMap)||
+    !Array.isArray(clients.managedIds)||typeof pins!=='string'||
+    [input.peer,input.offer,clients.observe,clients.candidates,clients.account,clients.now]
+      .some(provider=>typeof provider!=='function')){
     throw new Error('permanent_provisioning_required');
+  }
+  for(const {reader,writer,options,observe,human} of [input,...(input.additionalProjects??[])]){
+    if(!reader||!writer||!clients.managedIds.includes(options?.device)||
+      !pins.split(',').some(pin=>pin.split(':')[0]===options.device)||
+      [observe,human,options?.locate,options?.repository?.resolve,options?.repository?.folder,
+        options?.repository?.record,options?.repository?.audit].some(provider=>typeof provider!=='function')){
+      throw new Error('permanent_provisioning_required');
+    }
   }
 }
 
@@ -55,7 +72,11 @@ export function startPermanentListener(host:PermanentHost,endpoint:'profile'|'lo
 
 async function openPermanent(host:PermanentHost,endpoint:'internal'|'profile'|'loopback'){
   // Validate exactly the own properties retained for application construction.
-  const input={...host};
+  const input=copyProject(host);
+  if(input.additionalProjects!==undefined){
+    if(!Array.isArray(input.additionalProjects)){throw new Error('permanent_provisioning_required');}
+    input.additionalProjects=input.additionalProjects.map(copyProject);
+  }
   if(Bun.version!=='1.3.14'){throw new Error('permanent_runtime_unsupported');}
   if(['ALLURA_DASHBOARD_ORIGIN','ALLURA_ACCESS_ISSUER','ALLURA_DASHBOARD_AUDIENCE'].some(key=>process.env[key]!==undefined)||
     input?.config?.location==='cloud'){throw new Error('permanent_hosted_unsupported');}

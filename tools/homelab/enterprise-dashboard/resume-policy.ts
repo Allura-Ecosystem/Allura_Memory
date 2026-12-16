@@ -4,9 +4,8 @@ import type {SQL,TransactionSQL} from 'bun';
 import {createHmac} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {localGroup,localUUID,parseLocalJSON} from '../src/local-identity-contract.ts';
-import {readLocalMachines} from '../src/local-account-view.ts';
 import type {LocalRequestContext} from '../src/local-identity.ts';
-import {autoAdmissions,later,ledger,type AutoOptions,type PolicySnapshot} from './resume-auto.ts';
+import {autoAdmissions,currentWriter,later,ledger,type AutoOptions,type PolicySnapshot} from './resume-auto.ts';
 import {validatePolicy,type PolicyRequest} from './resume-contract.ts';
 import {UnsupportedPolicy,type Session} from './resume-session.ts';
 import type {Grant} from './resume.ts';
@@ -103,11 +102,8 @@ export function policies(db:SQL,options:AutoOptions){
     // Use the initial authority, including when an activation was interrupted.
     const consent=await admission.enrollmentConsent(writer,state.enrolled.generation,true);
     async function recheck(signal:AbortSignal){
-      const inventory=readLocalMachines(await machine.list({...context,signal}),true).filter(m=>m.machineId===device);
-      const row=inventory[0];
-      check(inventory.length===1&&row&&row.generation===state.enrolled.generation&&row.status==='current'&&
-        row.groupId===groupId&&row.workspaceId===workspaceId&&row.ceiling.includes('memory:read')&&
-        row.ceiling.includes('memory:capture'));
+      const inventory=await machine.list({...context,signal});
+      check(currentWriter(inventory,device,options.partition)===state.enrolled.generation);
       await authorize(signal);
       signal.throwIfAborted();
       consent.check();

@@ -120,6 +120,20 @@ export async function enableIndependentReview(db:SQL,options:AutoOptions,setup:S
   return enroll(db,options,setup);
 }
 
+// The owner's machine list carries the primary scope and any separately
+// authorized projects. A summary without per-project grants cannot establish
+// authority for a secondary project. Never fall back to the primary ceiling.
+export function currentWriter(inventory:unknown,device:string,scope:ResumeScope){
+  const matches=readLocalMachines(inventory,true).filter(row=>row.machineId===device);
+  const row=matches[0];
+  check(matches.length===1&&row&&row.status==='current');
+  const selected=[row,...(row.grants??[])].filter(entry=>
+    entry.groupId===scope.groupId&&entry.workspaceId===scope.workspaceId);
+  const ceiling=selected[0]?.ceiling;
+  check(selected.length===1&&ceiling?.includes('memory:read')&&ceiling.includes('memory:capture'));
+  return row.generation;
+}
+
 async function enroll(db:SQL,options:AutoOptions,setup:Setup){
   const {identity,csrf}=setup,{machine,device,partition}=options;
   const {installationId,groupId,workspaceId}=partition,scope={groupId,workspaceId};
@@ -134,17 +148,15 @@ async function enroll(db:SQL,options:AutoOptions,setup:Setup){
     check(owner.installationId===installationId&&session.installation?.installationId===installationId&&
       session.state==='ready'&&scopes.length===1&&scopes[0]!.capabilities.includes('memory:read')&&
       scopes[0]!.capabilities.includes('memory:capture'));
-    const matches=readLocalMachines(await machine.list(context),true).filter(row=>row.machineId===device);
-    const row=matches[0],caps=await machine.capabilities(proof,scope);
-    check(matches.length===1&&row&&row.status==='current'&&row.groupId===groupId&&row.workspaceId===workspaceId&&
-      row.ceiling.includes('memory:read')&&row.ceiling.includes('memory:capture')&&
-      caps.machineId===device&&caps.generation===row.generation&&caps.groupId===groupId&&caps.workspaceId===workspaceId&&
+    const generation=currentWriter(await machine.list(context),device,scope);
+    const caps=await machine.capabilities(proof,scope);
+    check(caps.machineId===device&&caps.generation===generation&&caps.groupId===groupId&&caps.workspaceId===workspaceId&&
       Array.isArray(caps.ceiling)&&caps.ceiling.includes('memory:read')&&caps.ceiling.includes('memory:capture'));
     check(isDeepStrictEqual(await identity.desktopOwner(context,csrf,undefined),owner));
     const grant=authority.resolve(device,scope);
     check(grant&&grant.device===device&&grant.account===owner.accountId&&grant.accountRevision===session.accountRevision&&
       grant.rights.includes('capture'));
-    return {consent:binding(options,grant),generation:row.generation};
+    return {consent:binding(options,grant),generation};
   }
   await log.serialized(async tx=>{
     const approved=await verifyOwner();

@@ -1,6 +1,6 @@
 // Private, opt-in 052 or 053 application. Startup supplies an already verified native
-// installation and a single enrolled project. No server, migrations or grants
-// are started here. The caller owns both restricted journal connections.
+// installation and explicitly enrolled projects. No server, migrations or
+// grants are started here. The caller owns each project's restricted roles.
 import type {SQL} from 'bun';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {randomUUID} from 'node:crypto';
@@ -9,7 +9,7 @@ import {createDashboardHandler} from '../src/dashboard-server.ts';
 import {readLocalSession} from '../src/local-account-view.ts';
 import {LocalIdentityService,type LocalRequestContext} from '../src/local-identity.ts';
 import {createLocalIdentityHandler} from '../src/local-identity-api.ts';
-import {LocalIdentityError,type LocalIdentityConfig} from '../src/local-identity-contract.ts';
+import {localGroup,localUUID,LocalIdentityError,type LocalIdentityConfig} from '../src/local-identity-contract.ts';
 import {captureWire,type LocalIdentityPersistence} from '../src/local-identity-persistence.ts';
 import {LocalMachineService} from '../src/local-machine.ts';
 import {createAssessmentAdapter} from './resume-assessment.ts';
@@ -32,7 +32,12 @@ type NativeChannel={
   peer:string;requests:WeakMap<Request,readonly NativeEvent[]>;
   projectPins?:readonly Readonly<{machineId:string;digest:string}>[];
 };
-type Provision={
+export type ProjectProvision={
+  writer:SQL;reader:SQL;settings?:SQL;options:Omit<AutoOptions,'machine'|'snapshot'>;observe:Lifecycle;reviews?:Reviews;
+  human:(identity:Pick<Session,'principalId'|'accountId'|'accountRevision'>)=>Grant|undefined;
+};
+type Provision=ProjectProvision&{
+  additionalProjects?:readonly ProjectProvision[];
   observations?:NativeChannel;
   clients?:ClientProvision;
   store:LocalIdentityPersistence;config:LocalIdentityConfig;dashboard:string;
@@ -40,27 +45,78 @@ type Provision={
   // Supplied by the trusted launcher for each request on its own connection.
   // This offer negotiates a response format only. Native authority still runs.
   offer?:(request:Request)=>unknown;
-  writer:SQL;reader:SQL;settings?:SQL;options:Omit<AutoOptions,'machine'|'snapshot'>;observe:Lifecycle;reviews?:Reviews;
-  human:(identity:Pick<Session,'principalId'|'accountId'|'accountRevision'>)=>Grant|undefined;
 };
 function check(value:unknown):asserts value{if(!value){throw new Error('denied');}}
 
 type TrackCapture=(transaction:Promise<unknown>)=>void;
 export async function createResumeApplication(input:Provision,trackCapture?:TrackCapture){
-  const {store,config,options,peer,observe,reader,writer,human}=input;
-  const {partition,device,key,repository}=options;
+  const {store,config,peer}=input;
   check(store.workspaceGrantsReady&&store.semanticReady&&config.mode==='identity-only'&&
-    store.installationId===config.installationId&&partition.installationId===store.installationId&&
-    reader!==writer&&typeof observe==='function'&&typeof human==='function'&&typeof peer==='function');
+    store.installationId===config.installationId&&typeof peer==='function'&&
+    (input.additionalProjects===undefined||Array.isArray(input.additionalProjects)));
   const negotiated=new AsyncLocalStorage<boolean>();
   const native=new LocalMachineService(store,config);
-  const policy=input.settings?policies(input.settings,{...options,machine:native}):undefined;
-  if(policy){check(!options.mode&&input.reviews&&input.settings!==writer&&input.settings!==reader);}
-  const inner=decisionMachine(store,config,writer,options,observe,()=>negotiated.getStore()===true,input.reviews,
-    undefined,policy?.snapshot);
+  const handles=new Set<SQL>();
+  if(input.clients){handles.add(input.clients.db);}
+  const scopeId=({groupId,workspaceId}:ResumeScope)=>JSON.stringify([groupId,workspaceId]);
+  function configure(source:ProjectProvision){
+    const {writer,reader,settings,observe,reviews,human}=source;
+    // A host may reuse its enrollment options. The enrollment machine is
+    // never a serving dependency. Use only the local native service below.
+    const {repository,key,device,locate,mode}=source.options;
+    const partition=Object.freeze({...source.options.partition});
+    const options={partition,device,key,repository,locate,...(mode===undefined?{}:{mode})};
+    check(partition.installationId===store.installationId&&key instanceof Uint8Array&&key.length===32&&
+      !('snapshot' in source.options)&&(mode===undefined||mode==='SOC 2'));
+    localGroup(partition.groupId);
+    localUUID(partition.workspaceId);
+    localUUID(device);
+    check([human,observe,options.locate,repository?.resolve,repository?.record,repository?.folder,repository?.audit]
+      .every(fn=>typeof fn==='function'));
+    if(settings!==undefined){check(!options.mode&&reviews);}
+    if(reviews){check(typeof reviews.read==='function'&&typeof reviews.hits==='function');}
+    for(const role of settings===undefined?[writer,reader]:[writer,reader,settings]){
+      check(role&&typeof role.begin==='function'&&!handles.has(role));
+      handles.add(role);
+    }
+    const policy=settings?policies(settings,{...options,machine:native}):undefined;
+    const inner=decisionMachine(store,config,writer,options,observe,()=>negotiated.getStore()===true,reviews,
+      undefined,policy?.snapshot);
+    return {options,reader,observe,reviews,human,policy,inner,lifecycle:verifyLifecycle(options,observe)};
+  }
+  type Project=ReturnType<typeof configure>;
+  const projects=new Map<string,Project>();
+  let hasSettings=false;
+  for(const source of [input,...(input.additionalProjects??[])]){
+    const project=configure(source),id=scopeId(project.options.partition);
+    check(!projects.has(id));
+    projects.set(id,project);
+    if(project.policy){hasSettings=true;}
+  }
+  // The native API parses the scope once. Select a journal only at that
+  // boundary, inside the single application consent and quota path. A
+  // configured project never falls through on refusal or unavailability.
+  const select=(scope:ResumeScope)=>projects.get(scopeId(scope))?.inner??native;
+  class Routed extends LocalMachineService{
+    override capabilities(...args:Parameters<LocalMachineService['capabilities']>){
+      return select(args[1]).capabilities(...args);
+    }
+    override approvedCoverage(...args:Parameters<LocalMachineService['approvedCoverage']>){
+      return select(args[1]).approvedCoverage(...args);
+    }
+    override approvedSearch(...args:Parameters<LocalMachineService['approvedSearch']>){
+      return select(args[1]).approvedSearch(...args);
+    }
+    override pendingRead(...args:Parameters<LocalMachineService['pendingRead']>){
+      return select(args[1]).pendingRead(...args);
+    }
+    override capturePending(...args:Parameters<LocalMachineService['capturePending']>){
+      return select(args[1]).capturePending(...args);
+    }
+  }
+  const inner=new Routed(store,config);
   const bindings=input.clients&&bindMachines(input,input.clients,inner,native,trackCapture);
   const machines=bindings?.machines??inner;
-  const lifecycle=verifyLifecycle(options,observe);
   // Preserve the real transport peer when admitting the internal session
   // read. Only this request can reuse its parsed context for delivery.
   type Slot={request:Request;context?:LocalRequestContext};
@@ -117,10 +173,12 @@ export async function createResumeApplication(input:Provision,trackCapture?:Trac
     if(!previous){admitted.set(resolved,slot);}
     return resolved;
   };
-  async function signedReader(session:Session,request:{groupId:string;workspaceId:string},snapshot?:PolicySnapshot){
+  async function signedReader(project:Project,session:Session,request:ResumeScope,snapshot?:PolicySnapshot){
+    const {options,observe,reviews,human,reader}=project;
+    const {partition,device,key,repository}=options;
     const active=snapshot?{...options,snapshot}:options;
     const admissions=autoAdmissions(reader,{...active,machine:native});
-    const review=verifiedReview(active,input.reviews,observe);
+    const review=verifiedReview(active,reviews,observe);
     const {accountId,principalId,accountRevision}=session;
     const {groupId,workspaceId}=partition;
     check(request.groupId===groupId&&request.workspaceId===workspaceId);
@@ -148,19 +206,28 @@ export async function createResumeApplication(input:Provision,trackCapture?:Trac
     const journal=journalStore(reader,authority,partition,key,{},review,admissions.current);
     return {journal,proof,review};
   }
-  const settings=policy&&scopedHandler(config.origin,verify,policyPath,parsePolicy,async(request,session,authorize)=>{
+  const settings=hasSettings&&scopedHandler(config.origin,verify,policyPath,parsePolicy,async(request,session,authorize)=>{
+    const project=projects.get(scopeId(request));
+    if(!project?.policy){
+      check(!request.change);
+      await authorize(AbortSignal.timeout(2000));
+      throw new UnsupportedPolicy();
+    }
+    const {policy,human,options:{device}}=project;
     const context=admitted.get(session)?.context;
     check(context);
     const {accountId,principalId,accountRevision}=session;
     return policy.settings(request,session,context,()=>human({accountId,principalId,accountRevision}),authorize,
       async(snapshot,recheck)=>{
-        const {journal,proof}=await signedReader(session,request,snapshot);
+        const {journal,proof}=await signedReader(project,session,request,snapshot);
         return journal.ownerSummary(proof,request,device,recheck);
       });
   });
   const resume=createResumeHandler(config.origin,verify,async(session,request)=>{
-    if(request.groupId!==partition.groupId||request.workspaceId!==partition.workspaceId){throw new UnsupportedPolicy();}
-    const {journal,proof,review}=await signedReader(session,request,await policy?.snapshot());
+    const project=projects.get(scopeId(request));
+    if(!project){throw new UnsupportedPolicy();}
+    const {policy,lifecycle,reader}=project;
+    const {journal,proof,review}=await signedReader(project,session,request,await policy?.snapshot());
     const deliver=await journal.forDelivery(proof,request,review?undefined:async(grant,ref,evidence)=>
       (await lifecycle(grant,ref,evidence)).current);
     return authorize=>deliver(reader,authorize);
@@ -207,8 +274,7 @@ export async function createResumeApplication(input:Provision,trackCapture?:Trac
 // The native parser, limiter and proof queues still run before dispatch.
 function bindMachines(input:Provision,p:ClientProvision,inner:LocalMachineService,native:LocalMachineService,trackCapture?:TrackCapture){
   const directory=new Set(p.managedIds);
-  check(directory.size===p.managedIds.length&&p.db!==input.reader&&p.db!==input.writer&&p.db!==input.settings&&
-    p.key.length===32&&p.policy.installationId===input.config.installationId);
+  check(directory.size===p.managedIds.length&&p.key.length===32&&p.policy.installationId===input.config.installationId);
   type Slot={request:Request;signal:AbortSignal;identity?:unknown;deliver?:()=>Promise<void>;writing?:boolean;earlyFailure?:boolean};
   const slots=new AsyncLocalStorage<Slot>();
   type Proof=Parameters<LocalMachineService['capabilities']>[0];

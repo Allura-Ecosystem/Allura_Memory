@@ -665,6 +665,28 @@ authority, scaling tests, atomic coordination across stores and production
 installation remain open. The default launcher has no
 new route or authority.
 
+## Multiple projects on one installation
+
+The host can pass `additionalProjects` alongside the first
+`ProjectProvision`. Supply only projects with verified enrollment.
+For each one, supply a unique installation, group and workspace tuple,
+a restricted writer and reader, its signed journal key, current grants,
+source and audit providers and a lifecycle reader. For changeable policies
+also supply the separate Settings role and review evidence provider.
+Keep every database role separate from app consent and from other
+workspaces. The host owns these connections through service shutdown.
+
+One registered device can serve multiple projects. Before enabling Auto,
+verify all intended native grants and the final generation. Each project
+needs its own owner authorization and the device's current read and capture
+rights. A read-only grant stays read-only. A summarized inventory cannot
+prove an additional workspace grant. The signed-in account and machine
+share the existing API and quotas. The host pins the workspace identities
+at startup and checks live permissions on requests. Switching projects
+never copies a setting, receipt or access right. An unconfigured project
+keeps its ordinary native behavior. A denied configured project cannot
+switch journals.
+
 ## Changing memory policy in the private 052 application
 
 Use **Settings → Memory policy** with an explicitly enrolled Auto source
@@ -715,6 +737,11 @@ decision and a fresh source cutoff. The checkout Python client and
 synthetic accounts exercise disposable native review.
 The test includes a paused save, concurrent confirmations, a lost response,
 delayed delivery after switching workspaces and a withdrawn source.
+The same owner also uses a second enrolled project. The device has
+separate grants there. One project uses SOC 2 while the other uses Auto.
+Both save under the same source ID and operation key with different
+content. The test checks both journals, restarts the application, withdraws
+one source and confirms that only the selected policy can change.
 
 The extra connection and its row policies exist only in the disposable
 fixture. Production still needs approved provisioning, authority and source
@@ -1042,7 +1069,7 @@ and the installed service keep their own entry points.
 A trusted in-process host supplies the verified local identity configuration,
 the real peer and native observations, independent app consent observations,
 project and lifecycle providers, client negotiation and separate restricted
-journal connections. Supply a credential pin for the enrolled project device.
+journal connections. Supply a credential pin for every enrolled writer.
 See `PermanentHost` in `src/core-server.ts`. The host must verify the approved
 release digest before loading code. The entry checks release contents,
 service and dashboard digests and all 53 migrations, then opens the
