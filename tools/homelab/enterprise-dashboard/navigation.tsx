@@ -186,19 +186,24 @@ function WorkspaceNavigation({profile,pendingApp,session,scope,choices,keyFor,ch
     try{sessionStorage.removeItem('allura.workspace.preference');}catch{/* Preference storage may be disabled. */}
     recheckAccess();
   }
+  function homeActions(showReview:boolean){
+    return <div className="ux-actions">
+      {readable&&<button disabled={busy} onClick={()=>go('Graph')}>Explore graph<small>See how workspace notes connect.</small></button>}
+      {canReview&&showReview&&<button disabled={busy} onClick={()=>go('Review')}>Check review queue<small>Inspect submissions for independent review.</small></button>}
+      <button disabled={busy} onClick={()=>go('Settings')}>Account settings<small>Manage access, devices and recovery codes.</small></button>
+    </div>;
+  }
   function homePage(){
     return <>
-      {scope&&readable?<DecisionHome key={visit} session={session} scope={scope} busy={busy} browse={selected=>go('Knowledge',selected)} recheckAccess={recheckWorkspace}/>:
+      {scope&&readable?<DecisionHome key={visit} session={session} scope={scope} busy={busy} browse={selected=>go('Knowledge',selected)}
+        recheckAccess={recheckWorkspace} actions={homeActions}/>:<>
         <section className="ux-welcome">
           <p>{profile.installationLabel}</p>
           <h2>{scope?.label??(canRead?'Choose a workspace':'Workspace access')}</h2>
           <p>{scope?'You can manage this workspace in Settings. Reading its memories requires separate access.':pick}</p>
-        </section>}
-      <div className="ux-actions">
-        {readable&&<button disabled={busy} onClick={()=>go('Graph')}>Explore graph<small>See how workspace notes connect.</small></button>}
-        {canReview&&<button disabled={busy} onClick={()=>go('Review')}>Check review queue<small>Inspect submissions for independent review.</small></button>}
-        <button disabled={busy} onClick={()=>go('Settings')}>Account settings<small>Manage access, devices and recovery codes.</small></button>
-      </div>
+        </section>
+        {homeActions(false)}
+      </>}
       {claims}
       {notice&&<p role="status">{notice}</p>}
     </>;

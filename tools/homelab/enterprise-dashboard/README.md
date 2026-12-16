@@ -998,7 +998,17 @@ that the reader's shared workspace cannot enable capture. The reader
 sees an empty device list only after the server verifies it.
 
 The same test restores a stopped pair of databases on one disposable
-server. The separate inventory profile still omits app consent. Keep
+server. After unattended recall, a fresh browser signs in with a separate
+human grant and checks that Home, Cards and Graph show the same decision,
+source and receipt. Home omits the routine review shortcut in Auto.
+Authorized reviewers can still open Review from navigation. The shortcut
+remains on Home for SOC 2 and for older servers without a decision endpoint.
+A new browser checks Home again after withdrawal. Compare the two
+`homeChecks` counts in `run/permanent.json` with the browser visits
+in `journeys.json`. The screenshots in `run/restored-home-*.png` show
+the synthetic owner before withdrawal.
+
+The separate inventory profile still omits app consent. Keep
 live enrollment, backup, recovery and cutover acceptance separate from
 these development results.
 

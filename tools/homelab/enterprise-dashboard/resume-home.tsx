@@ -70,8 +70,9 @@ function useDecisionRead(session:LocalSessionView,scope:LocalScope,request:Pick<
 }
 function citation({sourceId,version,receiptId}:ResumeCitation){return {sourceId,version,receiptId};}
 
-function DecisionHome({session,scope,busy,browse,recheckAccess}:{
+function DecisionHome({session,scope,busy,browse,recheckAccess,actions}:{
   session:LocalSessionView;scope:LocalScope;busy:boolean;browse:(selected?:ResumeCitation)=>void;recheckAccess:()=>void;
+  actions:(showReview:boolean)=>ReactNode;
 }){
   const [request,setRequest]=useState<{evidence?:ResumeCitation}>({});
   const opener=useRef<HTMLButtonElement>(null);
@@ -92,7 +93,9 @@ function DecisionHome({session,scope,busy,browse,recheckAccess}:{
   const result=typeof view==='object'?view:null;
   const item=result?.item;
   const missing=(field:string,value?:string)=><div><dt>{field}</dt><dd>{value??'Not recorded'}</dd></div>;
-  return <section className="ux-resume" aria-label="Project decision">
+  // Keep the original shortcut for older installations without the decision endpoint.
+  const showReview=view==='unavailable'||result?.requested==='SOC 2';
+  return <><section className="ux-resume" aria-label="Project decision">
     <p className="ux-eyebrow">{scope.label} · {item?.content?'Selected decision':result?.coverage==='partial'?'Available decisions':'Latest decision'}</p>
     {typeof view==='string'&&<>
       <p role="status" tabIndex={-1} ref={status}>{view==='loading'?'Checking this workspace…':decisionMessages[view]}</p>
@@ -127,5 +130,5 @@ function DecisionHome({session,scope,busy,browse,recheckAccess}:{
     </>}
     {result&&<p className="ux-verified">Verified <CheckedTime value={result.verifiedAt}/> · Requested {result.requested} · Effective {result.effective}</p>}
     <button disabled={busy} onClick={()=>browse(item?citation(item):undefined)}>Browse knowledge <span aria-hidden="true">→</span></button>
-  </section>;
+  </section>{actions(showReview)}</>;
 }

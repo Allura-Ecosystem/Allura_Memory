@@ -33,10 +33,11 @@ const peer='172.30.87.1';
 const loginName='fixtureowner';
 const system={groupId:'allura-system',workspaceId:'__PINNED_SYSTEM_WORKSPACE__'};
 type Setup={
- config:LocalIdentityConfig;scope:ResumeScope;accountRevision:number;instance:Instance;
+ config:LocalIdentityConfig;scope:ResumeScope;accountRevision:number;instance:Instance;principal:string;
  device:{id:string;secret:string};key:string;writer:string;reader:string;consent:{url:string;key:string};
 };
 type Receipt={id:string;receipt:string;native:string};
+type HomeVisit={kind:'home';id:string;port:number;decidedAt:string;withdrawn:boolean};
 type Catalog={directory:string;authority:string;floor:SelectionPoint;binding?:string;auditDigest:string};
 function auditDigest(audit:CompletedAudit){return createHash('sha256').update(JSON.stringify(audit)).digest('hex');}
 type Visit=Setup&{catalog:Catalog;content?:string;answerHash:string;phase:'save'|'read'|'revoke'|'after';receipt?:Receipt;password?:string};
@@ -48,17 +49,23 @@ function enabledFolder({scope,config,instance}:Setup):Folder{
  return {...scope,installationId:config.installationId,folder:'archives',system:'test',category:'routine',policyRevision:1,
    audienceRevision:1,consentRevision:1,readers:[instance.ownerAccount],enabled:true,consent:true};
 }
+function autoPolicy():Grant['policy']{return {revision:1,requested:'Auto',enabled:true,rule:{above:0.72}};}
 function options(data:Setup,catalog:Catalog){
  const {config,device,instance,scope,accountRevision}=data;
  const partition={...scope,installationId:config.installationId},owner=instance.ownerAccount;
- const policy:Grant['policy']={revision:1,requested:'Auto',enabled:true,rule:{above:0.72}};
+ const policy=autoPolicy();
  const evidence=openSelectedEvidence(catalog,enabledFolder(data),catalog.floor,{
   folder:()=>enabledFolder(data),
   binding:()=>catalog.binding,
   auditCurrent:audit=>auditDigest(audit)===catalog.auditDigest,
-  permits:g=>g.account===owner&&g.owner===owner&&g.device===device.id&&g.principal===device.id&&
-    g.kind==='agent'&&g.accountRevision===accountRevision&&g.coverage==='complete'&&
-    g.rights.every(right=>right==='read'||right==='capture'),
+  permits(g){
+   if(g.account!==owner||g.owner!==owner||g.accountRevision!==accountRevision||g.coverage!=='complete'){return false;}
+   if(g.kind==='human'){
+    return g.principal===data.principal&&g.device==='home'&&g.rights.length===1&&g.rights[0]==='read';
+   }
+   return g.device===device.id&&g.principal===device.id&&g.kind==='agent'&&
+    g.rights.every(right=>right==='read'||right==='capture');
+  },
   resolve(id,target){
    if(id!==device.id||target.groupId!==scope.groupId||target.workspaceId!==scope.workspaceId){return;}
    return {...partition,principal:id,device:id,kind:'agent',owner,account:owner,accountRevision,
@@ -121,7 +128,13 @@ async function visit(data:Visit){
   };
   evidence=options(data,data.catalog);
   const host:PermanentHost={config,observations,clients,options:evidence,
-   writer,reader,observe,human:()=>undefined,peer:()=>peer,offer:r=>{onOffer?.();return offers.get(r);},
+   writer,reader,observe,peer:()=>peer,offer:r=>{onOffer?.();return offers.get(r);},
+   human(account){
+    const owner=instance.ownerAccount;
+    if(account.accountId!==owner||account.principalId!==data.principal||account.accountRevision!==accountRevision){return;}
+    return {...scope,installationId:config.installationId,account:owner,principal:data.principal,owner,device:'home',
+     kind:'human',rights:['read'],accountRevision,coverage:'complete',policy:autoPolicy()};
+   },
    codexMachines:device.id+':'+createHash('sha256').update('Bearer '+device.secret).digest('hex')};
   if(phase==='save'){
    stage='refuse-start';
@@ -261,6 +274,24 @@ async function visit(data:Visit){
   expect(Number.isFinite(Date.parse(answer.response.decision.decidedAt))).toBe(true);
   expect(answer.response.native).toEqual(JSON.parse(receipt.native));
   expect(await events()).toBe(1);
+  // The parent owns the expected source and browser login. Only a check
+  // count comes back to this worker over the fixture channel.
+  async function checkHome(withdrawn:boolean){
+   stage=withdrawn?'withdrawn-home':'restored-home';
+   const id=randomUUID();
+   const count=await new Promise<number>(resolve=>{
+    function receive(packet:{id:string;count?:number}){
+     if(packet.id!==id){return;}
+     process.off('message',receive);
+     resolve(packet.count??0);
+    }
+    process.on('message',receive);
+    process.send!({kind:'home',id,port:service!.port!,decidedAt:answer.response.decision.decidedAt,withdrawn} satisfies HomeVisit);
+   });
+   expect(count).toBeGreaterThanOrEqual(withdrawn?20:40);
+   expect(await events()).toBe(1);
+  }
+  await checkHome(false);
   stage='withdraw-source';
   const {sourceId,version}=answer.response.decision;
   const importer=openSelection(data.catalog,enabledFolder(data),data.catalog.floor);
@@ -274,6 +305,7 @@ async function visit(data:Visit){
   expect(withdrawn.response?.status).toBe('no_approved_match');
   expect(withdrawn.response?.decision).toBeFalsy();
   expect(await events()).toBe(1);
+  await checkHome(true);
   // Close synchronously from the existing capability read. Hold its first
   // consent check so the service must refuse new calls but finish this one.
   stage='close-read';
@@ -349,7 +381,8 @@ async function exercise(url:string){
   const access=await provisionAuto(recovery.journal,JSON.stringify([partition.installationId,groupId,workspaceId]));
   const consent=await provision(admin,recovery.journal,clientPartition({installationId:instance.installation,accountId}),'resume_settings');
   await admin`GRANT INSERT ON resume.events TO resume_settings`;
-  const data:Setup={config,scope,instance,device,accountRevision:session.accountRevision,consent,
+  const principal=(await native.snapshot(loginName))!.principalId;
+  const data:Setup={config,scope,instance,device,accountRevision:session.accountRevision,consent,principal,
     writer:access.writer,reader:access.reader,key:access.key.toString('hex')};
   const folder=enabledFolder(data);
   const audit:CompletedAudit={context:folder,status:'complete',startedAt:100,completedAt:1_500_000_000_000,expiresAt:4_000_000_000_000,
@@ -376,8 +409,10 @@ async function exercise(url:string){
   }finally{try{app.close();}finally{await setup.close();}}
   expect((await owner.request('/auth/local/logout',{})).status).toBe(204);
   await native.close();
-  const source:FirstPartySource={sourceId:'produce',decision:'Refrigerate the vegetables.',why:'Cold storage prevents spoilage.',
-    title:'Archive produce',version:1,content:'Refrigerate the vegetables. Cold storage prevents spoilage.'+' '.repeat(1510)+'Last bytes.',
+  const details={owner:'Produce team',next:'Check the cold room.',change:'Moved the crates.',blocker:'Delivery pending.'};
+  const source:FirstPartySource={...details,sourceId:'produce',decision:'Refrigerate the vegetables.',why:'Cold storage prevents spoilage.',
+    title:'Archive produce',version:1,content:'Refrigerate the vegetables. Cold storage prevents spoilage. '+
+     Object.values(details).join(' ')+' '.repeat(1510)+'Last bytes.',
     context:folder,createdAt:Date.now(),state:'available',
     principal:device.id,author:accountId,readers:[accountId],firstParty:true,classification:'routine'};
   const publisher=openSelection(paths,folder,initial);
@@ -392,6 +427,7 @@ async function exercise(url:string){
   let firstCopy:Setup|undefined;
   const processes:number[]=[],checks:number[]=[];
   let receipt:Receipt|undefined;
+  const homeChecks:number[]=[];
   for(const phase of ['save','read','revoke','after'] as const){
    stage=phase;
    let current=data,restoredCatalog=catalog;
@@ -432,6 +468,7 @@ async function exercise(url:string){
      ...(phase==='save'||phase==='revoke'?{password}:{}),...(phase==='read'?{receipt:receipt!}:{})};
    if(phase==='read'||phase==='after'){
     expect(restoredCatalog.directory).not.toBe(directory);
+    expect(JSON.stringify(payload)).not.toContain(password);
     expect(JSON.stringify(payload)).not.toContain(source.why);
     expect(JSON.stringify(payload)).not.toContain('reviewerPrincipal');
    }
@@ -443,6 +480,14 @@ async function exercise(url:string){
      const packet=message as {kind:string;id:string;grant:Grant;native:NativeEvidence;receipt?:Receipt};
      if(packet.kind==='ready'){sub.send(payload);}
      if(packet.kind==='finished'){finished=true;if(packet.receipt){receipt=packet.receipt;}}
+     if(packet.kind==='home'&&phase==='read'&&receipt){
+      const {port,id,decidedAt,withdrawn}=message as HomeVisit;
+      const {decision,why,title,content,sourceId}=source;
+      const item={...details,decision,why,title,content,sourceId,receiptId:receipt.receipt,decidedAt,withdrawn};
+      void connectInBrowser(port,current.config,{origin:current.config.origin,loginName,password,choice:groupId+'/'+workspaceId},item)
+       .then(count=>{homeChecks.push(count);sub.send({id,count});})
+       .catch(()=>sub.send({id}));
+     }
      if(packet.kind==='lookup'){
       void reviews.read(packet.grant,packet.native,AbortSignal.timeout(2000)).then(row=>{
        if(!row){throw new Error('missing');}
@@ -455,7 +500,7 @@ async function exercise(url:string){
    const [exit,errors,output]=await Promise.all([child.exited,new Response(child.stderr).text(),new Response(child.stdout).text()]);
    await activeOwner.close();
    activeOwner=undefined;
-   const failedCheck=errors.match(/safe-stage: (browser-(?:[0-9]+|(?:preview|enroll|session)-(?:[1-5][0-9]{2}|load|json)))\b/)?.[1];
+   const failedCheck=errors.match(/safe-stage: (browser-(?:[0-9]+|(?:preview|enroll|session)-(?:[1-5][0-9]{2}|load|json|failed|timeout)))\b/)?.[1];
    const diagnostic=failedCheck??errors.match(/visit-step: ([a-z0-9-]{1,22})/)?.[1];
    if(exit!==0){stage=phase+'-'+(diagnostic??'exit');}
    expect(exit).toBe(0);
@@ -484,12 +529,13 @@ async function exercise(url:string){
    processes.push(child.pid);checks.push(count);
   }
   expect(new Set(processes).size).toBe(4);
+  expect(homeChecks).toHaveLength(2);
   activeOwner=recovery.nativeOwner(data);
   expect((await activeOwner`SELECT count(*)::int AS n FROM allura.capture_replay`)[0].n).toBe(1);
   const checkAdmin=new SQL(recovery.journal,{max:1});
   try{expect((await checkAdmin`SELECT count(*)::int AS n FROM resume.auto WHERE kind='activation'`)[0].n).toBe(1);}
   finally{await checkAdmin.close();}
-  await Bun.write('../permanent.json',JSON.stringify({processes,checks,oneActivation:true,oneNativeSave:true,receiptMatched:true,evidenceRestored:true,retainedHead:true,staleEvidenceRefused:true,withdrawalObserved:true,revocationPersisted:true,matchedCopies:2,stalePairRefused:true,mixedPairRefused:true}));
+  await Bun.write('../permanent.json',JSON.stringify({processes,checks,homeChecks,oneActivation:true,oneNativeSave:true,receiptMatched:true,evidenceRestored:true,retainedHead:true,staleEvidenceRefused:true,withdrawalObserved:true,revocationPersisted:true,matchedCopies:2,stalePairRefused:true,mixedPairRefused:true}));
  }finally{
   try{
    await activeOwner?.close();

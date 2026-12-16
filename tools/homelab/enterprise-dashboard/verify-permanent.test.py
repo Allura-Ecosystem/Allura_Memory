@@ -75,6 +75,9 @@ def supervise(out, lane, installed):
             and sum(report["browserVisits"]) == report["browserAssertions"], "Missing checks")
     if lane == "permanent":
         proof = json.loads((root.parent / "permanent.json").read_text())
+        visits = report["browserVisits"]
+        require(len(visits) == 3 and visits[0] >= 111 and visits[1] >= 40 and visits[2] >= 20
+                and proof["homeChecks"] == visits[1:], "Missing restored or withdrawn Home proof")
         require(len(set(proof["processes"])) == 4 and len(proof["checks"]) == 4 and min(proof["checks"]) > 0
                 and proof["matchedCopies"] == 2 and all(proof[k] is True for k in (
                     "oneActivation", "oneNativeSave", "receiptMatched", "evidenceRestored", "retainedHead", "staleEvidenceRefused",

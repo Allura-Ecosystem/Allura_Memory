@@ -1,6 +1,7 @@
 // Packaged dashboard on the same pinned origin used by the other TLS visits.
 import {createHash,X509Certificate} from 'node:crypto';
 import type {LocalIdentityConfig} from '../src/local-identity-contract.ts';
+import type {ResumeFields} from './resume-contract.ts';
 import {runBrowserScenario} from './resume-browser-runtime.ts';
 
 export async function fixtureTls(config:LocalIdentityConfig){
@@ -13,10 +14,11 @@ export async function fixtureTls(config:LocalIdentityConfig){
 }
 
 export async function connectInBrowser(port:number,config:LocalIdentityConfig,
- account:{origin:string;loginName:string;password:string;choice:string}){
+ account:{origin:string;loginName:string;password:string;choice:string},
+ returning?:Required<ResumeFields>&{receiptId:string;sourceId:string;content:string;decidedAt:string;withdrawn:boolean}){
  const publicKey=new X509Certificate(await Bun.file(config.tls.certificateFile).text()).publicKey;
  const spki=createHash('sha256').update(publicKey.export({type:'spki',format:'der'})).digest('base64');
- return runBrowserScenario({...account,port,spki},{},async({page,expect,data,path})=>{
+ return runBrowserScenario({...account,port,spki,returning},{},async({page,expect,data,path})=>{
    page.setDefaultTimeout(5000);
    const button=(name:string)=>page.getByRole('button',{name,exact:true});
    const startup=['/auth/local/session','/auth/local/enrollment','/auth/local/context?purpose=reset']
@@ -30,6 +32,11 @@ export async function connectInBrowser(port:number,config:LocalIdentityConfig,
     await expect(button('Sign in')).toBeEnabled();
     await page.getByLabel('Login name',{exact:true}).fill(data.loginName);
     await page.getByLabel('Passphrase',{exact:true}).fill(data.password);
+    const withdrawnHome=data.returning?.withdrawn?page.waitForResponse(reply=>{
+     if(reply.url()!==data.origin+'/auth/local/workspace/decision'||reply.request().method()!=='POST'){return false;}
+     const request=reply.request().postDataJSON();
+     return request.groupId+'/'+request.workspaceId===data.choice;
+    }).catch(()=>undefined):undefined;
     const login=page.waitForResponse(data.origin+'/auth/local/login');
     await button('Sign in').press('Enter');
     expect((await login).status()).toBe(200);
@@ -37,6 +44,69 @@ export async function connectInBrowser(port:number,config:LocalIdentityConfig,
     await expect(picker).toBeEnabled();
     await picker.selectOption(data.choice);
     await expect(page.getByRole('heading',{name:'Home',level:1})).toBeVisible();
+    if(data.returning){
+     const item=data.returning;
+     const home=page.locator('.ux-resume');
+     await expect(picker).toHaveValue(data.choice);
+     await expect(home.locator('.ux-verified')).toContainText('Requested Auto · Effective Auto');
+     await expect(page.getByRole('button',{name:/^Check review queue/})).toHaveCount(0);
+     if(item.withdrawn){
+      const reply=await withdrawnHome;
+      expect(reply?.status()).toBe(200);
+      const body=await reply!.json();
+      expect(body.groupId+'/'+body.workspaceId).toBe(data.choice);
+      expect(body.coverage).toBe('complete');
+      expect(body.item).toBeNull();
+      await expect(home.getByRole('status')).toHaveText('No approved decisions available to you.');
+      await expect(home.locator('h2,code')).toHaveCount(0);
+      await expect(button('Open source')).toHaveCount(0);
+      for(const value of [item.decision,item.why,item.title,item.receiptId]){
+       expect(JSON.stringify(body).includes(value)).toBe(false);
+       await expect(home).not.toContainText(value);
+      }
+     }else{
+      await expect(home.getByRole('heading',{name:item.decision,exact:true})).toBeVisible();
+      await expect(home.locator('.ux-why')).toContainText(item.why);
+      for(const value of [item.owner,item.next,item.change,item.blocker]){
+       await expect(home.getByText(value,{exact:true})).toBeVisible();
+      }
+      await expect(home.locator('.ux-source')).toContainText(item.title);
+      await expect(home.locator('.ux-source time')).toHaveAttribute('datetime',item.decidedAt);
+      for(const width of [1440,820,390]){
+       await page.setViewportSize({width,height:980});
+       expect(await page.locator('html').evaluate(el=>el.scrollWidth)).toBeLessThanOrEqual(width);
+       await expect(home.getByRole('heading',{name:item.decision,exact:true})).toBeVisible();
+       await expect(button('Open source')).toBeEnabled();
+       await page.screenshot({path:path.resolve('..','restored-home-'+width+'.png'),fullPage:true});
+      }
+      await home.getByText(/Automated decision · Receipt/).click();
+      await expect(home.locator('code')).toContainText(item.receiptId);
+      await expect(home.locator('code')).toContainText(item.sourceId);
+      await expect(home.locator('code')).toContainText('Policy revision 1');
+      await button('Open source').press('Enter');
+      await expect(home.locator('article p')).toHaveText(item.content);
+      await button('Browse knowledge').press('Enter');
+      const card=page.getByRole('region',{name:'Approved decisions',exact:true}).locator('article')
+       .filter({has:page.getByRole('heading',{name:item.decision,exact:true})});
+      await expect(card).toContainText(item.why);
+      await expect(card.locator('time')).toHaveAttribute('datetime',item.decidedAt);
+      await card.getByText('Receipt',{exact:true}).click();
+      await expect(card.locator('code')).toHaveText(item.receiptId);
+      await card.getByRole('button',{name:'View in graph'}).click();
+      const graph=page.getByRole('region',{name:'Decision relationships',exact:true});
+      await expect(graph.getByRole('heading',{name:item.decision,exact:true})).toBeVisible();
+      await expect(graph.locator('article')).toContainText(item.why);
+      await graph.getByRole('button',{name:'Open source'}).click();
+      await expect(graph.locator('.ux-evidence p')).toHaveText(item.content);
+      await graph.getByText('Receipt',{exact:true}).click();
+      await expect(graph.locator('code')).toHaveText(item.receiptId);
+     }
+     await button('Sign out').press('Enter');
+     await expect(button('Sign in')).toBeVisible();
+     await expect(page.locator('.ux-resume')).toHaveCount(0);
+     expect(errors).toBe(0);
+     return;
+    }
     await button('Connections').press('Enter');
     const apps=page.getByRole('region',{name:'Connected apps',exact:true});
     const pending=apps.getByRole('region',{name:'Connection requests'});
@@ -106,6 +176,11 @@ export async function connectInBrowser(port:number,config:LocalIdentityConfig,
      const guest=await guestContext.newPage();
      guest.setDefaultTimeout(5000);
      guest.on('pageerror',()=>errors++);
+     // Observe the exact request through body completion, including failures
+     // that arrive between the response headers and the next browser action.
+     const completed=new WeakSet<object>(),interrupted=new WeakSet<object>();
+     guest.on('requestfinished',request=>{completed.add(request);});
+     guest.on('requestfailed',request=>{interrupted.add(request);});
      const choose=(name:string)=>guest.getByRole('button',{name,exact:true});
      const field=(name:string)=>guest.getByLabel(name,{exact:true});
      // Compare each screen with the response that populated it. Retain only the time.
@@ -119,10 +194,23 @@ export async function connectInBrowser(port:number,config:LocalIdentityConfig,
         const failed=(step:string)=>console.error('safe-stage: browser-'+phase+'-'+step);
         if(reply.status()!==200){failed(String(reply.status()));}
         expect(reply.status()).toBe(200);
-        const error=await reply.finished().catch(()=>new Error('unavailable'));
-        if(error!==null){failed('load');}
-        expect(error).toBeNull();
-        const {checkedAt,scopes}=await reply.json().catch(()=>{failed('json');throw new Error('invalid reply');});
+        const request=reply.request();
+        let timer:ReturnType<typeof setTimeout>|undefined;
+        const timeout=new Promise<never>((_,reject)=>{
+         timer=setTimeout(()=>reject(new Error('transfer timeout')),5000);
+        });
+        const read=async()=>{
+         const error=await reply.finished();
+         expect(error).toBeNull();
+         return reply.json().catch(()=>{throw new Error('json');});
+        };
+        const {checkedAt,scopes}=await Promise.race([read(),timeout]).catch((error:unknown)=>{
+         const step=error instanceof Error?error.message:'';
+         failed(interrupted.has(request)?'failed':step==='transfer timeout'?'timeout':step==='json'?'json':'load');
+         throw new Error('incomplete reply');
+        }).finally(()=>clearTimeout(timer));
+        expect(completed.has(request)).toBe(true);
+        expect(interrupted.has(request)).toBe(false);
         if(route==='session'){
          type Scope={groupId:string;workspaceId:string;kind:string;capabilities:string[]};
          const choices=scopes as Scope[];

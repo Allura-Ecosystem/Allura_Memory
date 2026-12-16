@@ -52,6 +52,11 @@ export async function checkResume({page,origin,token,installation,studio,garden,
     }
   });
   const decision=page.getByText(source.decision,{exact:true});
+  const queue=page.locator('.ux-actions').getByRole('button',{name:/^Check review queue/});
+  async function quietHome(){
+    assert.equal(await queue.count(),0,'Home should not prompt for routine review');
+    assert.equal(await page.locator('#workspace-links button').filter({hasText:/^Review$/}).count(),1);
+  }
   const absent=async()=>{
     assert.equal(await decision.count(),0);
     assert.equal(await page.getByText(/End of evidence/).count(),0);
@@ -66,11 +71,13 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   assert.equal(reads,0);
   await picker.selectOption(studio.groupId+'/'+studio.workspaceId);
   await page.getByText('No approved decisions available to you.').waitFor();
+  await quietHome();
   const receipt=store.capture(session,scope,{operationKey:'first',sourceId:'memo',version:1});
   await reload();
   await decision.waitFor();
   await page.getByText('Not recorded',{exact:true}).waitFor();
   await page.getByText(/Requested Auto · Effective Auto/).waitFor();
+  await quietHome();
   await page.getByText(/Lower transport costs/).waitFor();
   await page.getByText(/Version 1 · Decided/).waitFor();
   assert.equal(await page.locator('.ux-resume time').count(),2);
@@ -88,6 +95,7 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   const evidence=page.getByRole('heading',{name:'Source evidence'});
   await evidence.waitFor();await focused(evidence);
   await page.getByText(/Selected decision/).waitFor();
+  await quietHome();
   await decision.waitFor();
   await page.getByText(/End of evidence/).waitFor();
   await fits('full evidence');
@@ -238,6 +246,7 @@ export async function checkResume({page,origin,token,installation,studio,garden,
     ['held',/verify a current decision/],['offline',/reach this workspace/]]){
     status=event;await reload();
     await page.getByText(text).waitFor();await absent();
+    await quietHome();
     status='';await button('Retry').focus();await page.keyboard.press('Enter');
     await decision.waitFor();
   }
@@ -271,6 +280,7 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   await button('Close source').click();await open.waitFor();
   grant.rights=[];
   await open.click();await page.getByText(/Access could not be verified/).waitFor();await absent();
+  await quietHome();
   const recover=async()=>{
     const before=reads;
     const session=page.waitForResponse(origin+'/auth/local/session');
@@ -287,6 +297,7 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   const latch=hold();delay=latch;
   const started=page.waitForRequest(origin+'/auth/local/workspace/decision');
   await open.click();await started;
+  await quietHome();
   await picker.selectOption(garden.groupId+'/'+garden.workspaceId);
   await page.getByText(/Access could not be verified/).waitFor();
   latch.release();
@@ -305,6 +316,7 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   grant.policy={revision:2,requested:'SOC 2',enabled:true,rule:null};
   await reload();
   await page.getByText('No approved decisions available to you.').waitFor();
+  await queue.waitFor();
   await absent();
   assert.equal(await second.count(),0);
   store.approve(peer,scope,{...correction,operationKey:'approve'});
@@ -313,6 +325,7 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   await page.getByText(/Version 2 · Decided/).waitFor();
   await page.getByText(/Independent human review · Receipt/).waitFor();
   await page.getByText(/Requested SOC 2 · Effective SOC 2/).waitFor();
+  await queue.waitFor();
   assert.equal(await decision.count(),0);
   await page.clock.install({time:new Date(Date.now()+500)});
   await open.click();await evidence.waitFor();

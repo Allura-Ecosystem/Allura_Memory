@@ -52,6 +52,7 @@ def worker(text):
    const payload:Visit={...current,phase,catalog,answerHash,content:source.content,password};
 """)
     text = once(text, "if(packet.receipt){receipt=packet.receipt;}", "report=packet.receipt;")
+    text = section(text, "     if(packet.kind==='home'", "     if(packet.kind==='lookup')", "")
     text = once(text, "receipt?:Receipt};\n     if(packet.kind", "receipt?:Awaited<ReturnType<typeof visit>>};\n     if(packet.kind")
     text = section(text, "   expect(receipt?.id)", " }finally{\n  try{\n   await activeOwner", r"""
    expect(report).toMatchObject({unknown:true,nativeHeld:true,rollbackHeld:true,closedAfterTransaction:true,calls:1});
