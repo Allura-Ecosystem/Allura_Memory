@@ -18,11 +18,13 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   const newer={...source,decision:'Inspect freight twice.',title:'Inspection schedule'};
   const twin={...newer,content:'Second inspection record.'};
   const solo={...source,decision:'Use reusable containers.',title:'Packaging policy',why:'Less waste.'};
+  const spacedId='rail  order-'+'a'.repeat(70);
+  const rail={...source,decision:'Use the evening train.',title:'New rail order'};
   const links=[];
   const store=createDecisionStore({
     links:()=>links,
     resolve:proof=>proof===session?grant:proof===peer?{...grant,principal:'reviewer',account:'peer',rights:['read','approve']}:undefined,
-    source:(_,ref)=>ref.sourceId==='twin'?twin:ref.sourceId==='packaging'?solo:ref.sourceId==='inspection'?newer:ref.sourceId==='memo'?(ref.version===1?source:ref.version===2?reviewed:undefined):undefined,
+    source:(_,ref)=>ref.sourceId===spacedId?rail:ref.sourceId==='twin'?twin:ref.sourceId==='packaging'?solo:ref.sourceId==='inspection'?newer:ref.sourceId==='memo'?(ref.version===1?source:ref.version===2?reviewed:undefined):undefined,
   });
   let status='',delay,reads=0;
   const scope={groupId:studio.groupId,workspaceId:studio.workspaceId};
@@ -83,6 +85,7 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   assert.equal(await page.locator('.ux-resume time').count(),2);
   await fits('resume');await picture('resume');
   await page.getByText(/Automated decision · Receipt/).click();
+  assert.equal(await page.locator('.ux-resume details code').isVisible(),true);
   await page.getByText(new RegExp(receipt.receiptId)).waitFor();
   const open=button('Open source');
   const inspection=store.capture(session,scope,{operationKey:'second',sourceId:'inspection',version:1});
@@ -111,6 +114,36 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   const cards=page.getByRole('region',{name:'Approved decisions',exact:true});
   const graph=page.getByRole('region',{name:'Decision relationships',exact:true});
   const freight=cards.getByRole('article').filter({hasText:source.decision});
+  async function checkReceipt(article,approval,sourceId,version,actions){
+    const actor=approval.actor.kind==='policy'?'Automated decision':'Independent human review';
+    const row=article.locator('.ux-verified');
+    assert.equal(await row.isVisible(),true,'Approval details must be visible before opening Receipt');
+    const metadata=await row.innerText();
+    assert.ok(metadata.includes(actor),'Missing '+actor+' for '+sourceId);
+    assert.equal(metadata.includes(approval.actor.kind==='policy'?'Independent human review':'Automated decision'),false);
+    assert.ok(metadata.includes('Version '+version+' · Decided'));
+    assert.equal(await row.locator('time').getAttribute('datetime'),approval.at);
+    const details=article.locator('details');
+    const summary=details.locator('summary');
+    assert.deepEqual(await article.locator('.ux-card-actions button,summary').allTextContents(),[...actions,'Receipt']);
+    assert.equal(await details.getAttribute('open'),null);
+    assert.equal(await details.locator('code').isVisible(),false);
+    const requests=[];
+    const record=request=>requests.push(new URL(request.url()).pathname);
+    page.on('request',record);
+    try{
+      await summary.press('Enter');await focused(summary);
+      assert.equal(await details.locator('code').isVisible(),true);
+      assert.equal(await details.locator('code').textContent(),approval.receiptId);
+      assert.equal(await details.locator('p').isVisible(),true,'Receipt source and policy must be visible');
+      assert.equal(await details.locator('p').innerText(),'Source '+sourceId+' · Policy revision '+approval.policyRevision);
+      await fits('open receipt');
+      await summary.press('Space');
+      assert.equal(await details.getAttribute('open'),null);
+      assert.deepEqual(requests,[],'Receipt disclosure should use only the selected decision');
+    }finally{page.off('request',record);}
+  }
+  const cardActions=['Open source','View in graph'];
   const beforeOverview=reads;
   await button('Browse knowledge').focus();await page.keyboard.press('Enter');
   await freight.waitFor();
@@ -129,12 +162,14 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   await page.getByRole('heading',{name:'Saved notes and history'}).waitFor();
   assert.equal(await cards.getByText(/End of evidence/).count(),0);
   await fits('approved decision cards');await picture('decision-cards');
+  await checkReceipt(freight,receipt,'memo',1,cardActions);
   status='offline';
   await freight.getByRole('button',{name:'Open source'}).focus();await page.keyboard.press('Enter');
   await cards.getByText(/reach this workspace/).waitFor();
   status='';
   await cards.getByRole('button',{name:'Retry decisions'}).click();
   await cards.getByText(/End of evidence/).waitFor();
+  await checkReceipt(freight,receipt,'memo',1,['Close source']);
   await page.keyboard.press('Escape');
   await freight.waitFor();await focused(freight.getByRole('heading'));
   const show=freight.getByRole('button',{name:'View in graph'});
@@ -147,6 +182,7 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   await neighbor.waitFor();
   assert.equal(await graph.getByRole('listitem').count(),1);
   await fits('decision graph');await picture('decision-graph');
+  await checkReceipt(graph.getByRole('article'),receipt,'memo',1,['Open source']);
   await neighbor.focus();await page.keyboard.press('Enter');
   await graph.getByRole('heading',{name:newer.decision}).waitFor();
   await incoming.getByRole('button',{name:source.title,exact:true}).waitFor();
@@ -179,8 +215,10 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   await outgoing.getByRole('button',{name:'Decision 1 · '+newer.title,exact:true}).click();
   const duplicateHeading=graph.getByRole('heading',{name:'Decision 1 · '+newer.decision,exact:true});
   await duplicateHeading.waitFor();await focused(duplicateHeading);
+  await checkReceipt(graph.getByRole('article'),duplicate,'twin',1,['Open source']);
   await graph.getByRole('button',{name:'Open source'}).click();
   await graph.getByText(twin.content,{exact:true}).waitFor();
+  await checkReceipt(graph.getByRole('article'),duplicate,'twin',1,['Close source']);
   await graph.getByRole('heading',{name:newer.decision,exact:true}).waitFor();
   twin.state='withdrawn';
   await graph.getByRole('button',{name:'Close source'}).click();
@@ -313,13 +351,14 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   await decision.waitFor();
   const second=page.getByText(reviewed.decision,{exact:true});
   assert.equal(await second.count(),0);
-  grant.policy={revision:2,requested:'SOC 2',enabled:true,rule:null};
+  grant.policy={revision:7,requested:'SOC 2',enabled:true,rule:null};
   await reload();
   await page.getByText('No approved decisions available to you.').waitFor();
   await queue.waitFor();
   await absent();
   assert.equal(await second.count(),0);
-  store.approve(peer,scope,{...correction,operationKey:'approve'});
+  const independent=store.approve(peer,scope,{...correction,operationKey:'approve'});
+  assert.equal(independent.policyRevision,7);
   await reload();
   await second.waitFor();
   await page.getByText(/Version 2 · Decided/).waitFor();
@@ -327,6 +366,52 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   await page.getByText(/Requested SOC 2 · Effective SOC 2/).waitFor();
   await queue.waitFor();
   assert.equal(await decision.count(),0);
+  const reviewedCard=cards.getByRole('article').filter({hasText:reviewed.decision});
+  await button('Browse knowledge').click();await reviewedCard.waitFor();
+  await checkReceipt(reviewedCard,independent,'memo',2,cardActions);
+  await reviewedCard.getByRole('button',{name:'Open source'}).click();
+  await reviewedCard.getByText(/End of evidence/).waitFor();
+  await checkReceipt(reviewedCard,independent,'memo',2,['Close source']);
+  await reviewedCard.getByRole('button',{name:'Close source'}).click();
+  await reviewedCard.getByRole('button',{name:'View in graph'}).click();
+  const reviewedGraph=graph.getByRole('article').filter({hasText:reviewed.decision});
+  await reviewedGraph.waitFor();
+  await checkReceipt(reviewedGraph,independent,'memo',2,['Open source']);
+  await reviewedGraph.getByRole('button',{name:'Open source'}).click();
+  await reviewedGraph.getByText(/End of evidence/).waitFor();
+  await checkReceipt(reviewedGraph,independent,'memo',2,['Close source']);
+  await page.goBack();await reviewedCard.waitFor();
+  await page.goBack();await second.waitFor();await open.waitFor();
+  // A policy change does not relabel the earlier independent decision.
+  grant.policy={revision:8,requested:'Auto',enabled:true,rule:'december-business'};
+  const automatic=store.capture(session,scope,{operationKey:'rail',sourceId:spacedId,version:1});
+  assert.equal(automatic.policyRevision,8);
+  await reload();
+  await page.getByText(/Requested Auto · Effective Auto/).waitFor();
+  await quietHome();
+  const homeReceipt=page.locator('.ux-resume details');
+  await homeReceipt.getByText('Automated decision · Receipt',{exact:true}).press('Enter');
+  assert.equal(await homeReceipt.locator('code').isVisible(),true);
+  const rendered=await homeReceipt.locator('code').innerText();
+  await fits('Home receipt');
+  await button('Browse knowledge').click();await reviewedCard.waitFor();
+  const automaticCard=cards.getByRole('article').filter({hasText:rail.decision});
+  await checkReceipt(reviewedCard,independent,'memo',2,cardActions);
+  await checkReceipt(automaticCard,automatic,spacedId,1,cardActions);
+  assert.equal(rendered,'Receipt '+automatic.receiptId+'\nSource '+spacedId+'\nPolicy revision 8');
+  await reviewedCard.getByRole('button',{name:'View in graph'}).click();await reviewedGraph.waitFor();
+  await checkReceipt(reviewedGraph,independent,'memo',2,['Open source']);
+  await graph.getByRole('combobox').selectOption({label:rail.title+' · '+rail.decision});
+  const automaticGraph=graph.getByRole('article').filter({hasText:rail.decision});
+  await automaticGraph.waitFor();
+  await checkReceipt(automaticGraph,automatic,spacedId,1,['Open source']);
+  await automaticGraph.getByRole('button',{name:'Open source'}).click();
+  await automaticGraph.getByText(/End of evidence/).waitFor();
+  await checkReceipt(automaticGraph,automatic,spacedId,1,['Close source']);
+  grant.policy={revision:9,requested:'SOC 2',enabled:true,rule:null};
+  await page.goBack();await reviewedCard.waitFor();
+  await page.goBack();await second.waitFor();await open.waitFor();
+  await page.getByText(/Requested SOC 2 · Effective SOC 2/).waitFor();
   await page.clock.install({time:new Date(Date.now()+500)});
   await open.click();await evidence.waitFor();
   await page.clock.fastForward(60_001);

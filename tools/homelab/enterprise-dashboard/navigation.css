@@ -235,6 +235,7 @@
 .ux-card-actions .ux-primary { margin-top: 0; }
 .ux-card-actions details { min-width: 0; }
 .ux-card-actions summary { color: var(--allura-blue); cursor: pointer; }
+.ux-resume details > code, .ux-card-actions details > p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .ux-evidence p { white-space: pre-wrap; line-height: 1.6; max-width: 72ch; }
 .ux-decisions ul { padding-left: 1.4rem; }
 .ux-decisions li { padding: .35rem 0; }

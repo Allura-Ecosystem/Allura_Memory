@@ -63,7 +63,7 @@ function DecisionCards({session,scope,busy,graph,selected,remember,showGraph,rec
     return <article key={item.receiptId} onKeyDown={event=>{if(exact&&event.key==='Escape'){check(item);}}}>
       <h3 tabIndex={-1} ref={active?target:undefined}>{repeated?label(items.indexOf(item),decisions):item.decision}</h3>
       <p><strong>Why</strong> {item.why}</p>
-      <p className="ux-verified"><strong>{item.title}</strong> · Version {item.version} · {item.actor==='human'?'Independent human review · ':''}Decided <CheckedTime value={item.decidedAt}/></p>
+      <p className="ux-verified"><strong>{item.title}</strong> · {item.actor==='policy'?'Automated decision':'Independent human review'} · Version {item.version} · Decided <CheckedTime value={item.decidedAt}/></p>
       {graph&&!exact&&<>
         {related.length?<ul aria-label="Recorded relationships">{related.map(link=>{
           const outbound=link.from.receiptId===item.receiptId;
@@ -79,7 +79,9 @@ function DecisionCards({session,scope,busy,graph,selected,remember,showGraph,rec
         {exact?<button disabled={busy} onClick={()=>check(item)}>Close source</button>:
           <button disabled={busy} className="ux-primary" onClick={()=>check(item,true)}>Open source</button>}
         {!graph&&!exact&&<button disabled={busy} onClick={()=>openGraph(item)}>View in graph</button>}
-        <details><summary>Receipt</summary><code>{item.receiptId}</code>{item.actor==='human'&&<p>Source {item.sourceId} · Policy revision {item.policyRevision}</p>}</details>
+        <details><summary>Receipt</summary><code>{item.receiptId}</code>
+          <p>Source {item.sourceId} · Policy revision {item.policyRevision}</p>
+        </details>
       </div>
     </article>;
   }
