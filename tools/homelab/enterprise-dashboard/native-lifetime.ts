@@ -9,7 +9,28 @@ export type Instance={
 export type Observation=Instance&{observedAt:number}&(
   {kind:'confirmation';reviewed:string}|{kind:'use';machineId:string;generation:number}
 );
-export type Observations={peer:string;requests:WeakMap<Request,readonly Observation[]>};
+type ProjectPin=Readonly<{machineId:string;digest:string}>;
+export type Observations={
+  peer:string;requests:WeakMap<Request,readonly Observation[]>;
+  projectPins?:readonly ProjectPin[];
+};
+
+// Snapshot the host's ordinary project enrollments at startup. Only the
+// separate dedicated list can select Codex scheduling or quota treatment.
+export function ordinaryProjectPins(pins:Observations['projectPins'],dedicated:ReadonlyMap<string,string>){
+  const ordinary=new Map<string,string>(),devices=new Set(dedicated.values());
+  if(pins===undefined){return ordinary;}
+  localAssert(Array.isArray(pins));
+  for(const pin of pins){
+    localAssert(pin&&typeof pin==='object'&&Object.keys(pin).sort().join(',')==='digest,machineId');
+    const device=localUUID(pin.machineId),digest=pin.digest;
+    localAssert(typeof digest==='string'&&/^[0-9a-f]{64}$/.test(digest)&&
+      !dedicated.has(digest)&&!ordinary.has(digest)&&!devices.has(device));
+    ordinary.set(digest,device);
+    devices.add(device);
+  }
+  return ordinary;
+}
 
 export function instanceDigest(value:Instance){
   return publicDigest('native-instance-v1',[localUUID(value.installation),localUUID(value.physicalDevice),

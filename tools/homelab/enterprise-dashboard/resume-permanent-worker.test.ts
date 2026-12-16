@@ -147,6 +147,12 @@ async function visit(data:Visit){
     .rejects.toThrow('permanent_provisioning_required');
    await expect(startPermanentApplication({...host,codexMachines:host.codexMachines.replace(device.id,randomUUID())}))
     .rejects.toThrow('permanent_provisioning_required');
+   const unlisted={machineId:randomUUID(),digest:'0'.repeat(64)};
+   await expect(startPermanentApplication({...host,observations:{...observations,projectPins:[unlisted]}}))
+    .rejects.toThrow('denied');
+   const duplicate={...unlisted,machineId:device.id};
+   await expect(startPermanentApplication({...host,observations:{...observations,projectPins:[duplicate]}}))
+    .rejects.toThrow('invalid');
    const {offer,...withoutOffer}=host;
    await expect(startPermanentApplication(withoutOffer as PermanentHost)).rejects.toThrow('permanent_provisioning_required');
    const inherited=Object.assign(Object.create({offer}),withoutOffer);

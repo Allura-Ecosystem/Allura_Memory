@@ -28,7 +28,10 @@ import {clientConsent,matchesInstance,ownerApps,parseApps,type ClientProvision} 
 // evidence. Application consent uses its own independent issuer below.
 type NativeEvent={installation:string;ownerAccount:string;physicalDevice:string;application:string;instance:string;
   observedAt:number}&({kind:'use';machineId:string;generation:number}|{kind:'confirmation';reviewed:string});
-type NativeChannel={peer:string;requests:WeakMap<Request,readonly NativeEvent[]>};
+type NativeChannel={
+  peer:string;requests:WeakMap<Request,readonly NativeEvent[]>;
+  projectPins?:readonly Readonly<{machineId:string;digest:string}>[];
+};
 type Provision={
   observations?:NativeChannel;
   clients?:ClientProvision;
@@ -74,8 +77,14 @@ export async function createResumeApplication(input:Provision,trackCapture?:Trac
   const endpoint=[accounts,config,(r:Request)=>peer(admission.getStore()?.request??r),Date.now,machines,
     store.laptopReady&&config.location==='laptop'?input.laptopLogin:undefined,input.codexMachines] as const;
   const launch:(...args:[...typeof endpoint,channel?:NativeChannel])=>ReturnType<typeof createLocalIdentityHandler>=createLocalIdentityHandler;
-  if(input.observations){check(bindings&&'systemLifetimeReady' in store&&store.systemLifetimeReady);}
-  const api=launch(...endpoint,input.observations);
+  const channel=input.observations&&{...input.observations};
+  if(channel){
+    check(bindings&&'systemLifetimeReady' in store&&store.systemLifetimeReady);
+    if(channel.projectPins!==undefined){
+      check(Array.isArray(channel.projectPins)&&channel.projectPins.every(pin=>pin&&input.clients?.managedIds.includes(pin.machineId)));
+    }
+  }
+  const api=launch(...endpoint,channel);
   const admitted=new WeakMap<Session,Slot>();
   const verify:Provider=async(request,previous,signal=request.signal)=>{
     const slot:Slot={request};

@@ -3,7 +3,7 @@ import runpy
 
 from prepare import HERE, compose_ui, export_digest, once, prepare_browser
 
-NATIVE = "fc58446b4733ec7a75158d338986e10c5fd176656d86dd170e889bfc8f9e0be6"
+NATIVE = "cc82379878bd40a25d0f263d53aa96613cc516d6311d942bf925f7fca8944d74"
 
 
 def prepare_inventory():

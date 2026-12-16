@@ -274,6 +274,26 @@ async function exercise(){
   expect((await read(first,system,a)).status).toBe(200);
   expect((await read(second,system,b)).status).toBe(200);
   expect((await read(third,scope,c)).status).toBe(403);
+  // One application can be persistent without being a dedicated Codex device.
+  const ordinaryPin={machineId:third.machineId,digest:pin(third).split(':')[1]!};
+  const restricted=(projectPins:NonNullable<Observations['projectPins']>,dedicated?:string)=>
+   handler(dedicated,peer,{...observations,projectPins});
+  const regular=restricted([ordinaryPin]);
+  expect((await read(third,scope,c,regular)).status).toBe(200);
+  expect((await read(third,project,c,regular)).status).toBe(401);
+  expect((await read(third,system,c,regular)).status).toBe(401);
+  expect((await read(third,scope,b,regular)).status).toBe(401);
+  expect((await request(regular,third,scope,[])).status).toBe(401);
+  expect((await read(third,scope,c,restricted([{...ordinaryPin,machineId:randomUUID()}]))).status).toBe(403);
+  expect((await read(third,scope,c,restricted([{...ordinaryPin,digest:'0'.repeat(64)}]))).status).toBe(403);
+  for(const rows of [[ordinaryPin,ordinaryPin],[ordinaryPin,{...ordinaryPin,machineId:randomUUID()}],
+   [ordinaryPin,{...ordinaryPin,digest:'0'.repeat(64)}],[{...ordinaryPin,digest:'invalid'}],
+   [{...ordinaryPin,machineId:'invalid'}]]){
+   expect(()=>restricted(rows)).toThrow();
+  }
+  expect(()=>restricted([ordinaryPin],pin(third))).toThrow();
+  expect(()=>restricted([{...ordinaryPin,machineId:randomUUID()}],pin(third))).toThrow();
+  expect(()=>restricted([{...ordinaryPin,digest:'0'.repeat(64)}],pin(third))).toThrow();
   direct=handler(pin(third));
   expect((await read(third,scope,c)).status).toBe(200);
   expect((await read(third,system,c)).status).toBe(401);
@@ -448,8 +468,10 @@ async function exercise(){
    allura.local_machine_read_v1('machines',${{sessionDigest:signed.sessionDigest}}::jsonb,'{}'::jsonb) AS raw(result)`)[0];
   stage='quota';
   const ordinaryHandler=handler(pin(third));
+  const ordinaryProject=restricted([ordinaryPin]);
   for(let n=0;n<61;n++){
    expect((await request(ordinaryHandler,existing,scope,[])).status).toBe(n<60?200:429);
+   expect((await read(third,scope,c,ordinaryProject)).status).toBe(n<60?200:429);
    expect((await read(third,scope,c,ordinaryHandler)).status).toBe(200);
   }
   expect((await read(second,system,b,ordinaryHandler)).status).toBe(401);

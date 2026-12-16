@@ -220,7 +220,7 @@
 --- a/src/local-machine-api.ts
 +++ b/src/local-machine-api.ts
 @@ -1 +1,2 @@
-+import {observeMachine,type Observations} from './native-lifetime.ts';
++import {observeMachine,ordinaryProjectPins,type Observations} from './native-lifetime.ts';
  import {createHash} from 'node:crypto';
 @@ -20,3 +21,3 @@
     (t.name==='memory_add'&&ceiling.includes('memory:capture'))||
@@ -232,24 +232,39 @@
 -export function createLocalMachineHandler(service:LocalMachineService,origin:string,peer:(request:Request)=>string|null,now:()=>number=Date.now,codexMachines?:string,systemChannel:(request:Request)=>boolean=()=>false):(request:Request)=>Promise<Response>{
 +export function createLocalMachineHandler(service:LocalMachineService,origin:string,peer:(request:Request)=>string|null,now:()=>number=Date.now,codexMachines?:string,systemChannel:(request:Request)=>boolean=()=>false,observations?:Observations):(request:Request)=>Promise<Response>{
   const codex=new Map<string,string>();
-@@ -72,2 +73,6 @@
+@@ -59,2 +60,3 @@
+  }
++ const projects=ordinaryProjectPins(observations?.projectPins,codex);
+  const failures=new LocalAbuseControl(now),dedicatedFailures=new LocalAbuseControl(now),devices=new LocalAbuseControl(now);
+@@ -72,2 +74,6 @@
    const authorization=request.headers.get('Authorization');localAssert(authorization&&/^Bearer [A-Za-z0-9_-]{43}$/.test(authorization),'unauthorized');let secret:string;try{secret=localToken(authorization.slice(7));}catch{throw new LocalIdentityError('unauthorized');}const proof=service.proof(secret),scope=machineScope(url);
 +  if(observations&&systemChannel(request)){
 +   const observation=observeMachine(observations,request);
 +   if(observation){Object.assign(proof,{observation});}
 +  }
    // A pin never substitutes for the live proof. The dedicated system
-@@ -127,3 +132,3 @@
+@@ -74,3 +80,4 @@
+   // enrollment retains its own channel rule and cannot serve project scopes.
+-  const candidate=codex.get(createHash('sha256').update(authorization).digest('hex'));
++  const fingerprint=createHash('sha256').update(authorization).digest('hex');
++  const candidate=codex.get(fingerprint),project=candidate??projects.get(fingerprint);
+   const currentCapabilities=async()=>{
+@@ -80,3 +87,3 @@
+     if(scope.groupId!==systemGroup||scope.workspaceId!==systemWorkspace){
+-     localAssert(scope.groupId!==systemGroup&&scope.workspaceId!==systemWorkspace&&candidate&&candidate===current.machineId,'denied');
++     localAssert(scope.groupId!==systemGroup&&scope.workspaceId!==systemWorkspace&&project&&project===current.machineId,'denied');
+     }
+@@ -127,3 +134,3 @@
    const server=new Server({name:'allura-local-machine',version:CONSUMER_VERSION},{capabilities:{resources:{},...(capture?{tools:{}}:{}),experimental:{[CONSUMER_CAPABILITY]:capture?CAPTURE_DESCRIPTOR:CONSUMER_DESCRIPTOR}},instructions:capture?localDisclosure:'Only current identity/capability readback is available. Recorded memory ceilings do not activate memory, review, sharing or administration.'});
 -  server.setRequestHandler(ListResourcesRequestSchema,async()=>{const current=await currentCapabilities();return {resources:[...(capture&&service.semanticReady&&current.approvedSearch!==false?[{uri:APPROVED_COVERAGE,name:'Current approved search coverage',mimeType:'application/json'}]:[]),{uri:MACHINE_RESOURCE,name:'Current device capabilities',mimeType:'application/json'}]};});
 +  server.setRequestHandler(ListResourcesRequestSchema,async()=>{const current=await currentCapabilities();return {resources:[...(capture&&service.semanticReady&&(current.expiresAt==='until-revoked'?current.approvedSearch===true:current.approvedSearch!==false)?[{uri:APPROVED_COVERAGE,name:'Current approved search coverage',mimeType:'application/json'}]:[]),{uri:MACHINE_RESOURCE,name:'Current device capabilities',mimeType:'application/json'}]};});
    server.setRequestHandler(ReadResourceRequestSchema,async request=>{
-@@ -136,3 +141,3 @@
+@@ -136,3 +143,3 @@
     let text=localWire(current);
 -   if(capture){
 +   if(capture&&current.expiresAt==='until-revoked'){
      const {identity,tools}=memoryDiscovery(current,scope,service.reviewReady);
-@@ -182,3 +187,5 @@
+@@ -182,3 +189,5 @@
    const transport=new WebStandardStreamableHTTPServerTransport({enableJsonResponse:true,maxRequestBodySize:LOCAL_LIMITS.body});
 -  try{await server.connect(transport);const response=await transport.handleRequest(request,{parsedBody:body});localAssert(!controller.signal.aborted,'unknown');const output=new Headers(response.headers);for(const [name,value]of Object.entries(headers)){if(name!=='Content-Type'){output.set(name,value);}}const bytes=await response.arrayBuffer();localAssert(bytes.byteLength<=LOCAL_LIMITS.response&&!controller.signal.aborted,'unknown');return new Response(response.status===202?null:bytes,{status:response.status,headers:output});}finally{try{await server.close();}finally{await Promise.allSettled(work);}}
 +  try{await server.connect(transport);const response=await transport.handleRequest(request,{parsedBody:body});localAssert(!controller.signal.aborted,'unknown');const output=new Headers(response.headers);for(const [name,value]of Object.entries(headers)){if(name!=='Content-Type'){output.set(name,value);}}const bytes=await response.arrayBuffer();

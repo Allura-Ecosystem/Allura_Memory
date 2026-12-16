@@ -874,6 +874,16 @@ own matching native pin. Additional project grants need explicit owner
 authorization, and approved search needs a separate native decision.
 The readback checks quota totals even when the response omits grant details.
 
+In the private 053 profile, an ordinary project app or agent keeps its normal
+request allowance across restarts. The trusted host supplies its registered
+machine ID and credential fingerprint in `observations.projectPins` after
+verifying the enrollment. The ordinary and dedicated lists must have distinct
+IDs and fingerprints. Both require a matching live device and instance.
+The managed app also requires the registration in its managed inventory,
+current application consent and workspace permission. Keep the dedicated
+Codex list limited to the existing dedicated devices. A change to either
+list requires a fresh service start. No browser or client sets these lists.
+
 The worker checks stored PostgreSQL infinity beyond a 32-day horizon,
 observes a timed control expire and performs fresh machine MCP calls after
 logout and service reconstruction. No month elapsed during the test.
@@ -920,7 +930,7 @@ sha256sum "$out"/inventory-{owner,member,partial}-{1440,820,390}.png
 ```
 
 The new composer checks the original native source digest
-`fc58446b4733ec7a75158d338986e10c5fd176656d86dd170e889bfc8f9e0be6`
+`cc82379878bd40a25d0f263d53aa96613cc516d6311d942bf925f7fca8944d74`
 before adding the dashboard and records the combined digest in
 `inventory.sha256`. A separate copy of the native worker adds two Chromium
 visits using fresh loopback TLS listeners. The first runs before the
