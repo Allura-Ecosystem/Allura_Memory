@@ -113,8 +113,16 @@ export async function connectInBrowser(port:number,config:LocalIdentityConfig,
       const [at]=await Promise.all([
        guest.waitForResponse(reply=>reply.url()===data.origin+'/auth/local/'+route&&
         reply.request().method()===method&&reply.frame()===guest.mainFrame()).then(async reply=>{
+        // Keep a failed response, interrupted transfer and unreadable body
+        // distinguishable without logging the invitation or session.
+        const phase=route==='invitations/preview'?'preview':route==='enrollment'?'enroll':'session';
+        const failed=(step:string)=>console.error('safe-stage: browser-'+phase+'-'+step);
+        if(reply.status()!==200){failed(String(reply.status()));}
         expect(reply.status()).toBe(200);
-        const {checkedAt,scopes}=await reply.json();
+        const error=await reply.finished().catch(()=>new Error('unavailable'));
+        if(error!==null){failed('load');}
+        expect(error).toBeNull();
+        const {checkedAt,scopes}=await reply.json().catch(()=>{failed('json');throw new Error('invalid reply');});
         if(route==='session'){
          type Scope={groupId:string;workspaceId:string;kind:string;capabilities:string[]};
          const choices=scopes as Scope[];

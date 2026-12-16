@@ -24,7 +24,8 @@ import {privateClient} from './resume-client-fixture.ts';
 import {enableAuto} from './resume-auto.ts';
 import {appsPath,validateApps,type AppSummary,type AppRequest,type ResumeScope} from './resume-contract.ts';
 import {clientPartition,type ClientProvision,type VerifiedClient} from './client-consent.ts';
-import {openEvidence,stageEvidence,verifyEvidenceHistory,type FirstPartySource,type Folder,type CompletedAudit} from '../src/resume.ts';
+import {openSelection,openSelectedEvidence,initializeSelection,sourceBinding,verifyEvidenceHistory,
+ type SelectionPoint,type FirstPartySource,type Folder,type CompletedAudit} from '../src/resume.ts';
 import type {Grant,NativeEvidence} from './resume.ts';
 import type {Lifecycle} from './resume-client.ts';
 
@@ -36,7 +37,8 @@ type Setup={
  device:{id:string;secret:string};key:string;writer:string;reader:string;consent:{url:string;key:string};
 };
 type Receipt={id:string;receipt:string;native:string};
-type Catalog={directory:string;pin:string};
+type Catalog={directory:string;authority:string;floor:SelectionPoint;binding?:string;auditDigest:string};
+function auditDigest(audit:CompletedAudit){return createHash('sha256').update(JSON.stringify(audit)).digest('hex');}
 type Visit=Setup&{catalog:Catalog;content?:string;answerHash:string;phase:'save'|'read'|'revoke'|'after';receipt?:Receipt;password?:string};
 let stage='init';
 function decisionHash(source:{decision:string;why:string;sourceId:string;version:number}){
@@ -50,10 +52,18 @@ function options(data:Setup,catalog:Catalog){
  const {config,device,instance,scope,accountRevision}=data;
  const partition={...scope,installationId:config.installationId},owner=instance.ownerAccount;
  const policy:Grant['policy']={revision:1,requested:'Auto',enabled:true,rule:{above:0.72}};
- const evidence=openEvidence(catalog.directory,()=>catalog.pin,()=>enabledFolder(data),(id,target)=>{
+ const evidence=openSelectedEvidence(catalog,enabledFolder(data),catalog.floor,{
+  folder:()=>enabledFolder(data),
+  binding:()=>catalog.binding,
+  auditCurrent:audit=>auditDigest(audit)===catalog.auditDigest,
+  permits:g=>g.account===owner&&g.owner===owner&&g.device===device.id&&g.principal===device.id&&
+    g.kind==='agent'&&g.accountRevision===accountRevision&&g.coverage==='complete'&&
+    g.rights.every(right=>right==='read'||right==='capture'),
+  resolve(id,target){
    if(id!==device.id||target.groupId!==scope.groupId||target.workspaceId!==scope.workspaceId){return;}
    return {...partition,principal:id,device:id,kind:'agent',owner,account:owner,accountRevision,
      coverage:'complete',policy,rights:['read','capture']};
+  },
  });
  return {partition,device:device.id,key:Buffer.from(data.key,'hex'),...evidence};
 }
@@ -71,6 +81,7 @@ async function visit(data:Visit){
  const reader=new SQL(data.reader,{max:1}),writer=new SQL(data.writer,{max:1});
  const records=new SQL(data.consent.url,{max:2});
  let service:Awaited<ReturnType<typeof startPermanentApplication>>|undefined;
+ let evidence:ReturnType<typeof options>|undefined;
  try{
   stage='provision';
   const observations:Observations={peer,requests:new WeakMap()};
@@ -108,7 +119,8 @@ async function visit(data:Visit){
     process.send!({kind:'lookup',grant,native,id});
    });
   };
-  const host:PermanentHost={config,observations,clients,options:options(data,data.catalog),
+  evidence=options(data,data.catalog);
+  const host:PermanentHost={config,observations,clients,options:evidence,
    writer,reader,observe,human:()=>undefined,peer:()=>peer,offer:r=>{onOffer?.();return offers.get(r);},
    codexMachines:device.id+':'+createHash('sha256').update('Bearer '+device.secret).digest('hex')};
   if(phase==='save'){
@@ -251,7 +263,13 @@ async function visit(data:Visit){
   expect(await events()).toBe(1);
   stage='withdraw-source';
   const {sourceId,version}=answer.response.decision;
-  data.catalog.pin=stageEvidence(data.catalog.directory,enabledFolder(data),data.catalog.pin,{withdraw:[{sourceId,version}]});
+  const importer=openSelection(data.catalog,enabledFolder(data),data.catalog.floor);
+  try{
+   const prior=importer.current();
+   const withdrawn=importer.publish(prior,{withdraw:[{sourceId,version}]});
+   expect(withdrawn.revision).toBe(3);
+   expect(importer.publish(prior,{withdraw:[{sourceId,version}]})).toEqual(withdrawn);
+  }finally{importer.close();}
   const withdrawn=await client(device,'ask_allura',question);
   expect(withdrawn.response?.status).toBe('no_approved_match');
   expect(withdrawn.response?.decision).toBeFalsy();
@@ -281,7 +299,9 @@ async function visit(data:Visit){
     await closed;
     await expect(service.fetch(new Request(config.origin))).rejects.toThrow('permanent_application_closed');
    }
-  }finally{await Promise.all([writer,reader,records].map(connection=>connection.close()));}
+  }finally{
+   try{evidence?.close();}finally{await Promise.all([writer,reader,records].map(connection=>connection.close()));}
+  }
  }
 }
 
@@ -338,23 +358,33 @@ async function exercise(url:string){
     authorized:true,at:1_400_000_000_000,result:'approved' as const}))};
   const directory=join(f.dir,'folder');
   mkdirSync(directory,{mode:0o700});
-  const initial=stageEvidence(directory,folder,null,{audits:[audit]});
-  const app=options(data,{directory,pin:initial});
+  const authority=join(f.dir,'retained');
+  mkdirSync(authority,{mode:0o700});
+  const paths={directory,authority},enrollment=initializeSelection(paths,folder);
+  const importer=openSelection(paths,folder,enrollment);
+  let initial:SelectionPoint;
+  try{initial=importer.publish(enrollment,{audits:[audit]});}finally{importer.close();}
+  const app=options(data,{...paths,floor:initial,auditDigest:auditDigest(audit)});
   const setup=new SQL(access.setup,{max:1});
   stage='activation';
   try{
    const check=new Request(config.origin);
    mark(data,observations,check);
    const proof={...machine.proof(device.secret),observation:observeMachine(observations,check)};
+   expect(app.repository.folder(app.repository.resolve(device.id,scope)!)).toEqual(folder);
    await enableAuto(setup,{...app,machine},{context,identity,csrf:owner.csrf,proof,consent:true});
-  }finally{await setup.close();}
+  }finally{try{app.close();}finally{await setup.close();}}
   expect((await owner.request('/auth/local/logout',{})).status).toBe(204);
   await native.close();
   const source:FirstPartySource={sourceId:'produce',decision:'Refrigerate the vegetables.',why:'Cold storage prevents spoilage.',
     title:'Archive produce',version:1,content:'Refrigerate the vegetables. Cold storage prevents spoilage.'+' '.repeat(1510)+'Last bytes.',
-    context:app.repository.folder(app.repository.resolve(device.id,scope)!)!,createdAt:Date.now(),state:'available',
+    context:folder,createdAt:Date.now(),state:'available',
     principal:device.id,author:accountId,readers:[accountId],firstParty:true,classification:'routine'};
-  const catalog={directory,pin:stageEvidence(directory,folder,initial,{sources:[source]})};
+  const publisher=openSelection(paths,folder,initial);
+  let checkpoint:SelectionPoint;
+  try{checkpoint=publisher.publish(initial,{sources:[source]});}finally{publisher.close();}
+  expect(checkpoint.revision).toBe(2);
+  const catalog:Catalog={...paths,floor:checkpoint,binding:sourceBinding(source),auditDigest:auditDigest(audit)};
   const answerHash=decisionHash(source);
   await admin.close();
   await f.owner.close();
@@ -386,9 +416,13 @@ async function exercise(url:string){
       consent:firstCopy!.consent},source,expected)).rejects.toThrow();
     }
     restoredCatalog={...catalog,directory:join(f.dir,'folder-'+phase)};
-    cpSync(directory,restoredCatalog.directory,{recursive:true,force:false,errorOnExist:true});
-    expect(verifyEvidenceHistory(restoredCatalog.directory,folder,catalog.pin))
+    cpSync(catalog.directory,restoredCatalog.directory,{recursive:true,force:false,errorOnExist:true});
+    expect(verifyEvidenceHistory(restoredCatalog.directory,folder,checkpoint.digest!))
      .toEqual({snapshots:2,versions:1,withdrawn:0,audits:1});
+    if(phase==='after'){
+     expect(verifyEvidenceHistory(restoredCatalog.directory,folder,catalog.floor.digest!))
+      .toEqual({snapshots:3,versions:1,withdrawn:1,audits:1});
+    }
     current=restored;
     stage=phase;
    }
@@ -421,18 +455,29 @@ async function exercise(url:string){
    const [exit,errors,output]=await Promise.all([child.exited,new Response(child.stderr).text(),new Response(child.stdout).text()]);
    await activeOwner.close();
    activeOwner=undefined;
-   const failedCheck=errors.match(/safe-stage: (browser-[0-9]+)/)?.[1];
+   const failedCheck=errors.match(/safe-stage: (browser-(?:[0-9]+|(?:preview|enroll|session)-(?:[1-5][0-9]{2}|load|json)))\b/)?.[1];
    const diagnostic=failedCheck??errors.match(/visit-step: ([a-z0-9-]{1,22})/)?.[1];
    if(exit!==0){stage=phase+'-'+(diagnostic??'exit');}
    expect(exit).toBe(0);
    expect(finished).toBe(true);
    if(phase==='save'){
     const browserAssertions=Number(output.match(/"browserAssertions":(\d+)/)?.[1]);
-    expect(browserAssertions).toBeGreaterThanOrEqual(102);
+    expect(browserAssertions).toBeGreaterThanOrEqual(105);
     console.log(JSON.stringify({browserAssertions}));
    }
    expect(receipt?.id).toBeTruthy();
    expect(receipt?.receipt).toBeTruthy();
+   if(phase==='read'){
+    // The restored reader published a withdrawal. The old directory is now stale,
+    // even with its original checkpoint. Carry forward the later evidence.
+    expect(()=>options(data,catalog)).toThrow();
+    const latest=openSelection(restoredCatalog,folder,checkpoint);
+    try{
+     catalog.floor=latest.current();
+     expect(catalog.floor.revision).toBe(3);
+     catalog.directory=restoredCatalog.directory;
+    }finally{latest.close();}
+   }
    expect(existsSync('/proc/'+child.pid)).toBe(false);
    const count=Number(errors.match(/(\d+) expect\(\) calls/)?.[1]);
    expect(count).toBeGreaterThan(0);
@@ -444,7 +489,7 @@ async function exercise(url:string){
   const checkAdmin=new SQL(recovery.journal,{max:1});
   try{expect((await checkAdmin`SELECT count(*)::int AS n FROM resume.auto WHERE kind='activation'`)[0].n).toBe(1);}
   finally{await checkAdmin.close();}
-  await Bun.write('../permanent.json',JSON.stringify({processes,checks,oneActivation:true,oneNativeSave:true,receiptMatched:true,evidenceRestored:true,withdrawalObserved:true,revocationPersisted:true,matchedCopies:2,stalePairRefused:true,mixedPairRefused:true}));
+  await Bun.write('../permanent.json',JSON.stringify({processes,checks,oneActivation:true,oneNativeSave:true,receiptMatched:true,evidenceRestored:true,retainedHead:true,staleEvidenceRefused:true,withdrawalObserved:true,revocationPersisted:true,matchedCopies:2,stalePairRefused:true,mixedPairRefused:true}));
  }finally{
   try{
    await activeOwner?.close();

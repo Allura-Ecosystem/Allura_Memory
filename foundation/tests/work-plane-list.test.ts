@@ -77,7 +77,12 @@ test('work list empty mapped project filters exact microseconds and stable ties 
   const first=await page(send,request(f)),last=await page(send,request(f,{cursor:first.next_cursor!}));expect(last.work_items.map(x=>x.id)).toEqual(['a+tie']);expect(last.has_more).toBe(false);expect(last.next_cursor).toBeNull();
   const afterLast=signWorkListCursor(key,workListBinding(parseWorkList(new URL(request(f).url).search),f.ids.author,'synthetic-owner'),{created_at:token,id:'a+tie'});expect(await page(send,request(f,{cursor:afterLast}))).toEqual({work_items:[],has_more:false,next_cursor:null});
   for(const status of Object.keys(workGraph)){await insert(f,'status-'+status,token,project,status);expect((await page(send,request(f,{status,limit:'100'}))).work_items.every(x=>x.status===status)).toBe(true);}
-  for(let n=0;n<103;n++){await insert(f,'bound-'+String(n).padStart(3,'0'));}
+  // One statement seeds the same 103 tied rows before the page-size checks.
+  const seeded=await f.owner`INSERT INTO allura.work_items(group_id,workspace_id,project_id,id,title,status,description,created_at,updated_at,completed_at)
+    SELECT ${f.scope.groupId},${f.scope.workspaceId}::uuid,${project},item_id,item_id,'ready',NULL,${token}::timestamptz,${token}::timestamptz,NULL
+    FROM (SELECT 'bound-'||lpad(n::text,3,'0') AS item_id FROM generate_series(0,102) AS ids(n)) AS batch
+    RETURNING id`;
+  expect(seeded.map((row:{id:string})=>row.id).sort()).toEqual(Array.from({length:103},(_,n)=>'bound-'+String(n).padStart(3,'0')));
   for(const limit of ['1','100']){const p=await page(send,request(f,{limit}));expect(p.work_items).toHaveLength(Number(limit));expect(p.has_more).toBe(true);}
   const defaultReq=request(f);const u=new URL(defaultReq.url);u.searchParams.delete('limit');const d=await page(send,new Request(u.toString(),{headers:defaultReq.headers}));expect(d.work_items).toHaveLength(100);expect(d.has_more).toBe(true);
   await f.owner`INSERT INTO allura.work_projects VALUES(${f.scope.groupId},${f.scope.workspaceId},' Project+é%2F ','synthetic-owner',true)`;

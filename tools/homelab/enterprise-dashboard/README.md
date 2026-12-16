@@ -789,6 +789,11 @@ and supervisor checks, exact target and directory removal and unchanged
 container inventory. Keep the existing deadline. The synthetic TLS journey
 uses the checkout Python connector, both response contracts, an independent
 legacy registration, a delayed read, competing changes and account recovery.
+The short native registration expires before the browser steps. After a
+lost reply the owner checks the original operation while an unrelated device
+changes. The page must keep the outcome unconfirmed and withhold confirmation
+controls. Returning to Connections verifies the saved operation without
+resubmitting it.
 The bind worker also uses a separate signed-in application instance with
 the same limits to inject inventory changes at specific reads. It checks
 the returned preview, exact read counts, denial and cancellation, and
@@ -1045,38 +1050,52 @@ itself before importing this module.
 
 #### Durable source evidence
 
-The combined server module in `src/resume.ts` exposes three server-side
-functions for one enabled folder. Keep its private directory outside the
-release and web root. Files contain source text and audit records. Use a
-protected encrypted volume, a dedicated service account and a directory
-owned by that account with mode 0700. The storage layer itself uses no
-encryption. Only a trusted first-party importer can supply these records.
+The combined server module in `src/resume.ts` provides a private evidence
+store and a separate SQLite database that records the selected revision.
+Use two independent directories outside the release and web root.
+`directory` holds source text, versions and audit records. `authority`
+holds the enrollment identifier, scope digest and ordered snapshot digests.
+Use private, encrypted storage and a dedicated service account. Give both
+directories mode 0700. The storage code does not encrypt the files.
 
-1. Call `stageEvidence(directory, folder, previous, batch)` in a separate
-   importer process. Use null only for a new enrollment. Stage exact source
-   versions, explicit withdrawals and independently verified completed audits.
-   Atomically publish the returned digest in the trusted control store only
-   if its current digest still equals previous. A failed comparison requires
-   reconciliation. Do not infer a head from file names or timestamps.
-2. Pass the repository and locator returned by
-   `openEvidence(directory, current, active, resolve)` into the application.
-   The host supplies live callbacks for the independently stored digest,
-   folder consent and account grants. A running reader checks lineage on
-   changes. A new reader needs a current digest independent of the copy.
-   The ordinary assessment, enrollment and authorization checks still apply.
-3. Back up the entire directory and its trusted head together with the
-   matching installation and journal. Before reopening a restored copy, run
-   `verifyEvidenceHistory(directory, folder, pin)` against the retained
-   digest. It checks reachable revisions, withdrawals and audit files. No
-   older snapshot is selected automatically. Protect historical versions
-   under the same access and retention rules as the original evidence.
+1. After the host has verified folder consent, the trusted importer calls
+   `initializeSelection({directory, authority}, folder)` once. Protect
+   the returned checkpoint separately. An existing selection, even an
+   unreadable one, requires reconciliation. Never create a replacement
+   selection to recover a missing database.
+2. Open the importer with `openSelection(paths, folder, checkpoint)`.
+   Call `publish(expected, changes)` with the exact earlier selection
+   and a batch of verified first-party versions, withdrawals and audits.
+   The importer stages the immutable records, then compares the selected
+   revision and digest under a write transaction. A retry of the same
+   publication can recover the result. A competing change requires a
+   fresh review of the source. Never rebase a withdrawal onto a later
+   version automatically.
+3. The service uses `openSelectedEvidence(paths, folder, checkpoint, live)`.
+   Pass its repository and locator to the application. Supply the current
+   folder consent, verified caller and grant checks, the independent
+   source binding and the current audit decision through `live`.
+   The reader checks the retained history before serving a restored copy.
+   A grant or binding that cannot be confirmed blocks disclosure.
+   A missing audit prevents automatic scoring. Close each handle after use.
+4. Preserve the latest checkpoint outside the restore set. Back up
+   the source directory, the selector and the matching installation
+   and journal while writes are paused. Verify all later changes against
+   independent receipts before reopening. A checkpoint can detect a
+   rollback only through the revision it covers.
+
+`stageEvidence`, `openEvidence` and `verifyEvidenceHistory` remain available
+to hosts that supply their own independently protected selection and
+to offline recovery tools. Never select a snapshot by its file name
+or modification time. Enforce the same retention and access policy for
+every version.
 
 Individual objects and manifests are limited to 32 MiB. The reader loads
-the current folder on a head change. Measure the intended folder sizes
-before rollout. These functions do not classify free text, provide an audit
-dataset or import pending notes. The production issuer, trusted source feed,
-control store, hosted dashboard and independent paired recovery remain open.
-The entry rejects hosted settings and does not install or select a provider.
+the current folder on a head change. Measure real folder sizes before
+rollout. A real issuer, approved source and grant feeds, a representative
+audit population, protected storage and witnessed paired recovery remain
+deployment requirements. No pending records are imported or released.
+The entry rejects hosted settings and never selects a provider itself.
 <!-- end combined package guidance -->
 
 #### Checking shutdown during an uncertain save

@@ -18,7 +18,7 @@ export type CompletedAudit={context:Folder;startedAt:number;completedAt:number;e
   status:'complete'|'pending';outcomes:Outcome[]};
 export type Repository=Pick<Authority,'resolve'|'links'>&{
   folder:(grant:Grant)=>Folder|undefined;
-  record:(grant:Grant,ref:ResumeVersion)=>{source:FirstPartySource;binding:string}|undefined;
+  record:(grant:Grant,ref:ResumeVersion)=>{source:FirstPartySource;binding:string;current?:()=>boolean}|undefined;
   audit:(folder:Folder,createdBefore:number)=>CompletedAudit|undefined;
 };
 
@@ -113,6 +113,9 @@ export function createAssessmentAdapter(repo:Repository,snapshot?:{original:Gran
         {score:null,inputDigest:hash([binding,context(folder),'ineligible'])};
       const stamp={ruleRevision:assessmentRevision,inputDigest,assessedAt:now,principal:source.principal,sourceBinding:binding,
         folder:folder.folder,audienceRevision:folder.audienceRevision,consentRevision:folder.consentRevision};
+      // An assessment callback can observe a later consent or source revision.
+      // Complete the same read against the provider's original observation.
+      if(row.current&&row.current()!==true){return;}
       return {...source,folderEnabled:folder.enabled===true&&source.context.enabled===true,
         assessment:{score,classification:source.classification,verified,stamp}};
     },

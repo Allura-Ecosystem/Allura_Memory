@@ -277,7 +277,9 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
     expect((await capability(writer,codex)).status).toBe(403);
     expect((await capability(other)).status).toBe(200);
     expect((await capability(writer)).status).toBe(403);
-    let confirmations=0,checks=0,recoveryReads=0;
+    const unrelated=(list:LocalMachineRow[])=>list.map(row=>row.machineId===daily.id?
+      {...row,status:'expired' as const,ceiling:[]}:row);
+    let confirmations=0,checks=0,recoveryReads=0,conflictReads=0;
     const confirmed:string[]=[];
     const browserRequest=async(request:Request)=>{
       peers.set(request,'127.0.0.3');
@@ -314,21 +316,39 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
           checks++;
           expect(body.operationKey).toBe(confirmed[confirmations-1]!);
           if(checks===2){return new Response(null,{status:503});}
-          if(checks===5){clock+=60_000;}
-          if(checks===6){clock++;}
+          if(checks===3){
+            // Change a different device at delivery on the owner's explicit lookup.
+            // An inventory conflict cannot settle the original operation.
+            const before=await rows();
+            projectRows=list=>++conflictReads>=4?unrelated(list):list;
+            try{
+              const conflict=await handler(request);
+              expect(conflict.status).toBe(409);
+              expect(await conflict.clone().text()).toBe('');
+              expect(await rows()).toEqual(before);
+              return conflict;
+            }finally{projectRows=undefined;}
+          }
+          if(checks===6){clock+=60_000;}
+          if(checks===7){clock++;}
           const checked=await handler(request);
-          expect((await checked.clone().json() as AppSummary).outcome).toBe(checks===3?'saved':'unconfirmed');
+          expect((await checked.clone().json() as AppSummary).outcome).toBe(checks===4?'saved':'unconfirmed');
           return checked;
         }
       }
       return handler(request);
     };
+    // The short native registration must expire before the browser's timed
+    // assertions. Test inventory changes at exact reads instead of racing it.
+    if(nativeExpiry>=Date.now()){await Bun.sleep(nativeExpiry-Date.now()+50);}
+    expect(Date.now()).toBeGreaterThan(nativeExpiry);
     stage='browser';
     expect(await browserProof(f.dir,browserRequest,{origin:f.config.origin,loginName,password,
       choice:groupId+'/'+workspaceId})).toBeGreaterThan(20);
     expect(confirmations).toBe(3);
     expect(new Set(confirmed).size).toBe(3);
-    expect(checks).toBe(6);
+    expect(checks).toBe(7);
+    expect(conflictReads).toBe(4);
     expect(recoveryReads).toBe(7);
     expect(await rows()).toHaveLength(6);
     expect((await rows()).slice(-2).map((row:{body:string})=>JSON.parse(row.body).registration.registrationId))
@@ -382,8 +402,6 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
     }
     const writerRow=async(browser=later)=> (await summary(appsPath,browser)).rows.find(row=>row.client?.applicationId==='Codex')!;
     stage='preview-freshness';
-    // Keep the real expiry out of the deterministic list-read counts.
-    if(nativeExpiry>=Date.now()){await Bun.sleep(nativeExpiry-Date.now()+50);}
     // Give the new population its own signed-in service so it cannot consume
     // the existing owner scenario's request budget. Both use the same limits.
     const reviewer=new IdentityBrowserClient(await start(),f.config.origin);
@@ -395,8 +413,6 @@ async function exercise(url:string,f:Awaited<ReturnType<typeof localIdentityFixt
     let reads=0;
     // A normal preview reads the list once, twice under the snapshot lock
     // and once before delivery. Expire Daily on that last read.
-    const unrelated=(list:LocalMachineRow[])=>list.map(row=>row.machineId===daily.id?
-      {...row,status:'expired' as const,ceiling:[]}:row);
     async function probe(fields:object,status:number,count:number,signal:AbortSignal|null=null,path=appsPath){
       reads=0;
       const reply=await endpoint(reviewer,path,fields,{},signal);
@@ -847,6 +863,12 @@ async function browserProof(directory:string,handler:(r:Request)=>Promise<Respon
         await review.press('Enter');
         await button('Confirm change').press('Enter');
         await expect(button('Check original change')).toBeVisible();
+        const conflict=page.waitForResponse(data.origin+'/auth/local/workspace/apps');
+        await button('Check original change').click();
+        expect((await conflict).status()).toBe(409);
+        await expect(apps).toContainText('The change is unconfirmed.');
+        await expect(button('Check original change')).toBeEnabled();
+        await expect(button('Confirm change')).toHaveCount(0);
         await page.setViewportSize({width:1440,height:900});
         await button('Allura Home').click();
         await button('Connections').click();

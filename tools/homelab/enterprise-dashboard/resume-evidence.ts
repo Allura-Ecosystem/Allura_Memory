@@ -142,14 +142,14 @@ function evidenceRows(directory:string,data:FolderSnapshot){
 
 // Offline inspection of a quiescent copy. Start from the trusted external
 // digest. Never fall back to an older file on a missing or corrupt object.
-export function verifyEvidenceHistory(directory:string,folder:Folder,pin:string){
+export function verifyEvidenceHistory(directory:string,folder:Folder,pin:string,descending?:readonly string[]){
  evidenceCheck(typeof pin==='string'&&/^[a-f0-9]{64}$/.test(pin));
  validFolder(folder);
  const snapshots=new Set<string>(),versions=new Map<string,string>(),audits=new Set<string>();
  let current:string|null=pin,withdrawn=0;
  const checked=new Set<string>();
  while(current!==null){
-  evidenceCheck(!snapshots.has(current));
+  evidenceCheck(!snapshots.has(current)&&(!descending||descending[snapshots.size]===current));
   snapshots.add(current);
   const data:FolderSnapshot=readEvidence(directory,current);
   evidenceCheck(isDeepStrictEqual(data.folder,folder));
@@ -171,6 +171,7 @@ export function verifyEvidenceHistory(directory:string,folder:Folder,pin:string)
   }
   current=data.previous;
  }
+ evidenceCheck(!descending||descending.length===snapshots.size);
  return {snapshots:snapshots.size,versions:versions.size,withdrawn,audits:audits.size};
 }
 
@@ -235,4 +236,9 @@ export function openEvidence(directory:string,current:()=>string|undefined,activ
   return ref;
  }
  return {repository,locate};
+}
+
+export function verifyEvidenceLocation(directory:string,folder:Folder){
+ evidenceDirectory(directory);
+ validFolder(folder);
 }

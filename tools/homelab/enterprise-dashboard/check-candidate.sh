@@ -12,7 +12,7 @@ unset HF_TOKEN HF_ACCESS_TOKEN
 ux=tools/homelab/enterprise-dashboard
 python3 -IB tools/homelab/allura-actions/test_allura_actions.py
 python3 -IB "$ux/package_profiles.test.py"
-set -- "$root/$ux/resume.test.ts" "$root/$ux/resume-assessment.test.ts" "$root/$ux/resume-evidence.test.ts" "$root/$ux/buzz.test.ts"
+set -- "$root/$ux/resume.test.ts" "$root/$ux/resume-assessment.test.ts" "$root/$ux/resume-evidence.test.ts" "$root/$ux/resume-selection.test.ts" "$root/$ux/buzz.test.ts"
 (
   cd foundation
   node node_modules/typescript/bin/tsc --noEmit --allowImportingTsExtensions \
