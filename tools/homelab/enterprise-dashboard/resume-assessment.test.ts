@@ -9,7 +9,8 @@ const capture={...ref,operationKey:'capture'};
 const submit={...ref,operationKey:'submit'};
 const approve={...ref,operationKey:'approve'};
 const request={groupId:scope.groupId,workspaceId:scope.workspaceId,requestId:'verified'};
-const setup=()=>{
+const fixtureProjects=()=>['project-one','project-two','project-three'].map(workspaceId=>({...scope,workspaceId}));
+const setup=(businessWorkspaces:(()=>readonly (typeof scope)[])|null=fixtureProjects)=>{
   const now=Date.now();
   const folder:Folder={...scope,folder:'shipping',category:'decision',system:'test-journal',policyRevision:3,
     audienceRevision:4,consentRevision:5,readers:['owner','peer'],enabled:true,consent:true};
@@ -27,6 +28,7 @@ const setup=()=>{
   const links:PinnedLink[]=[];
   const audits={read:(cutoff:number)=>cutoff>0?audit:undefined};
   const store=createDecisionStore(createAssessmentAdapter({
+    ...(businessWorkspaces?{businessWorkspaces}:{}),
     resolve:proof=>sessions.get(proof),folder:()=>folder,audit:(_,cutoff)=>audits.read(cutoff),
     record:(_,version)=>records.get(version.sourceId+'/'+version.version),links:()=>links,
   }));
@@ -94,6 +96,73 @@ test('only three exact tuples use the business rule, other scopes require an exp
     expect(exercise(replacement,{above:0.6}).state).toBe('approved');
     expect(exercise(replacement,{above:0.9}).state).toBe('held');
   }
+});
+
+test('only the current owner selection grants the reserved rule, regardless of fixture names',()=>{
+  expect(setup(null).save().state).toBe('held');
+  const generic=setup(null);
+  generic.owner.policy.rule={above:0.6};
+  expect(generic.save().state).toBe('approved');
+  const installationId=crypto.randomUUID();
+  const selected=Array.from({length:3},()=>({installationId,groupId:crypto.randomUUID(),workspaceId:crypto.randomUUID()}));
+  const exercise=(target:typeof scope,rule:Grant['policy']['rule'],count=9)=>{
+    const {store,owner,source,folder,records,audit}=setup(()=>selected);
+    for(const item of [owner,folder,source.context,audit.context]){Object.assign(item,target);}
+    owner.policy.rule=rule;
+    audit.outcomes.length=count;
+    records.set('memo/1',{source,binding:sourceBinding(source)});
+    return store.capture('original',target,capture).state;
+  };
+  for(const target of selected){
+    expect(exercise(target,'december-business')).toBe('approved');
+    expect(exercise(target,'december-business',8)).toBe('held');
+    expect(exercise(target,{above:0})).toBe('held');
+    for(const key of ['installationId','groupId','workspaceId']){
+      expect(exercise({...target,[key]:crypto.randomUUID()},'december-business')).toBe('held');
+    }
+  }
+  expect(exercise(scope,'december-business')).toBe('held');
+  expect(exercise(scope,{above:0.6})).toBe('approved');
+});
+
+test('malformed or unavailable project selections cannot supply an automatic rule or fallback',()=>{
+  const valid=fixtureProjects(),tail=valid.slice(1);
+  for(const rows of [[],tail,[...valid,scope],[scope,scope,scope],
+    [{...scope,groupId:''},...tail],[{...scope,workspaceId:' '},...tail],
+    [{...scope,installationId:'another'},...tail],[{...scope,extra:'unexpected'},...tail],
+    [{...scope,workspaceId:' '+scope.workspaceId},...tail],[{...scope,workspaceId:'w'.repeat(201)},...tail],
+    null,undefined,'missing',[scope,undefined,null]]){
+    for(const rule of ['december-business',{above:0}] as const){
+      const {save,owner,read}=setup(()=>rows as unknown as (typeof scope)[]);
+      owner.policy.rule=rule;
+      expect(save().state).toBe('held');
+      expect(read().item).toBeNull();
+    }
+  }
+  const broken=setup(()=>{throw new Error('unavailable');});
+  expect(broken.save().state).toBe('held');
+  broken.store.submit('original',scope,submit);
+  const human=broken.store.approve('peer',scope,approve);
+  expect(broken.read().item?.receiptId).toBe(human.receiptId);
+});
+
+test('project withdrawal during assessment stops Auto and restoration cannot release a prior hold',()=>{
+  let selection=fixtureProjects();
+  const held=setup(()=>selection);
+  const withdraw=()=>{selection=selection.map(row=>({...row,groupId:'replaced'}));};
+  held.audits.read=()=>{withdraw();return held.audit;};
+  const receipt=held.save();
+  expect(receipt.state).toBe('held');
+  held.audits.read=()=>held.audit;
+  selection=fixtureProjects();
+  expect(held.save()).toEqual(receipt);
+  expect(held.read().item).toBeNull();
+  const accepted=setup(()=>selection);
+  const approved=accepted.save();
+  expect(accepted.read().item?.receiptId).toBe(approved.receiptId);
+  accepted.audits.read=()=>{withdraw();return accepted.audit;};
+  expect(accepted.read().item).toBeNull();
+  expect(accepted.store.graph('agent',scope).nodes).toEqual([]);
 });
 
 test('bad audit chronology, substitution, repeated samples and non-independent outcomes hold',()=>{

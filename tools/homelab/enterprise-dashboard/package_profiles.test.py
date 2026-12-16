@@ -1,6 +1,8 @@
 """Regression checks for the boundary between the two private build outputs."""
 import copy
 import hashlib
+import runpy
+import tempfile
 import unittest
 from pathlib import Path
 import sys
@@ -61,6 +63,39 @@ class Profiles(unittest.TestCase):
         self.standard["inputs"]["migrations/053-extra.sql"] = digest("unexpected")
         with self.assertRaises(ValueError):
             self.check()
+
+
+class BrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.packer = runpy.run_path(str(Path(__file__).with_name("pack-permanent.test.py")))
+
+    def test_bundled_browser_needs_no_local_input(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root).resolve()
+            self.packer["test_browser"](folder, folder, "bundled")
+            self.assertEqual(list(folder.iterdir()), [])
+
+    def test_unknown_missing_linked_and_changed_browser_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root).resolve()
+            check = self.packer["test_browser"]
+            archive = folder / self.packer["BROWSER_ARCHIVE"]
+            with self.assertRaisesRegex(SystemExit, "Unknown"):
+                check(folder, folder, "external")
+            with self.assertRaisesRegex(SystemExit, "Expected"):
+                check(folder, folder, "chrome-159")
+            other = folder / "different"
+            other.write_bytes(b"invalid")
+            archive.symlink_to(other)
+            with self.assertRaisesRegex(SystemExit, "Expected"):
+                check(folder, folder, "chrome-159")
+            archive.unlink()
+            with archive.open("xb") as f:
+                f.truncate(131925368)
+            with self.assertRaisesRegex(SystemExit, "Changed"):
+                check(folder, folder, "chrome-159")
+            self.assertFalse((folder / "test-browser").exists())
 
 
 if __name__ == "__main__":

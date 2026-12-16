@@ -144,7 +144,17 @@ The synthetic assessment test binds each first-party record and its audience
 to a registered version. The candidate score uses the lower endpoint of a 95%
 Wilson interval on independent synthetic outcomes. Nine of nine passes the
 strict 0.70 threshold for the three test scopes. Eight of eight falls short.
-Other scopes require their own explicit policy. This is a policy simulation.
+
+The trusted host supplies `businessWorkspaces()` through the repository or
+the live selection provider. Return exactly three owner-approved entries
+with only `installationId`, `groupId` and `workspaceId`. They must be distinct
+and belong to one installation. The reserved `december-business` rule
+requires an exact match. Workspace names and browser input cannot select it.
+An installation without this provider can use an explicit policy for
+other scopes. If a configured provider fails or returns an invalid list,
+automatic decisions are withheld. Review by an authorized independent
+person remains available. The host must verify the mapping again on restart.
+The development examples use synthetic identities and decisions.
 The test includes grouped exceptions, independent review, consent withdrawal
 and pinned graph links. The separate browser journeys use fixture assessments.
 
@@ -1094,7 +1104,9 @@ directories mode 0700. The storage code does not encrypt the files.
 3. The service uses `openSelectedEvidence(paths, folder, checkpoint, live)`.
    Pass its repository and locator to the application. Supply the current
    folder consent, verified caller and grant checks, the independent
-   source binding and the current audit decision through `live`.
+   source binding and the current audit decision through `live`. For a
+   business policy, supply the independent `live.businessWorkspaces`
+   callback when opening the reader. Keep it outside restored source data.
    The reader checks the retained history before serving a restored copy.
    A grant or binding that cannot be confirmed blocks disclosure.
    A missing audit prevents automatic scoring. Close each handle after use.
@@ -1130,6 +1142,23 @@ outcome within three seconds of reaching the first pause. Closing the
 service must wait for both pauses, then release the lease. The fixture
 issues no retry. Review `shutdown-evidence.json` and `shutdown.supervisor.log`
 in the printed directory. This single visit supplies no recovery evidence.
+
+#### Comparing browser versions
+
+The managed supervisor defaults to Playwright's bundled Chromium. On
+Chromium 156, reading a complete no-store response through a stream can
+produce a failed request event. Keep those results. For a separate Linux
+x64 comparison, obtain the official Chrome for Testing headless shell
+159.0.8154.107 Linux archive. Store it in the existing ignored render
+directory as `chrome-headless-shell-159.0.8154.107-linux64.zip`. Set
+`ALLURA_BETA3_TEST_BROWSER=chrome-159` only for the managed supervisor
+and shutdown runs. The packer verifies the pinned archive before extracting
+it into the disposable test tree. It never downloads or installs a browser.
+`test-browser.json` records the selected profile. The test manifest covers
+the whole extracted tree and launcher. Compare the same response bodies,
+timestamps, scopes, permissions, deadlines and cleanup for each run.
+This optional executable uses the existing Playwright driver and needs
+separate qualification. It changes no application payload or dependency pin.
 
 #### Checking the two startup profiles
 

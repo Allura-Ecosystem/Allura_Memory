@@ -132,6 +132,7 @@ export async function createResumeApplication(input:Provision,trackCapture?:Trac
     const proof=randomUUID();
     const authority=createAssessmentAdapter({
       record:repository.record.bind(repository),folder:repository.folder.bind(repository),audit:repository.audit.bind(repository),
+      ...('businessWorkspaces' in repository?{businessWorkspaces:()=>repository.businessWorkspaces!()}:{}),
       ...(repository.links?{links:repository.links.bind(repository)}:{}),
       resolve(candidate,target){
         consent.check();

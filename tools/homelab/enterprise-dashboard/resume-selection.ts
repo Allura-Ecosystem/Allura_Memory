@@ -13,7 +13,7 @@ import type {ResumeVersion} from './resume-contract.ts';
 type Locations={authority:string;directory:string};
 export type SelectionPoint={authorityId:string;revision:number;digest:string|null};
 type Changes=Parameters<typeof stageEvidence>[3];
-export type SelectionLive={
+export type SelectionLive=Pick<Repository,'businessWorkspaces'>&{
  folder:()=>Folder|undefined;
  resolve:Repository['resolve'];
  permits:(grant:Grant)=>boolean;
@@ -158,6 +158,7 @@ export function openSelectedEvidence(paths:Locations,folder:Folder,floor:Selecti
  const evidence=openEvidence(paths.directory,current,()=>live.folder(),resolve);
  const repository:Repository={
   resolve,
+  ...('businessWorkspaces' in live?{businessWorkspaces:()=>live.businessWorkspaces!()}:{}),
   folder(grant){if(allowed(grant)){return evidence.repository.folder(grant);}},
   record(grant,ref){
    if(!allowed(grant)){return;}

@@ -16,15 +16,41 @@ type Outcome={id:string;sourceId:string;reviewer:string;reviewerPrincipal:string
   at:number;result:'approved'|'rejected'|'evidence_requested'};
 export type CompletedAudit={context:Folder;startedAt:number;completedAt:number;expiresAt:number;
   status:'complete'|'pending';outcomes:Outcome[]};
+type Workspace=Readonly<ResumeScope&{installationId:string}>;
 export type Repository=Pick<Authority,'resolve'|'links'>&{
+  // The host resolves the owner's approved projects independently of grants,
+  // client requests, source text and restorable evidence.
+  businessWorkspaces?:()=>readonly Workspace[];
   folder:(grant:Grant)=>Folder|undefined;
   record:(grant:Grant,ref:ResumeVersion)=>{source:FirstPartySource;binding:string;current?:()=>boolean}|undefined;
   audit:(folder:Folder,createdBefore:number)=>CompletedAudit|undefined;
 };
 
 export const assessmentRevision='wilson-95-v1';
-const business=new Set(['project-one','project-two','project-three'].map(workspace=>
-  JSON.stringify(['test-install','test-group',workspace])));
+function workspaceKey({installationId,groupId,workspaceId}:Workspace){
+  return JSON.stringify([installationId,groupId,workspaceId]);
+}
+function permitsRule(repo:Repository,grant:Grant){
+  const rule=grant.policy.rule;
+  if(!rule){return false;}
+  try{
+    if('businessWorkspaces' in repo){
+      const rows=repo.businessWorkspaces();
+      if(!Array.isArray(rows)||rows.length!==3){return false;}
+      const selected=new Set<string>();
+      for(const row of rows){
+        if(!row||typeof row!=='object'||Object.keys(row).sort().join(',')!=='groupId,installationId,workspaceId'||
+          ![row.installationId,row.groupId,row.workspaceId].every(v=>typeof v==='string'&&v.length>0&&v.length<=200&&v.trim()===v)||
+          row.installationId!==rows[0].installationId){return false;}
+        selected.add(workspaceKey(row));
+      }
+      if(selected.size!==3){return false;}
+      if(selected.has(workspaceKey(grant))){return rule==='december-business';}
+    }
+    return typeof rule==='object'&&Object.keys(rule).length===1&&
+      Number.isFinite(rule.above)&&rule.above>=0&&rule.above<1;
+  }catch{return false;}
+}
 function hash(parts:unknown[]){
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
@@ -87,11 +113,7 @@ export function createAssessmentAdapter(repo:Repository,snapshot?:{original:Gran
     resolve(proof,scope){
       const grant=repo.resolve(proof,scope);
       if(!grant){return;}
-      const businessScope=business.has(JSON.stringify([grant.installationId,grant.groupId,grant.workspaceId]));
-      const rule=grant.policy.rule;
-      const allowed=businessScope?rule==='december-business':rule&&typeof rule==='object'&&
-        Object.keys(rule).length===1&&Number.isFinite(rule.above)&&rule.above>=0&&rule.above<1;
-      const policy={...grant.policy,rule:allowed?rule:null};
+      const policy={...grant.policy,rule:permitsRule(repo,grant)?grant.policy.rule:null};
       if(snapshot&&!isDeepStrictEqual(policy,snapshot.original)){return;}
       return {...grant,policy:snapshot?.policy??policy};
     },
@@ -108,9 +130,13 @@ export function createAssessmentAdapter(repo:Repository,snapshot?:{original:Gran
         [folder.policyRevision,folder.audienceRevision,folder.consentRevision,source.createdAt].every(validTime)&&
         source.createdAt<=now&&source.readers.every(id)&&new Set(source.readers).size===source.readers.length&&
         JSON.stringify(audience(source.readers))===JSON.stringify(audience(folder.readers));
-      const {score,inputDigest}=grant.policy.requested==='SOC 2'?
+      const result=grant.policy.requested==='SOC 2'?
         {score:null,inputDigest:hash([binding,context(folder),'independent review'])}:verified?assessmentInput(repo,folder,source,grant,binding,now):
         {score:null,inputDigest:hash([binding,context(folder),'ineligible'])};
+      // A provider may have changed the project selection during assessment.
+      // A missing Auto rule cannot invalidate independent human evidence.
+      const {score,inputDigest}=result.score!==null&&!permitsRule(repo,grant)?
+        {score:null,inputDigest:hash([result.inputDigest,'rule unavailable'])}:result;
       const stamp={ruleRevision:assessmentRevision,inputDigest,assessedAt:now,principal:source.principal,sourceBinding:binding,
         folder:folder.folder,audienceRevision:folder.audienceRevision,consentRevision:folder.consentRevision};
       // An assessment callback can observe a later consent or source revision.

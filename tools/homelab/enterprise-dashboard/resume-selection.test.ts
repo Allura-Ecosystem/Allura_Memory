@@ -34,6 +34,30 @@ function exercise(work:(input:ReturnType<typeof household>)=>void){
  try{work(fixture);}finally{rmSync(fixture.base,{recursive:true,force:true});}
 }
 
+test('the live business selection is independent of the restored source directory',()=>exercise(
+ ({paths,initial,folder,source,audit,grant,live,scope})=>{
+  const writer=openSelection(paths,folder,initial);
+  const published=(()=>{try{return writer.publish(initial,{sources:[source],audits:[audit]});}finally{writer.close();}})();
+  const rows=[scope,{...scope,workspaceId:'second'},{...scope,workspaceId:'third'}];
+  grant.policy.rule='december-business';
+  for(const present of [true,false,true]){
+   live.businessWorkspaces=()=>present?rows:rows.slice(1);
+   const reader=openSelectedEvidence(paths,folder,published,live);
+   try{
+    const authority=createAssessmentAdapter(reader.repository);
+    expect(authority.resolve('verified',scope)?.policy.rule).toBe(present?'december-business':null);
+    expect(authority.resolve('unverified',scope)).toBeUndefined();
+    if(present){
+     expect(authority.source(grant,source)?.assessment.score).toBeGreaterThan(0.7);
+     live.businessWorkspaces=()=>{throw new Error('unavailable');};
+     expect(authority.resolve('verified',scope)?.policy.rule).toBeNull();
+     expect(authority.source(grant,source)?.assessment.score).toBeNull();
+    }
+   }finally{reader.close();}
+  }
+ }
+));
+
 test('only the selected revision is visible across restart, conflict and withdrawal',()=>exercise(
  ({paths,initial,folder,source,audit,grant,live,scope})=>{
   const a=openSelection(paths,folder,initial),b=openSelection(paths,folder,initial);

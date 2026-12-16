@@ -54,6 +54,7 @@ async function run(){
   let revoked=fault==='revoked';
   let consent=fault!=='consent';
   const assessment=createAssessmentAdapter({
+    businessWorkspaces:()=>['project-one','project-two','project-three'].map(workspaceId=>({...partition,workspaceId})),
     resolve:token=>!revoked&&token===proof?grant:undefined,
     folder:()=>({...context,consent,readers:fault==='reader'?['peer']:context.readers}),
     record:(_,ref)=>registered.get(ref.sourceId+ref.version),

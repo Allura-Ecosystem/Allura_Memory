@@ -1,4 +1,6 @@
 """Rebuild the private 053 app from pinned sources. No installed or caller-selected inputs."""
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zipfile
 
 from prepare import HERE, once
 from fixture_sources import DONOR, donor_files, render_scoped
@@ -79,6 +82,39 @@ def compose(root, base, assets):
     (root / "core-package/README.md").write_bytes(permanent_readme())
 
 
+# The optional browser belongs only to the disposable test tree. The
+# configured SDK, app archive, client and installed browser never see it.
+BROWSER_ARCHIVE = "chrome-headless-shell-159.0.8154.107-linux64.zip"
+BROWSER_SHA = "1d9dc38e80e56bf5e2924cb884b0a28323657c10def0a600649c95b48a245fad"
+
+
+def test_browser(runtime, scratch, profile):
+    if profile == "bundled":
+        return
+    require(profile == "chrome-159", "Unknown test browser")
+    bundle = scratch / BROWSER_ARCHIVE
+    require(bundle.resolve() == bundle and bundle.is_file() and bundle.stat().st_size == 131925368,
+            "Expected the pinned Chrome for Testing archive")
+    # Verify the exact bytes we extract. The archive path is never executable.
+    data = bundle.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == BROWSER_SHA, "Changed Chrome for Testing archive")
+    folder = runtime / "test-browser"
+    folder.mkdir(mode=0o700)
+    with zipfile.ZipFile(io.BytesIO(data)) as chrome:
+        chrome.extractall(folder)
+    shell = folder / "chrome-headless-shell-linux64/chrome-headless-shell"
+    shell.chmod(0o700)
+    launcher = runtime / "tests/resume-loopback.mjs"
+    original = launcher.read_text()
+    # Use a path relative to the verified launcher so copied test trees
+    # never depend on another run. Keep all proxy and TLS options intact.
+    prefix = "import {fileURLToPath} from 'node:url';\n"
+    path = "../" + shell.relative_to(runtime).as_posix()
+    launcher.write_text(prefix + once(original, "chromium.launch({headless:true,args:[",
+                        "chromium.launch({headless:true,executablePath:fileURLToPath(new URL(" +
+                        json.dumps(path) + ",import.meta.url)),args:["))
+
+
 def supervisor(output, root, base, inputs):
     runtime = output / "run/foundation"
     shutil.copytree(output / "unpacked", runtime)
@@ -133,6 +169,10 @@ def supervisor(output, root, base, inputs):
     for name, digest in inputs.items():
         require(sha(runtime / name) == digest, "Changed service bytes")
     require(sha(tests / "allura_actions.py") == sha(HERE.parent / "allura-actions/allura_actions.py"), "Client changed")
+    browser = os.environ.get("ALLURA_BETA3_TEST_BROWSER", "bundled")
+    test_browser(runtime, output.parent, browser)
+    (output / "test-browser.json").write_text(json.dumps({"profile": browser,
+        "archive": BROWSER_SHA if browser == "chrome-159" else None}) + "\n")
     with (runtime.parent / "verify.sha").open("x") as manifest:
         for path in sorted(runtime.rglob("*")):
             if path.is_file():
