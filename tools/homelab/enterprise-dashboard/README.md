@@ -1216,3 +1216,98 @@ temporary directory. With a verified dependency cache and the pinned model
 available, the historical test also supports `ALLURA_TEST_OFFLINE_PACKAGE_CACHE`
 on Linux hosts with network namespace isolation. The test copies that cache
 privately. Offline results do not exercise the public download path.
+
+#### Versioned local host candidate
+
+The separate `allura-permanent-host-v1` command starts one managed 053
+profile and passes enrolled requests to that same application. The
+original profile continues to serve the browser and legacy clients.
+The 165 application inputs and the refusal on unprovisioned direct
+startup stay unchanged. The command needs a separately reviewed provider.
+This repository supplies no real issuer, operator plan or credentials.
+
+Build and verify the command from the checkout with the pinned toolchain.
+The destination must be an existing private directory. The packer creates
+a deterministic tar containing only `permanent-host.ts` and `release.json`.
+It refuses to replace an existing archive.
+
+```sh
+ux=tools/homelab/enterprise-dashboard
+python3 -IBS "$ux/pack-host.py" "$PRIVATE_OUTPUT"
+sh foundation/scripts/with-toolchain.sh python3 -IBS "../$ux/permanent-host.test.py"
+```
+
+The test runs the exact archive command with temporary providers, a
+synthetic app and two clients on one project. It checks byte changes,
+missing authority, refusal during startup, one-use admission, independent
+permissions, withdrawal during delivery and shutdown. The managed package,
+network listeners and production authority need separate verification.
+
+After independently verifying the archive, its extracted command and
+the runtime dependencies, a **disposable local rehearsal** with a
+reviewed provider can use the following invocation. Use Bun 1.3.14 from
+the verified toolchain in an isolated directory. Keep the approved plan
+digest in the operator's protected launch definition. Computing it from
+the current plan at startup would let a replaced plan authorize itself.
+
+```sh
+bun --no-install --no-env-file "$VERIFIED_HOST/permanent-host.ts" \
+  "$ABSOLUTE_OPERATOR_PLAN" "$APPROVED_PLAN_SHA256"
+```
+
+The plan is compact UTF-8 JSON in `JSON.stringify` form, without a trailing
+newline. All paths are absolute and canonical. The serving user owns the
+plan and provider files and their private directories. Use 0600 for those
+files and 0700 for the directories. Serve the verified application and its
+frozen dependencies from protected read-only storage. Keep credentials
+and signing keys outside the plan and release.
+
+| Field | Required value |
+| --- | --- |
+| `contract` | `allura-permanent-host-v1` |
+| `application` | `directory` and the approved `sha256` of its managed `release.json`. Every listed file is checked before import. |
+| `provider` | `module` and its approved `sha256`. Supply a self-contained UTF-8 JavaScript module for the trusted serving process. |
+| `identity` | The enrolled `installationId`, `accountId` and `profileDigest` from the operator's verified local configuration. |
+| `scopes` | One entry per provisioned project, in host order. Each has `groupId`, `workspaceId` and the policy `device`. Each calling client retains its own registration, native grants and app consent. |
+| `enrolled` | The approved loopback `port` (1024–65535 excluding 8443), `clientCaSha256`, directory `issuer`, `issuerKeySha256`, existing `limit` of 8 or 25, independent `holder` public key in base64 DER SPKI and an approved `floor` with `scope`, `revision` and `digest`. |
+
+The provider exports `openManagedHost(plan, signal)` and returns the
+`Provider` contract in [permanent-host.ts](permanent-host.ts). The local
+`Host` type describes the minimum view used by the command and its
+standalone synthetic tests. A provider for the managed application must
+supply the full [PermanentHost](permanent-startup.ts#L13-L14) and pass
+[requireProvision](permanent-startup.ts#L43-L60). Verify full provisioning
+separately against the managed package. The command pins the selected
+project routes before opening the channel. The provider owns the live
+account, source evidence, audit, role-restricted connections, review and
+enrollment providers. Its channel authenticates each client
+through mutual TLS, verifies any negotiation and binds a fresh native
+observation to the exact request. It must keep a separate current
+registration ticket through delivery, stop admissions on shutdown and
+drain accepted work. The host never infers permissions from the plan.
+Use bounded acquisition and cleanup, honor cancellation during startup,
+and close any partial acquisition before rejecting.
+
+The provider reads the verified local directory head and obtains each
+fresh nonce signature from a separate Ed25519 holder outside the restored
+state. The host verifies the installation, owner, issuer key and quota
+binding, freshness and monotonic head. Both startup checks must succeed
+before profile admission. A missing or stale observation stops dispatch
+or withholds the ready response. A failed Save reply can leave an unknown
+outcome. Retain its original operation key and check the receipt before
+taking any further action. A normal SIGTERM or SIGINT stops admissions,
+drains both listeners and closes the providers.
+
+**Installed transition remains separate.** This command refuses
+`ALLURA_DASHBOARD_ORIGIN`, `ALLURA_ACCESS_ISSUER` and
+`ALLURA_DASHBOARD_AUDIENCE`, even singly. Keep the existing
+[operator session-policy gate](../pilot-serving/pilot_serving_mounts.py)
+and its installed command until the managed host supports the independent
+public browser origin on the same lease. That integration must verify the
+configured host and origin with `hostedDashboardAccess` and
+`authorizeHostedDashboard`, remove incoming assertion and attribution
+headers, and keep machine bearer and MCP traffic off that browser route.
+The verified Access subject supports abuse attribution. Native cookies,
+session, CSRF checks and workspace permissions remain authoritative.
+An operator change still requires approved provider provenance, recovery
+and rollback verification, and cutover approval.
