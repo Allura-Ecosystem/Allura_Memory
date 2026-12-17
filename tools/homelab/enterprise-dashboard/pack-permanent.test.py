@@ -234,6 +234,7 @@ def check_startup(root, dest):
             delete process.env[name];
           }
         """, copy / SERVER)
+        run("hosted-browser", "bun", "--no-install", "--no-env-file", HERE / "permanent-hosted.test.mjs", copy)
         for name, reason in (("src/resume-app.ts", "permanent_service_mismatch"),
                              ("dashboard/app.js", "permanent_service_mismatch"),
                              ("migrations/053-system-device-lifetime.sql", "permanent_migration_mismatch"),

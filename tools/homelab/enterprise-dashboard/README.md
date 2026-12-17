@@ -1161,7 +1161,16 @@ the current folder on a head change. Measure real folder sizes before
 rollout. A real issuer, approved source and grant feeds, a representative
 audit population, protected storage and witnessed paired recovery remain
 deployment requirements. No pending records are imported or released.
-The entry rejects hosted settings and never selects a provider itself.
+The internal and loopback entries reject hosted settings. The profile
+listener accepts an optional third argument with the verified public
+browser `origin`, Access `issuer` and `audience`. This requires an explicit
+operator choice matching `ALLURA_DASHBOARD_ORIGIN`, `ALLURA_ACCESS_ISSUER`
+and `ALLURA_DASHBOARD_AUDIENCE` together. Keep the public Host and Origin
+intact through the tunnel and verify TLS to the original local profile.
+The same listener and lease serve both browsers. Access assertion checks
+precede native session, CSRF and workspace checks. The public route has
+no machine API or trusted laptop login. The entry never selects a
+provider itself.
 <!-- end combined package guidance -->
 
 #### Checking shutdown during an uncertain save
@@ -1217,13 +1226,13 @@ available, the historical test also supports `ALLURA_TEST_OFFLINE_PACKAGE_CACHE`
 on Linux hosts with network namespace isolation. The test copies that cache
 privately. Offline results do not exercise the public download path.
 
-#### Versioned local host candidate
+#### Versioned host candidate
 
 The separate `allura-permanent-host-v1` command starts one managed 053
 profile and passes enrolled requests to that same application. The
 original profile continues to serve the browser and legacy clients.
-The 165 application inputs and the refusal on unprovisioned direct
-startup stay unchanged. The command needs a separately reviewed provider.
+The application still has 165 inputs and refuses unprovisioned direct
+startup. The command needs a separately reviewed provider.
 This repository supplies no real issuer, operator plan or credentials.
 
 Build and verify the command from the checkout with the pinned toolchain.
@@ -1270,6 +1279,7 @@ and signing keys outside the plan and release.
 | `identity` | The enrolled `installationId`, `accountId` and `profileDigest` from the operator's verified local configuration. |
 | `scopes` | One entry per provisioned project, in host order. Each has `groupId`, `workspaceId` and the policy `device`. Each calling client retains its own registration, native grants and app consent. |
 | `enrolled` | The approved loopback `port` (1024–65535 excluding 8443), `clientCaSha256`, directory `issuer`, `issuerKeySha256`, existing `limit` of 8 or 25, independent `holder` public key in base64 DER SPKI and an approved `floor` with `scope`, `revision` and `digest`. |
+| `hosted` (optional) | An approved public HTTPS `origin`, Cloudflare Access `issuer` and 64-character hex `audience` for the browser. Omit the entire field for local-only operation. |
 
 The provider exports `openManagedHost(plan, signal)` and returns the
 `Provider` contract in [permanent-host.ts](permanent-host.ts). The local
@@ -1298,16 +1308,27 @@ outcome. Retain its original operation key and check the receipt before
 taking any further action. A normal SIGTERM or SIGINT stops admissions,
 drains both listeners and closes the providers.
 
-**Installed transition remains separate.** This command refuses
-`ALLURA_DASHBOARD_ORIGIN`, `ALLURA_ACCESS_ISSUER` and
-`ALLURA_DASHBOARD_AUDIENCE`, even singly. Keep the existing
+**Browser entry through Cloudflare Access.** A local-only plan requires
+all three hosted variables to be absent. For the public browser also
+supply `ALLURA_DASHBOARD_ORIGIN`, `ALLURA_ACCESS_ISSUER` and
+`ALLURA_DASHBOARD_AUDIENCE` from the operator's approved settings.
+The host checks exact agreement with the plan and the application's
+`hostedDashboardAccess` contract before acquiring providers and again
+when it opens the profile. A partial or mismatched selection stops startup.
+
+Keep TLS verification enabled from the tunnel to the local profile on
+port 8443. Send the public hostname as Host and preserve the browser's
+Origin. The separate public browser handler runs `authorizeHostedDashboard`
+before rendering. Only the verified issuer and subject supply the abuse
+attribution hash. The handler discards supplied attribution and Access
+assertions, rejects bearer and machine requests and excludes trusted laptop
+login. Both browsers share one native account limiter and serving lease.
+Login forms are separate. Allura still verifies its session, CSRF and
+workspace rights. The package startup probes use an ephemeral Access key
+and synthetic key discovery in a separate test process.
+
+**Installed transition remains separate.** Preserve the
 [operator session-policy gate](../pilot-serving/pilot_serving_mounts.py)
-and its installed command until the managed host supports the independent
-public browser origin on the same lease. That integration must verify the
-configured host and origin with `hostedDashboardAccess` and
-`authorizeHostedDashboard`, remove incoming assertion and attribution
-headers, and keep machine bearer and MCP traffic off that browser route.
-The verified Access subject supports abuse attribution. Native cookies,
-session, CSRF checks and workspace permissions remain authoritative.
-An operator change still requires approved provider provenance, recovery
-and rollback verification, and cutover approval.
+and the private state mounts. Switching the installed command to the
+verified host still requires approved provider provenance, recovery and
+rollback verification, and cutover approval.

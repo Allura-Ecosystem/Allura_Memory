@@ -5,7 +5,7 @@ import type {SQL} from 'bun';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {randomUUID} from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
-import {createDashboardHandler} from '../src/dashboard-server.ts';
+import {authorizeHostedDashboard,createDashboardHandler,type hostedDashboardAccess} from '../src/dashboard-server.ts';
 import {readLocalSession} from '../src/local-account-view.ts';
 import {LocalIdentityService,type LocalRequestContext} from '../src/local-identity.ts';
 import {createLocalIdentityHandler} from '../src/local-identity-api.ts';
@@ -49,7 +49,8 @@ type Provision=ProjectProvision&{
 function check(value:unknown):asserts value{if(!value){throw new Error('denied');}}
 
 type TrackCapture=(transaction:Promise<unknown>)=>void;
-export async function createResumeApplication(input:Provision,trackCapture?:TrackCapture){
+export async function createResumeApplication(input:Provision,trackCapture?:TrackCapture,
+  hosted?:ReturnType<typeof hostedDashboardAccess>){
   const {store,config,peer}=input;
   check(store.workspaceGrantsReady&&store.semanticReady&&config.mode==='identity-only'&&
     store.installationId===config.installationId&&typeof peer==='function'&&
@@ -140,39 +141,6 @@ export async function createResumeApplication(input:Provision,trackCapture?:Trac
       check(Array.isArray(channel.projectPins)&&channel.projectPins.every(pin=>pin&&input.clients?.managedIds.includes(pin.machineId)));
     }
   }
-  const api=launch(...endpoint,channel);
-  const admitted=new WeakMap<Session,Slot>();
-  const verify:Provider=async(request,previous,signal=request.signal)=>{
-    const slot:Slot={request};
-    const display='allura-local-display-v1';
-    let session;
-    if(previous){
-      const initial=admitted.get(previous);
-      if(![policyPath,appsPath,recoveryPath].includes(new URL(request.url).pathname)){admitted.delete(previous);}
-      check(initial?.request===request&&initial.context);
-      try{session=readLocalSession(await accounts.session({...initial.context,signal}),display);}
-      catch(error){
-        if(error instanceof LocalIdentityError&&['unauthorized','denied'].includes(error.outcome)){return;}
-        throw error;
-      }
-    }else{
-      const current=new Request(config.origin+'/auth/local/session',{signal,headers:{
-        'Sec-Fetch-Site':'same-origin',Cookie:request.headers.get('Cookie')??'',
-      }});
-      const response=await admission.run(slot,()=>api(current));
-      if(response.status===401||response.status===403){return;}
-      if(!response.ok||!slot.context){throw new Error('session unavailable');}
-      session=readLocalSession(await response.json(),display);
-    }
-    signal.throwIfAborted();
-    check(session.installation?.installationId===store.installationId&&session.installation.profileDigest===config.profileDigest);
-    const account=await store.snapshot(session.self.loginName);
-    signal.throwIfAborted();
-    check(account?.active&&account.installationId===store.installationId&&account.accountRevision===session.accountRevision);
-    const resolved={...session,installation:session.installation,principalId:account.principalId,accountId:account.accountId};
-    if(!previous){admitted.set(resolved,slot);}
-    return resolved;
-  };
   async function signedReader(project:Project,session:Session,request:ResumeScope,snapshot?:PolicySnapshot){
     const {options,observe,reviews,human,reader}=project;
     const {partition,device,key,repository}=options;
@@ -206,67 +174,123 @@ export async function createResumeApplication(input:Provision,trackCapture?:Trac
     const journal=journalStore(reader,authority,partition,key,{},review,admissions.current);
     return {journal,proof,review};
   }
-  const settings=hasSettings&&scopedHandler(config.origin,verify,policyPath,parsePolicy,async(request,session,authorize)=>{
-    const project=projects.get(scopeId(request));
-    if(!project?.policy){
-      check(!request.change);
-      await authorize(AbortSignal.timeout(2000));
-      throw new UnsupportedPolicy();
+
+  // Both origins use the same accounts, abuse limits, projects and native
+  // service. Each browser's form and session checks keep its own origin.
+  async function dashboardFor(origin:string,api:ReturnType<typeof createLocalIdentityHandler>){
+    const admitted=new WeakMap<Session,Slot>();
+    const verify:Provider=async(request,previous,signal=request.signal)=>{
+      const slot:Slot={request};
+      const display='allura-local-display-v1';
+      let session;
+      if(previous){
+        const initial=admitted.get(previous);
+        if(![policyPath,appsPath,recoveryPath].includes(new URL(request.url).pathname)){admitted.delete(previous);}
+        check(initial?.request===request&&initial.context);
+        try{session=readLocalSession(await accounts.session({...initial.context,signal}),display);}
+        catch(error){
+          if(error instanceof LocalIdentityError&&['unauthorized','denied'].includes(error.outcome)){return;}
+          throw error;
+        }
+      }else{
+        const current=new Request(origin+'/auth/local/session',{signal,headers:{
+          'Sec-Fetch-Site':'same-origin',Cookie:request.headers.get('Cookie')??'',
+        }});
+        const response=await admission.run(slot,()=>api(current));
+        if(response.status===401||response.status===403){return;}
+        if(!response.ok||!slot.context){throw new Error('session unavailable');}
+        session=readLocalSession(await response.json(),display);
+      }
+      signal.throwIfAborted();
+      check(session.installation?.installationId===store.installationId&&session.installation.profileDigest===config.profileDigest);
+      const account=await store.snapshot(session.self.loginName);
+      signal.throwIfAborted();
+      check(account?.active&&account.installationId===store.installationId&&account.accountRevision===session.accountRevision);
+      const resolved={...session,installation:session.installation,principalId:account.principalId,accountId:account.accountId};
+      if(!previous){admitted.set(resolved,slot);}
+      return resolved;
+    };
+    const settings=hasSettings&&scopedHandler(origin,verify,policyPath,parsePolicy,async(request,session,authorize)=>{
+      const project=projects.get(scopeId(request));
+      if(!project?.policy){
+        check(!request.change);
+        await authorize(AbortSignal.timeout(2000));
+        throw new UnsupportedPolicy();
+      }
+      const {policy,human,options:{device}}=project;
+      const context=admitted.get(session)?.context;
+      check(context);
+      const {accountId,principalId,accountRevision}=session;
+      return policy.settings(request,session,context,()=>human({accountId,principalId,accountRevision}),authorize,
+        async(snapshot,recheck)=>{
+          const {journal,proof}=await signedReader(project,session,request,snapshot);
+          return journal.ownerSummary(proof,request,device,recheck);
+        });
+    });
+    const resume=createResumeHandler(origin,verify,async(session,request)=>{
+      const project=projects.get(scopeId(request));
+      if(!project){throw new UnsupportedPolicy();}
+      const {policy,lifecycle,reader}=project;
+      const {journal,proof,review}=await signedReader(project,session,request,await policy?.snapshot());
+      const deliver=await journal.forDelivery(proof,request,review?undefined:async(grant,ref,evidence)=>
+        (await lifecycle(grant,ref,evidence)).current);
+      return authorize=>deliver(reader,authorize);
+    });
+    const routes=new Map<string,(request:Request)=>Promise<Response>>();
+    if(input.clients){
+      // Timed registrations remain manageable on an upgraded installation
+      // even when no permanent transport has been provisioned.
+      const clients={...input.clients,permanentReady:!!input.observations};
+      for(const path of [appsPath,recoveryPath]){
+        const recovery=path===recoveryPath;
+        routes.set(path,scopedHandler(origin,verify,path,text=>parseApps(text,recovery),
+          async(data,session,authorize,request)=>{
+            const context=admitted.get(session)?.context;
+            check(context);
+            const signal=AbortSignal.any([request.signal,AbortSignal.timeout(8000)]);
+            return ownerApps(clients,data,session,signal,authorize,()=>native.list({...context,signal}));
+          },recovery));
+      }
     }
-    const {policy,human,options:{device}}=project;
-    const context=admitted.get(session)?.context;
-    check(context);
-    const {accountId,principalId,accountRevision}=session;
-    return policy.settings(request,session,context,()=>human({accountId,principalId,accountRevision}),authorize,
-      async(snapshot,recheck)=>{
-        const {journal,proof}=await signedReader(project,session,request,snapshot);
-        return journal.ownerSummary(proof,request,device,recheck);
-      });
-  });
-  const resume=createResumeHandler(config.origin,verify,async(session,request)=>{
-    const project=projects.get(scopeId(request));
-    if(!project){throw new UnsupportedPolicy();}
-    const {policy,lifecycle,reader}=project;
-    const {journal,proof,review}=await signedReader(project,session,request,await policy?.snapshot());
-    const deliver=await journal.forDelivery(proof,request,review?undefined:async(grant,ref,evidence)=>
-      (await lifecycle(grant,ref,evidence)).current);
-    return authorize=>deliver(reader,authorize);
-  });
-  const routes=new Map<string,(request:Request)=>Promise<Response>>();
-  if(input.clients){
-    // Timed registrations remain manageable on an upgraded installation
-    // even when no permanent transport has been provisioned.
-    const clients={...input.clients,permanentReady:!!input.observations};
-    for(const path of [appsPath,recoveryPath]){
-      const recovery=path===recoveryPath;
-      routes.set(path,scopedHandler(config.origin,verify,path,text=>parseApps(text,recovery),
-        async(data,session,authorize,request)=>{
-          const context=admitted.get(session)?.context;
-          check(context);
-          const signal=AbortSignal.any([request.signal,AbortSignal.timeout(8000)]);
-          return ownerApps(clients,data,session,signal,authorize,()=>native.list({...context,signal}));
-        },recovery));
-    }
+    const dashboard=await createDashboardHandler(request=>{
+      const path=new URL(request.url).pathname;
+      const apps=routes.get(path);
+      if(apps){return apps(request);}
+      if(path===policyPath&&settings){return settings(request);}
+      if(path===decisionPath){return resume(request);}
+      if(path!=='/mcp'&&path!=='/api/local-machine/capabilities'){return api(request);}
+      if(origin!==config.origin){return Promise.resolve(new Response(null,{status:404}));}
+      const offer=input.offer?.(request);
+      if(offer!==undefined&&!offeredDecisions(offer)){return Promise.resolve(new Response(null,{status:400}));}
+      const call=()=>negotiated.run(offer!==undefined,()=>api(request));
+      return bindings?bindings.serve(request,call):call();
+    },input.dashboard,'identity-only');
+    if(!bindings){return dashboard;}
+    // Opt in the compiled shell only on this explicitly provisioned service.
+    return async(request:Request)=>{
+      const response=await dashboard(request);
+      if(request.method!=='GET'||new URL(request.url).pathname!=='/dashboard'||!response.ok){return response;}
+      const profile='systemLifetimeReady' in store&&store.systemLifetimeReady?'v2':'v1';
+      return new Response((await response.text()).replace('<html ','<html data-client-consent="'+profile+'" '),{headers:response.headers});
+    };
   }
-  const dashboard=await createDashboardHandler(request=>{
-    const path=new URL(request.url).pathname;
-    const apps=routes.get(path);
-    if(apps){return apps(request);}
-    if(path===policyPath&&settings){return settings(request);}
-    if(path===decisionPath){return resume(request);}
-    if(path!=='/mcp'&&path!=='/api/local-machine/capabilities'){return api(request);}
-    const offer=input.offer?.(request);
-    if(offer!==undefined&&!offeredDecisions(offer)){return Promise.resolve(new Response(null,{status:400}));}
-    const call=()=>negotiated.run(offer!==undefined,()=>api(request));
-    return bindings?bindings.serve(request,call):call();
-  },input.dashboard,'identity-only');
-  if(!bindings){return dashboard;}
-  // Opt in the compiled shell only on this explicitly provisioned service.
-  return async(request:Request)=>{
-    const response=await dashboard(request);
-    if(request.method!=='GET'||new URL(request.url).pathname!=='/dashboard'||!response.ok){return response;}
-    const profile='systemLifetimeReady' in store&&store.systemLifetimeReady?'v2':'v1';
-    return new Response((await response.text()).replace('<html ','<html data-client-consent="'+profile+'" '),{headers:response.headers});
+  const local=await dashboardFor(config.origin,launch(...endpoint,channel));
+  if(!hosted){return local;}
+  check(hosted.origin!==config.origin);
+  // Only the verified Access middleware can call this handler. Its
+  // attribution is for abuse controls, never a native account identity.
+  const browserApi=createLocalIdentityHandler(accounts,{...config,origin:hosted.origin},
+    request=>(admission.getStore()?.request??request).headers.get('X-Allura-Access-Source'),Date.now,machines);
+  const browser=authorizeHostedDashboard(hosted,await dashboardFor(hosted.origin,browserApi));
+  return (request:Request)=>{
+    const url=new URL(request.url);
+    if(url.origin===config.origin){return local(request);}
+    const origin=request.headers.get('origin');
+    if(url.origin!==hosted.origin||request.headers.get('host')!==url.host||
+      ((origin!==null||request.method!=='GET')&&origin!==hosted.origin)){
+      return Promise.resolve(new Response(null,{status:403,headers:{'Cache-Control':'no-store'}}));
+    }
+    return browser(request);
   };
 }
 

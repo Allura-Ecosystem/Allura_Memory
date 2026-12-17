@@ -65,12 +65,21 @@ export function startPermanentApplication(host:PermanentHost){
 
 // The launcher owns trusted providers. Network requests always use the
 // accepted socket for their peer, independently of in-process dispatch.
-export function startPermanentListener(host:PermanentHost,endpoint:'profile'|'loopback'){
+export function startPermanentListener(host:PermanentHost,endpoint:'profile'|'loopback',browser?:HostedProfile){
   if(endpoint!=='profile'&&endpoint!=='loopback'){throw new Error('permanent_endpoint_required');}
-  return openPermanent(host,endpoint);
+  return openPermanent(host,endpoint,browser);
 }
 
-async function openPermanent(host:PermanentHost,endpoint:'internal'|'profile'|'loopback'){
+type HostedProfile=ReturnType<typeof hostedDashboardAccess>;
+export function verifiedHostedProfile(browser:HostedProfile){
+  const {ALLURA_DASHBOARD_ORIGIN:origin,ALLURA_ACCESS_ISSUER:issuer,ALLURA_DASHBOARD_AUDIENCE:audience}=process.env;
+  if(!origin||!issuer||!audience||browser.origin!==origin||browser.issuer!==issuer||browser.audience!==audience){
+    throw new Error('permanent_hosted_unsupported');
+  }
+  return hostedDashboardAccess(origin,issuer,audience);
+}
+
+async function openPermanent(host:PermanentHost,endpoint:'internal'|'profile'|'loopback',browser?:HostedProfile){
   // Validate exactly the own properties retained for application construction.
   const input=copyProject(host);
   if(input.additionalProjects!==undefined){
@@ -78,13 +87,17 @@ async function openPermanent(host:PermanentHost,endpoint:'internal'|'profile'|'l
     input.additionalProjects=input.additionalProjects.map(copyProject);
   }
   if(Bun.version!=='1.3.14'){throw new Error('permanent_runtime_unsupported');}
-  if(['ALLURA_DASHBOARD_ORIGIN','ALLURA_ACCESS_ISSUER','ALLURA_DASHBOARD_AUDIENCE'].some(key=>process.env[key]!==undefined)||
-    input?.config?.location==='cloud'){throw new Error('permanent_hosted_unsupported');}
+  const hosted=browser===undefined?undefined:verifiedHostedProfile(browser);
+  const configured=['ALLURA_DASHBOARD_ORIGIN','ALLURA_ACCESS_ISSUER','ALLURA_DASHBOARD_AUDIENCE'].some(key=>process.env[key]!==undefined);
+  if(input?.config?.location==='cloud'||(hosted?endpoint!=='profile':configured)){
+    throw new Error('permanent_hosted_unsupported');
+  }
   const migrations=await permanentMigrations();
   if(!input?.config){throw new Error('permanent_provisioning_required');}
   requireProvision(input);
   const {databaseUrl,...profile}=input.config;
   const config=parseLocalIdentityConfig(profile,{ALLURA_IDENTITY_DATABASE_URL:databaseUrl});
+  if(hosted?.origin===config.origin){throw new Error('permanent_hosted_unsupported');}
   const tls=endpoint==='internal'?undefined:await loadCoreTls(config.tls);
   if(tls){
     const leaf=new X509Certificate(tls.cert),now=Date.now();
@@ -115,7 +128,7 @@ async function openPermanent(host:PermanentHost,endpoint:'internal'|'profile'|'l
     const networkPeers=new WeakMap<Request,string>(),localPeer=input.peer;
     const peer=(request:Request)=>networkPeers.get(request)??localPeer(request);
     const provision=Object.assign(input,{config,store,peer,dashboard:join(root,'dashboard')});
-    const application=await createResumeApplication(provision,track);
+    const application=await createResumeApplication(provision,track,hosted);
     async function fetch(request:Request){
       if(stopping){throw new Error('permanent_application_closed');}
       // A host callback can synchronously request shutdown during dispatch.
@@ -128,8 +141,9 @@ async function openPermanent(host:PermanentHost,endpoint:'internal'|'profile'|'l
       port:endpoint==='profile'?config.port:0,tls,maxRequestBodySize:8192,idleTimeout:10,
       fetch(request,server){
         const remote=server.requestIP(request);
-        if(!remote||new URL(request.url).origin!==config.origin||
-           request.headers.get('host')!==new URL(config.origin).host){
+        const url=new URL(request.url);
+        if(!remote||request.headers.get('host')!==url.host||
+           (url.origin!==config.origin&&url.origin!==hosted?.origin)){
           return new Response(null,{status:403,headers:{'Cache-Control':'no-store'}});
         }
         networkPeers.set(request,remote.address);

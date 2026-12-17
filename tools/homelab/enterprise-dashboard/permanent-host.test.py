@@ -20,10 +20,18 @@ BUN = shutil.which("bun")
 # authenticated channel keeps the registration ticket for the final recheck.
 APPLICATION = """
 import assert from 'node:assert/strict';
-export async function startPermanentListener(host,endpoint){
+export function verifiedHostedProfile(browser){
+ assert.equal(browser.origin,'https://dashboard.example.org');
+ assert.equal(browser.issuer,'https://fixture.cloudflareaccess.com');
+ assert.equal(browser.audience,'a'.repeat(64));
+ return browser;
+}
+export async function startPermanentListener(host,endpoint,browser){
  const t=globalThis.testAccount;
  assert.equal(endpoint,'profile');
  t.note('profile');
+ assert.deepEqual(browser,t.hosted);
+ if(browser)t.note('hosted');
  if(t.mode==='route-change'){
   const routes=[host,...host.additionalProjects].map(({options:{partition,device}})=>({...partition,device}));
   assert.deepEqual(routes,t.routes);
@@ -62,7 +70,7 @@ export async function openManagedHost(plan){
  const second=readFileSync('reader','utf8');
  const observations={peer:'127.0.0.1',requests:new WeakMap()};
  const active=new Set([device,second]);
- const t=globalThis.testAccount={mode,note,active};
+ const t=globalThis.testAccount={mode,note,active,hosted:plan.hosted};
  const tickets=new WeakMap();
  const url='https://allura.home.arpa:8443/mcp?group_id='+groupId+'&workspace_id='+workspaceId;
  const channel={observations,peer:r=>tickets.has(r)?observations.peer:null,
@@ -246,6 +254,28 @@ class Command(unittest.TestCase):
         for key in ("ALLURA_DASHBOARD_ORIGIN", "ALLURA_ACCESS_ISSUER", "ALLURA_DASHBOARD_AUDIENCE"):
             with self.subTest(name=key):
                 self.assertEqual(self.run_case(environment={key: "unconfigured"}), [])
+
+    def test_public_browser_requires_a_separately_bound_hosted_plan(self):
+        plan = copy.deepcopy(self.plan)
+        hosted = plan["hosted"] = dict(origin="https://dashboard.example.org",
+                                       issuer="https://fixture.cloudflareaccess.com", audience="a" * 64)
+        environment = dict(ALLURA_DASHBOARD_ORIGIN=hosted["origin"], ALLURA_ACCESS_ISSUER=hosted["issuer"],
+                           ALLURA_DASHBOARD_AUDIENCE=hosted["audience"])
+        self.assertEqual(self.run_case(environment=environment), [])
+        self.assertEqual(self.run_case(plan=plan), [])
+        for key in environment:
+            with self.subTest(key=key):
+                partial = environment.copy()
+                del partial[key]
+                self.assertEqual(self.run_case(plan=plan, environment=partial), [])
+                self.assertEqual(self.run_case(plan=plan, environment={**environment, key: "different"}), [])
+        altered = copy.deepcopy(plan)
+        altered["hosted"]["other"] = True
+        self.assertEqual(self.run_case(plan=altered, environment=environment), [])
+        steps = self.run_case("exercise", plan=plan, environment=environment)
+        self.assertEqual(steps[:6], ["provider", "enrolled", "early-denied", "profile", "hosted", "legacy"])
+        self.assertEqual(steps.count("profile"), 1)
+        self.assertEqual(steps[-5:], ["revoked", "reader-unchanged", "channel-drained", "app-drained", "provider-closed"])
 
     def test_unapproved_bytes_or_plan_do_not_load(self):
         self.assertEqual(self.run_case(digest="0" * 64), [])

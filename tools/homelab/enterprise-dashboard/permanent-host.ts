@@ -18,6 +18,7 @@ type Plan={
  provider:{module:string;sha256:string};
  identity:{installationId:string;accountId:string;profileDigest:string};
  scopes:Scope[];
+ hosted?:{origin:string;issuer:string;audience:string};
  enrolled:{port:number;clientCaSha256:string;issuer:string;issuerKeySha256:string;limit:8|25;holder:string;floor:Head};
 };
 type Client={installationId:string;accountId:string;registrationId:string;generation:number;nativeGeneration:number};
@@ -80,7 +81,16 @@ function selection(name:string,pin:string){
  const bytes=pinned(name,pin,true);
  const plan:Plan=JSON.parse(bytes.toString('utf8'));
  requireHost(bytes.equals(Buffer.from(JSON.stringify(plan)))&&plan.contract===contract);
- exact(plan,'application contract enrolled identity provider scopes');
+ const {ALLURA_DASHBOARD_ORIGIN:publicOrigin,ALLURA_ACCESS_ISSUER:issuer,ALLURA_DASHBOARD_AUDIENCE:audience}=process.env;
+ if(plan.hosted===undefined){
+  exact(plan,'application contract enrolled identity provider scopes');
+  requireHost(publicOrigin===undefined&&issuer===undefined&&audience===undefined);
+ }else{
+  exact(plan,'application contract enrolled hosted identity provider scopes');
+  exact(plan.hosted,'audience issuer origin');
+  requireHost(publicOrigin&&issuer&&audience&&publicOrigin===plan.hosted.origin&&
+   issuer===plan.hosted.issuer&&audience===plan.hosted.audience);
+ }
  exact(plan.application,'directory sha256');
  exact(plan.provider,'module sha256');
  exact(plan.identity,'accountId installationId profileDigest');
@@ -199,14 +209,18 @@ function bind(plan:Plan,provider:Provider){
 }
 async function main(){
  const [name,pin,...extra]=process.argv.slice(2);
- requireHost(name&&pin&&!extra.length&&Bun.version==='1.3.14'&&
-  ['ALLURA_DASHBOARD_ORIGIN','ALLURA_ACCESS_ISSUER','ALLURA_DASHBOARD_AUDIENCE'].every(k=>process.env[k]===undefined));
+ requireHost(name&&pin&&!extra.length&&Bun.version==='1.3.14');
  const input=selection(name,pin);
  const {plan}=input;
  const code=pinned(plan.provider.module,plan.provider.sha256,true);
  const application=applicationSource(plan.application);
- const {startPermanentListener}=await import(application);
+ const {startPermanentListener,verifiedHostedProfile}=await import(application);
  requireHost(typeof startPermanentListener==='function');
+ // Check the exact application supports this public route before acquiring
+ // providers. Its listener checks the same binding again at startup.
+ if(plan.hosted){
+  requireHost(typeof verifiedHostedProfile==='function'&&isDeepStrictEqual(verifiedHostedProfile(plan.hosted),plan.hosted));
+ }
  // Import the verified bytes, never a second resolution of the provider path.
  const specifier='allura-provider:'+plan.provider.sha256;
  const contents=new TextDecoder('utf-8',{fatal:true}).decode(code);
@@ -253,7 +267,7 @@ async function main(){
   });
   await Promise.race([current(),stopped]);
   stop.signal.throwIfAborted();
-  service=await startPermanentListener(bound,'profile');
+  service=await startPermanentListener(bound,'profile',plan.hosted);
   requireHost(service?.port===bound.config.port);
   stop.signal.throwIfAborted();
   accepting=true;
