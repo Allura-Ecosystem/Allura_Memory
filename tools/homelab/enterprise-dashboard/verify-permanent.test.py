@@ -153,8 +153,8 @@ def verify_configured_core(out, installed):
 
 def main():
     os.umask(0o077)
-    require(len(sys.argv) == 1 and command("git", "branch", "--show-current") == "beta-v3",
-            "Use the beta-v3 checkout without options")
+    require(len(sys.argv) == 1 and command("git", "branch", "--show-current") in ("beta-v3", "release/1.3"),
+            "Use the release/1.3 or beta-v3 checkout without options")
     require(not any(os.getenv(k) for k in ("ALLURA_DISPOSABLE_DB_URL", "ALLURA_DISPOSABLE_DB")),
             "Unexpected database override")
     for key in ("HF_TOKEN", "HF_ACCESS_TOKEN"):
