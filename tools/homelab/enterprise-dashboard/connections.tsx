@@ -312,6 +312,7 @@ function ConnectedApps({scope,session,busy,recheckAccess}:AppSession&{scope?:Loc
   const restoreRow=useRef<HTMLElement|null>(null);
   const opener=useRef<HTMLButtonElement|null>(null),cancel=useRef<HTMLButtonElement>(null),status=useRef<HTMLParagraphElement>(null);
   const current=useRef<AbortController|null>(null),expiry=useRef<number|undefined>(undefined);
+  const confirmation=useRef<HTMLElement>(null);
   const focus=useRef(false);
   const boundary=scope?JSON.stringify([scope.groupId,scope.workspaceId]):'account';
   const pending=appChanges.get(session)??new Map<string,PendingAppChange>();
@@ -320,7 +321,11 @@ function ConnectedApps({scope,session,busy,recheckAccess}:AppSession&{scope?:Loc
     current.current?.abort();current.current=null;
     clearTimeout(expiry.current);setPreview(undefined);
   }
-  function expire(){focus.current=false;clear();setState(pending.has(boundary)?'unknown':'stale');}
+  function expire(){
+    focus.current=!document.hidden&&!!confirmation.current?.contains(document.activeElement);
+    clear();
+    setState(pending.has(boundary)?'unknown':'stale');
+  }
   async function load(draft?:Draft,explicit=true){
     if(draft&&pending.has(boundary)){return;}
     clear();
@@ -433,7 +438,7 @@ function ConnectedApps({scope,session,busy,recheckAccess}:AppSession&{scope?:Loc
         'Each app or agent uses one slot. Consent cannot extend a device registration. Live status is unavailable.'}</p>
       {summary.occupied===summary.limit&&<p>Revoke an unused app to free a slot.</p>}
       {!summary.rows.length&&<p>{scope?'No verified apps here. Start a connection from your app and refresh.':'No occupied app slots.'}</p>}
-      {choice&&preview&&target?<section aria-label="Confirm app access">
+      {choice&&preview&&target?<section aria-label="Confirm app access" ref={confirmation}>
         <h3>{target.canRetire?'Retire inactive slot':appActions[choice.action]} · <bdi>{appName(target,scope||target.state==='pending'?undefined:occupied.indexOf(target)+1)}</bdi></h3>
         {target.canRetire&&target.expiresAt!==null&&<p>Recorded expiry <CheckedTime value={new Date(target.expiresAt).toISOString()}/></p>}
         <p>{target.canRetire?'Free this slot without changing any native credential or workspace permissions.':choice.action==='revoke'?'Remove access in every workspace and free one slot. Other apps keep their access.':

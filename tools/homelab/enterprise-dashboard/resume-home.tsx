@@ -1,3 +1,5 @@
+import {useCallback} from 'react';
+
 // Development transport. Only a server with an authenticated provider and
 // decision reader can serve this contract. Unsupported pilots fail closed.
 function fetchDecision(request:ResumeRequest,csrf:string,signal:AbortSignal){
@@ -13,7 +15,8 @@ const decisionMessages:Record<DecisionIssue,string>={
     stale:'We couldn’t verify a current decision. Check this workspace again.',
     mismatch:'We couldn’t verify this workspace. Check your selection.',
   };
-function useDecisionRead(session:LocalSessionView,scope:LocalScope,request:Pick<ResumeRequest,'evidence'|'overview'>){
+function useDecisionRead(session:LocalSessionView,scope:LocalScope,
+  request:Pick<ResumeRequest,'evidence'|'overview'>,beforeExpiry?:()=>void){
   const [view,setView]=useState<ResumeResult|DecisionIssue|'loading'>('loading');
   const installationId=session.installation?.installationId;
   const {groupId,workspaceId}=scope;
@@ -26,6 +29,7 @@ function useDecisionRead(session:LocalSessionView,scope:LocalScope,request:Pick<
     const input={groupId,workspaceId,requestId:crypto.randomUUID(),...request};
     setView('loading');
     function invalidate(){
+      beforeExpiry?.();
       active=false;
       controller.abort();
       setView('stale');
@@ -65,7 +69,7 @@ function useDecisionRead(session:LocalSessionView,scope:LocalScope,request:Pick<
       clearTimeout(expiry);
       controller.abort();
     };
-  },[groupId,workspaceId,installationId,session,request]);
+  },[groupId,workspaceId,installationId,session,request,beforeExpiry]);
   return view;
 }
 function citation({sourceId,version,receiptId}:ResumeCitation){return {sourceId,version,receiptId};}
@@ -78,8 +82,14 @@ function DecisionHome({session,scope,busy,browse,recheckAccess,actions}:{
   const opener=useRef<HTMLButtonElement>(null);
   const source=useRef<HTMLHeadingElement>(null);
   const status=useRef<HTMLParagraphElement>(null);
+  const receipt=useRef<HTMLDetailsElement>(null);
   const focus=useRef(false);
-  const view=useDecisionRead(session,scope,request);
+  const beforeExpiry=useCallback(()=>{
+    const active=document.activeElement;
+    focus.current=!document.hidden&&!!active&&
+      (active===source.current||active===opener.current||!!receipt.current?.contains(active));
+  },[]);
+  const view=useDecisionRead(session,scope,request,beforeExpiry);
   useLayoutEffect(()=>{
     if(view!=='loading'&&focus.current){
       focus.current=false;
@@ -117,14 +127,14 @@ function DecisionHome({session,scope,busy,browse,recheckAccess,actions}:{
       </dl>
       <div className="ux-source">
         <div><strong>{item.title}</strong><br/>Version {item.version} · Decided <CheckedTime value={item.decidedAt}/></div>
-        {item.content?<button disabled={busy} onClick={()=>check()}>Close source</button>:
+        {item.content?<button ref={opener} disabled={busy} onClick={()=>check()}>Close source</button>:
           <button className="ux-primary" ref={opener} disabled={busy}
             onClick={()=>check({sourceId:item.sourceId,version:item.version,receiptId:item.receiptId})}>Open source</button>}
       </div>
       {item.content&&<article onKeyDown={event=>{if(event.key==='Escape'){check();}}}>
         <h3 tabIndex={-1} ref={source}>Source evidence</h3><p>{item.content}</p>
       </article>}
-      <details><summary>{item.actor==='policy'?'Automated decision':'Independent human review'} · Receipt</summary>
+      <details ref={receipt}><summary>{item.actor==='policy'?'Automated decision':'Independent human review'} · Receipt</summary>
         <code>Receipt {item.receiptId}<br/>Source {item.sourceId}<br/>Policy revision {item.policyRevision}</code>
       </details>
     </>}

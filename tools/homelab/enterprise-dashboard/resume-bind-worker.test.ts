@@ -902,6 +902,22 @@ async function browserProof(directory:string,handler:(r:Request)=>Promise<Respon
         await expect(codex.getByRole('button',{name:'Rotate registration'})).toBeEnabled();
         await button('Refresh apps').click();
         await expect(apps.getByRole('status')).toBeFocused();
+        for(const owner of ['Cancel','Confirm change','Sign out']){
+          await codex.locator('summary').press('Enter');
+          await codex.getByRole('button',{name:'Rotate registration'}).press('Enter');
+          await expect(button('Cancel')).toBeFocused();
+          if(owner==='Confirm change'){await page.keyboard.press('Tab');}
+          if(owner==='Sign out'){await button('Sign out').focus();}
+          await expect(button(owner)).toBeFocused();
+          await page.clock.fastForward(60_001);
+          await expect(apps).toContainText('This list is out of date.');
+          await expect(apps.getByRole('region',{name:'Confirm app access'})).toHaveCount(0);
+          await expect(apps.getByRole('status')).toBeVisible();
+          await expect(owner==='Sign out'?button(owner):apps.getByRole('status')).toBeFocused();
+          await page.clock.setSystemTime(new Date(Date.now()+500));
+          await button('Refresh apps').click();
+          await expect(apps.getByRole('status')).toBeFocused();
+        }
         await button('Sign out').focus();
         await page.clock.fastForward(60_001);
         await expect(apps).toContainText('This list is out of date.');

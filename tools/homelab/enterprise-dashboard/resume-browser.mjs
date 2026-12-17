@@ -413,12 +413,22 @@ export async function checkResume({page,origin,token,installation,studio,garden,
   await page.goBack();await second.waitFor();await open.waitFor();
   await page.getByText(/Requested SOC 2 · Effective SOC 2/).waitFor();
   await page.clock.install({time:new Date(Date.now()+500)});
-  await open.click();await evidence.waitFor();
-  await page.clock.fastForward(60_001);
-  await page.getByText(/verify a current decision/).waitFor();
-  await absent();assert.equal(await second.count(),0);
-  await page.clock.setSystemTime(new Date(Date.now()+500));
-  await button('Retry').click();await second.waitFor();
+  await open.press('Enter');
+  const staleDecision=page.locator('.ux-resume').getByRole('status').filter({hasText:/verify a current decision/});
+  for(const preserve of [false,true]){
+    await evidence.waitFor();await focused(evidence);
+    const signOut=button('Sign out');
+    if(preserve){await signOut.focus();await focused(signOut);}
+    const beforeExpiry=reads;
+    await page.clock.fastForward(60_001);
+    await staleDecision.waitFor();
+    await absent();assert.equal(await second.count(),0);
+    assert.equal(await evidence.count(),0);
+    await focused(preserve?signOut:staleDecision);
+    assert.equal(reads,beforeExpiry);
+    await page.clock.setSystemTime(new Date(Date.now()+500));
+    await button('Retry').press('Enter');await second.waitFor();
+  }
   await evidence.waitFor();
   await page.getByText(/Version 2 · Decided/).waitFor();
   await button('Close source').click();await open.waitFor();
