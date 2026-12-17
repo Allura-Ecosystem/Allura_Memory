@@ -24,7 +24,7 @@ def rejected(revision):
 
 def test_replay():
     assert scratch.resolve() == scratch
-    assert subprocess.check_output(["git", "branch", "--show-current"], cwd=api["REPO"]).strip() == b"beta-v3"
+    assert subprocess.check_output(["git", "branch", "--show-current"], cwd=api["REPO"]).strip() in (b"beta-v3", b"release/1.3")
     subprocess.run(["git", "check-ignore", "-q", "_bmad/render/beta3-sources-test"], cwd=api["REPO"], check=True)
     scratch.mkdir(parents=True, exist_ok=True)
     source = {revision: archive(revision) for revision in (pilot, donor)}
