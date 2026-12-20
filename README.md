@@ -4,28 +4,29 @@
 
 # Allura Memory
 
-**Shared memory for people and AI, with sources, review, and clear access rules.**
+**Shared memory for teams and their AI assistants.**
 
-Allura helps you keep useful knowledge across projects and AI chats. Save the source, have a person review a proposed fact, and let the right people and AI tools find it later. When something changes, Allura keeps the history.
+Your support handbook changes the return window from 14 days to 30. Both numbers are still in the chat history. Which one should an assistant give the next customer?
 
-You host Allura on systems you control. It is a memory service with a web dashboard—not a chatbot or a replacement for your AI tools.
+Allura gives your team a shared record of the decision. A teammate saves the source, a second person checks the exact wording, and assistants with permission to search that workspace can look up the approved version in a fresh conversation. You host Allura on systems you control.
 
-[How it works](#how-it-works) · [What you can do](#what-you-can-do) · [For developers](#for-developers) · [Project status](#project-status)
+![Allura Memories dashboard with the updated 30-day return window open and marked Pending](public/readme/dashboard-memory.png)
 
-> **Main development baseline—not a verified production deployment.** The Beta rebuild is now the source baseline on `main`. Hosted setup, real-user checks, and operational release checks remain separate gates. Promoting this Git branch does not deploy or migrate the older hosted service. See [DEVELOPMENT.md](DEVELOPMENT.md) for the development workflow.
+*In this sample support workspace, the old and new return windows appear together. The new note is marked Pending. A reviewer must approve it before assistants can find it as approved knowledge.*
 
-## Why use it?
+[Follow the review](#why-choose-allura) · [Developer setup](#for-developers) · [Project status](#project-status)
 
-AI chats can lose context. Team notes can get out of date. A saved answer may not be a checked fact.
+<a id="why-use-it"></a>
 
-Allura gives that knowledge a home where you can ask:
+## Why choose Allura?
 
-- **Where did this come from?** See the linked source.
-- **Who checked it?** See the review decision.
-- **Who can use it?** Access is checked for each workspace and action.
-- **What changed?** Follow the earlier versions.
+Choose Allura when several people or assistants need to use the same decision and someone needs to stand behind the answer. Chat history can tell you what someone said. A tool permission can tell you what an agent may do. With Allura, you can also see **which wording your team approved for reuse, what source supports it, and where that approval applies.**
 
-It is built for both personal work and teams. A workspace keeps its own knowledge and access rules.
+![Allura review queue showing the proposed return window, the full source note, and the reviewer’s reason for approval](public/readme/dashboard-review.png)
+
+*The reviewer can read exactly what the next assistant will find. Here, “30 days” applies to unused items and the clock starts at delivery. Both details matter when a customer asks about a return.*
+
+In the December 1, 2026 local beta pilot, a contributor submitted a note, a separate reviewer approved its wording, and an authorized assistant retrieved that version in a fresh chat. A device with capture-only access could still inspect its own notes and was denied access to approved search. The two screenshots above use fictional data in the dashboard components from that pilot.
 
 ## How it works
 
@@ -37,12 +38,6 @@ It is built for both personal work and teams. A workspace keeps its own knowledg
 2. **Review a change.** A proposal links a claim to its evidence. A different, authorized person can approve it, reject it, or ask for more evidence.
 3. **Reuse approved knowledge.** People and AI tools search the records they are allowed to read. Raw evidence remains separate from approved knowledge.
 4. **Keep the history.** Corrections create new versions rather than silently replacing the old record.
-
-### A simple example
-
-Your team changes its return policy. An AI helper saves the source note. A reviewer checks the proposed policy against that source and approves it. Other allowed helpers can then find the approved policy. If the policy changes again, its history shows what changed and why.
-
-Allura tracks sources and decisions. It does **not** promise that every source, review, or AI answer is correct.
 
 ## What you can do
 
@@ -65,11 +60,11 @@ The current implementation lives in [`foundation/`](foundation/). It uses TypeSc
 
 ### Start with a source checkout
 
-Use the rebuilt source that includes `foundation/core-package/` and `foundation/consumer-package/`. An older published snapshot may not have these directories. Do not mix the rebuilt clients with the older hosted service.
+Start from `main` and follow the [development guide](DEVELOPMENT.md) for the code map, PostgreSQL workflow, and pull request checks.
 
 **Toolchain:** Git, **Bun 1.3.14**, and **Node.js 24.19.0**. The project checks these exact runtime versions. Linux is the tested platform for the packaged runtime and secure-store client. Some unit tests use Linux Secret Service, `secret-tool`, GNOME Keyring, D-Bus, and `flock`; see the [client prerequisites](foundation/consumer-package/README.md#persistent-linux-device-sdk).
 
-Clone the rebuild branch, then enter its source directory:
+Clone the source and enter the foundation directory.
 
 ```bash
 git clone --branch main https://github.com/Allura-Ecosystem/Allura_Memory.git
@@ -88,7 +83,7 @@ Already have the repository? Run the last two commands from its `foundation/` di
 bun run check:all
 ```
 
-This adds database and browser integration tests. It needs Docker and the native model, browser, scanner, and Linux keyring test dependencies. Read the [database test harness](foundation/scripts/test-db.ts) before running it. Use an isolated development environment, not a live database. A passing run is not production approval.
+This adds database and browser integration tests. See the [PostgreSQL test prerequisites](DEVELOPMENT.md#postgresql) before running the full lane. Read the [database test harness](foundation/scripts/test-db.ts) before running it. Use an isolated development environment, not a live database. A passing run is not production approval.
 
 ### Run the service or connect an AI tool
 
@@ -128,6 +123,8 @@ Local completion is not the same as a published release. There is no production-
 | [`foundation/src/`](foundation/src/) | Memory services, access rules, and runtime code |
 | [`foundation/ui/`](foundation/ui/) | The current web dashboard |
 | [`foundation/tests/`](foundation/tests/) | Unit, database, client, and browser tests |
+| [`foundation/migrations/`](foundation/migrations/) | Numbered PostgreSQL schema, permission, and feature migrations |
+| [`DEVELOPMENT.md`](DEVELOPMENT.md) | Contributor setup, code map, and review checks |
 | [`foundation/core-package/`](foundation/core-package/) | Packaged runtime guide and metadata |
 | [`foundation/consumer-package/`](foundation/consumer-package/) | SDK, CLI, and MCP package guide |
 | [`_bmad-output/planning-artifacts/architecture.md`](_bmad-output/planning-artifacts/architecture.md) | Rebuild architecture and technical rules |

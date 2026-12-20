@@ -1,13 +1,11 @@
 import { type SQL, type TransactionSQL } from 'bun';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { resolveAuthority, AuthorityError, type AuthorityStore, type AuthorityRecord, type Scope, type Action } from './authority.ts';
 import { type Identity, type MachineCredential } from './authentication.ts';
+import { loadMigrations } from './migrations.ts';
 
 export async function migrate(owner: SQL): Promise<'applied' | 'unchanged'> {
-  const migrations = await Promise.all(['001-authority.sql', '002-access.sql', '003-capture.sql', '004-proposals.sql', '005-decisions.sql', '006-corrections.sql', '007-lifecycle.sql', '008-restoration.sql', '009-index.sql', '010-retrieval.sql', '011-federation.sql', '012-operations.sql', '013-device-authority.sql', '014-device-lifecycle.sql', '015-projection.sql', '016-bumblebee-configuration.sql', '017-bumblebee-leases.sql', '018-bumblebee-ingestion.sql', '019-app-modules.sql'].map(async (file, index) => {
-    const source = await Bun.file(new URL(`../migrations/${file}`, import.meta.url)).text();
-    return { version: index + 1, source, digest: createHash('sha256').update(source).digest('hex') };
-  }));
+  const migrations = await loadMigrations();
   return owner.begin(async tx => {
     await tx`SELECT pg_advisory_xact_lock(20861026)`;
     await tx.unsafe('CREATE SCHEMA IF NOT EXISTS allura; REVOKE ALL ON SCHEMA allura FROM PUBLIC; CREATE TABLE IF NOT EXISTS allura.schema_migrations(version integer PRIMARY KEY, digest text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())');
