@@ -10,11 +10,11 @@ Your support handbook changes the return window from 14 days to 30. Both numbers
 
 Allura gives your team a shared record of the decision. A teammate saves the source, a second person checks the exact wording, and assistants with permission to search that workspace can look up the approved version in a fresh conversation. You host Allura on systems you control.
 
+[See the answer after review](#the-answer-in-a-fresh-chat) · [Developer setup](#for-developers) · [Project status](#project-status)
+
 ![Allura Memories dashboard with the updated 30-day return window open and marked Pending](public/readme/dashboard-memory.png)
 
 *In this sample support workspace, the old and new return windows appear together. The new note is marked Pending. A reviewer must approve it before assistants can find it as approved knowledge.*
-
-[Follow the review](#why-choose-allura) · [Developer setup](#for-developers) · [Project status](#project-status)
 
 <a id="why-use-it"></a>
 
@@ -24,20 +24,32 @@ Choose Allura when several people or assistants need to use the same decision an
 
 ![Allura review queue showing the proposed return window, the full source note, and the reviewer’s reason for approval](public/readme/dashboard-review.png)
 
-*The reviewer can read exactly what the next assistant will find. Here, “30 days” applies to unused items and the clock starts at delivery. Both details matter when a customer asks about a return.*
+*The reviewer compares the proposed wording with the support handbook before deciding whether to approve it.*
+
+### The answer in a fresh chat
+
+Once an independent reviewer approves the change, an assistant with permission to search this workspace can use it. Here’s an illustrative exchange using the fictional support policy shown above.
+
+> **Customer:** How long do I have to send an unused item back?
+>
+> **Assistant:** You can return an unused item within 30 days of delivery. Include your order number with the request.
+>
+> **Source:** “Updated return window,” support handbook · **Review state:** Approved
+
+[Watch the 60-second walkthrough](https://github.com/Allura-Ecosystem/Allura-ecosystem/blob/main/docs/return-policy-walkthrough.md) to see the reviewer approve the correction, an authorized user find the 30-day policy, and the Memory Map show the earlier 14-day version.
 
 In the December 1, 2026 local beta pilot, a contributor submitted a note, a separate reviewer approved its wording, and an authorized assistant retrieved that version in a fresh chat. A device with capture-only access could still inspect its own notes and was denied access to approved search. The two screenshots above use fictional data in the dashboard components from that pilot.
 
 ## How it works
 
 <p align="center">
-  <img src="public/readme/allura-memory-flow.png" width="640" alt="Save source evidence, propose a change for independent human review, reuse approved knowledge within access rules, and keep earlier versions when it changes.">
+  <img src="public/readme/allura-memory-flow.png" width="640" alt="How a support team moves from a 14-day return policy to an approved 30-day answer. The four steps are described below.">
 </p>
 
-1. **Save the source.** An AI tool records useful context as evidence. Saving it does not make it an approved fact.
-2. **Review a change.** A proposal links a claim to its evidence. A different, authorized person can approve it, reject it, or ask for more evidence.
-3. **Reuse approved knowledge.** People and AI tools search the records they are allowed to read. Raw evidence remains separate from approved knowledge.
-4. **Keep the history.** Corrections create new versions rather than silently replacing the old record.
+1. **Save the source.** A teammate saves the handbook update as evidence. The proposed 30-day rule is pending review.
+2. **Review the wording.** A second, authorized person checks the proposal against the handbook. They can approve it, reject it, or ask for more evidence. Only approval makes the new wording available in approved search.
+3. **Find the approved answer.** An assistant with workspace search access can find the current rule in a fresh conversation. It covers unused items within 30 days of delivery.
+4. **Keep the history.** The Memory Map can show the earlier 14-day version and the approved correction that replaced it.
 
 ## What you can do
 
