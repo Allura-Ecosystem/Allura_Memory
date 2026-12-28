@@ -848,7 +848,7 @@ migration, human accessibility review and release acceptance remain open.
 
 ## Native lifetime proof in a disposable export
 
-Run this separately from the 052 dashboard and package. Use the beta-v3
+Run this separately from the 052 dashboard and package. Use the `release/1.3` or `beta-v3`
 checkout, existing frozen dependencies, the pinned toolchain, GNU patch and
 the already installed PostgreSQL test image. Run one supervisor at a time.
 The composer has no destination argument. It creates a new private tree
@@ -939,7 +939,7 @@ recovery qualification and release acceptance remain separate work.
 ## Signed-in connection inventory on the private native successor
 
 Use the same local prerequisites as the native lifetime proof. From the
-beta-v3 checkout root, run one supervisor at a time. The test creates a new
+`release/1.3` or `beta-v3` checkout root, run one supervisor at a time. The test creates a new
 ignored export with synthetic accounts and an isolated PostgreSQL target.
 Keep its output private. The checkout and the deployed service are never
 the test target.
@@ -1008,7 +1008,7 @@ human accessibility review or release acceptance.
 ### Private 053 signed-in application and recovery
 
 For the combined development profile, run the following at the root of
-the beta-v3 checkout with the pinned toolchain, Chromium, Docker and the
+the `release/1.3` or `beta-v3` checkout with the pinned toolchain, Chromium, Docker and the
 local test prerequisites available. Leave database overrides unset.
 The script requires an idle disposable test lane and creates its own
 private directory under `_bmad/render`. It runs permanent access, timed

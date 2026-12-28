@@ -31,7 +31,7 @@ def git(*args):
 
 def prepare_native():
     scratch = REPO / "_bmad/render"
-    if (scratch.resolve() != scratch or git("branch", "--show-current").strip() != b"beta-v3"
+    if (scratch.resolve() != scratch or git("branch", "--show-current").strip() not in (b"beta-v3", b"release/1.3")
             or REVISION != "81f339ed98309b9dbed24c97c271aadb5ea7202a"):
         raise SystemExit("Unexpected private fixture root or pilot")
     git("check-ignore", "-q", "_bmad/render/lifetime-test")

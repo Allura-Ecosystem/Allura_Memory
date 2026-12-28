@@ -61,7 +61,7 @@ def donor_files(revision):
 def main():
     os.umask(0o077)
     require(len(sys.argv) == 1 and SELECTOR not in os.environ and SCRATCH.resolve() == SCRATCH)
-    require(subprocess.check_output(["git", "branch", "--show-current"], cwd=REPO).strip() == b"beta-v3")
+    require(subprocess.check_output(["git", "branch", "--show-current"], cwd=REPO).strip() in (b"beta-v3", b"release/1.3"))
     subprocess.run(["git", "check-ignore", "-q", "_bmad/render/beta3-sources-test"], cwd=REPO, check=True)
     SCRATCH.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="beta3-sources-", dir=SCRATCH))

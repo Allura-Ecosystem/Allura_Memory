@@ -1,9 +1,9 @@
 name: Allura exact-revision CI
 on:
   push:
-    branches: [main, beta, beta-v2, beta-v3]
+    branches: [main, beta, beta-v2, beta-v3, release/1.2, release/1.3]
   pull_request:
-    branches: [main, beta, beta-v2, beta-v3]
+    branches: [main, beta, beta-v2, beta-v3, release/1.2, release/1.3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -54,7 +54,9 @@ jobs:
 
   beta3-contracts:
     name: Beta 3 memory, workspace apps and client
-    if: github.ref == 'refs/heads/beta-v3' || github.head_ref == 'beta-v3' || github.base_ref == 'beta-v3'
+    if: >-
+      github.ref == 'refs/heads/beta-v3' || github.head_ref == 'beta-v3' || github.base_ref == 'beta-v3' ||
+      github.ref == 'refs/heads/release/1.3' || github.head_ref == 'release/1.3' || github.base_ref == 'release/1.3'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
