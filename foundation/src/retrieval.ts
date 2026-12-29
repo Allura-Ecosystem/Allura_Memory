@@ -52,19 +52,35 @@ export function createRetrievalService(sql:SQL,cursorKey:Uint8Array){
       const history=options.history??false,limit=options.limit??30,depth=options.depth??1;if(!Number.isSafeInteger(limit)||limit<1||limit>40||!Number.isSafeInteger(depth)||depth<0||depth>2){throw new DecisionError('invalid');}
       return scopedTransaction(sql,identity,scope,'memory:read',async tx=>{
         if(options.includeEvidence){const [allowed]=await tx`SELECT allura.additional_action(${scope.groupId},${scope.workspaceId}::uuid,'evidence:read') AS allowed`;if(!allowed.allowed){throw new AuthorityError('forbidden');}}
-        const seed=await tx`SELECT * FROM allura.memory_projection WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid AND (${history} OR lifecycle='current') AND (${options.rootId??null}::uuid IS NULL OR id=${options.rootId??null}::uuid) ORDER BY id LIMIT ${limit+1}` as MemoryRow[];
+        const seed=await tx<{id:string}[]>`SELECT id FROM allura.memory_projection WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid AND (${history} OR lifecycle='current') AND (${options.rootId??null}::uuid IS NULL OR id=${options.rootId??null}::uuid) ORDER BY id LIMIT ${limit+1}`;
         if(options.rootId&&!seed.length){throw new DecisionError('not_found');}
-        const selected=new Map(seed.slice(0,limit).map(row=>[row.id,row]));let truncated=seed.length>limit,frontier=[...selected.keys()];
+        const selected=new Set(seed.slice(0,limit).map(row=>row.id));let truncated=seed.length>limit,frontier=[...selected];
         if(options.rootId){for(let hop=0;hop<depth&&frontier.length;hop++){
-          const neighbors=await tx`SELECT DISTINCT n.* FROM allura.semantic_edges e
-            JOIN allura.memory_projection a ON a.group_id=e.group_id AND a.workspace_id=e.workspace_id AND a.id=e.from_id
-            JOIN allura.memory_projection b ON b.group_id=e.group_id AND b.workspace_id=e.workspace_id AND b.id=e.to_id
-            JOIN allura.memory_projection n ON n.group_id=e.group_id AND n.workspace_id=e.workspace_id AND n.id=CASE WHEN e.from_id IN(SELECT value::uuid FROM jsonb_array_elements_text(${frontier}::jsonb)) THEN e.to_id ELSE e.from_id END
-            WHERE e.group_id=${scope.groupId} AND e.workspace_id=${scope.workspaceId}::uuid AND (${history} OR(a.lifecycle='current' AND b.lifecycle='current'))
-            AND(e.from_id IN(SELECT value::uuid FROM jsonb_array_elements_text(${frontier}::jsonb)) OR e.to_id IN(SELECT value::uuid FROM jsonb_array_elements_text(${frontier}::jsonb))) ORDER BY n.id LIMIT 41` as MemoryRow[];
-          frontier=[];if(neighbors.length>40){truncated=true;}for(const row of neighbors){if(!selected.has(row.id)){if(selected.size>=limit){truncated=true;continue;}selected.set(row.id,row);frontier.push(row.id);}}
+          // First find incident edges under RLS. Only project their endpoint IDs,
+          // once, and require both to be visible before selecting or limiting
+          // neighbors. Full content is still revalidated at the final read.
+          const neighbors=await tx<{id:string}[]>`
+            WITH frontier AS MATERIALIZED (
+              SELECT value::uuid AS id FROM jsonb_array_elements_text(${frontier}::jsonb)
+            ), incident AS MATERIALIZED (
+              SELECT e.from_id,e.to_id,CASE WHEN src.id IS NOT NULL THEN e.to_id ELSE e.from_id END AS neighbor
+              FROM allura.semantic_edges e
+              LEFT JOIN frontier src ON src.id=e.from_id
+              LEFT JOIN frontier dst ON dst.id=e.to_id
+              WHERE e.group_id=${scope.groupId} AND e.workspace_id=${scope.workspaceId}::uuid
+                AND (src.id IS NOT NULL OR dst.id IS NOT NULL)
+            ), visible AS MATERIALIZED (
+              SELECT p.id FROM allura.memory_projection p
+              WHERE p.group_id=${scope.groupId} AND p.workspace_id=${scope.workspaceId}::uuid
+                AND (${history} OR p.lifecycle='current') AND EXISTS(SELECT 1 FROM incident)
+                AND p.id=ANY(ARRAY(SELECT from_id FROM incident UNION SELECT to_id FROM incident))
+            )
+            SELECT DISTINCT e.neighbor AS id FROM incident e
+            JOIN visible a ON a.id=e.from_id JOIN visible b ON b.id=e.to_id
+            ORDER BY id LIMIT 41`;
+          frontier=[];if(neighbors.length>40){truncated=true;}for(const row of neighbors){if(!selected.has(row.id)){if(selected.size>=limit){truncated=true;continue;}selected.add(row.id);frontier.push(row.id);}}
         }}
-        const ids=[...selected.keys()];
+        const ids=[...selected];
         const rawEdges=await tx`SELECT from_id,to_id,relation FROM allura.semantic_edges WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid AND from_id IN(SELECT value::uuid FROM jsonb_array_elements_text(${ids}::jsonb)) AND to_id IN(SELECT value::uuid FROM jsonb_array_elements_text(${ids}::jsonb)) ORDER BY from_id,to_id,relation` as {from_id:string;to_id:string;relation:'supersedes'|'exact_text'}[];
         const provenance=options.includeEvidence?await tx`SELECT * FROM allura.graph_evidence(${scope.groupId},${scope.workspaceId}::uuid,${ids}::jsonb)` as {memory_id:string;event_id:string;content:string;truncated:boolean}[]:[];
         if(provenance.length>20){truncated=true;}
