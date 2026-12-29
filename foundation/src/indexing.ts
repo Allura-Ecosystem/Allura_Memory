@@ -2,6 +2,7 @@ import {type SQL,type TransactionSQL} from 'bun';
 import {type Identity} from './authentication.ts';
 import {AuthorityError,resolveAuthority,type Scope,validScope} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
+import {WorkBudgetError} from './work-budget.ts';
 import {DecisionError} from './decisions.ts';
 import {EMBEDDING,OPENAI_EMBEDDING,type Embedder,validateVector,boundedIndexWork} from './embedding.ts';
 export function validateModel(provider:Embedder):void{
@@ -53,15 +54,20 @@ export async function drainLocalDeviceJob(sql:SQL,identity:Identity,scope:Scope,
   const [source]=await discover(sql,identity,scope,provider,1,signal);
   if(!source){return {jobs:[]};}
   // No lease, attempt, private input or transaction while the probe runs.
-  // Only this unambiguous pre-claim result can be retried by the supervisor.
+  // Capacity exhaustion and provider unavailability are separate outcomes.
   try{
     validateVector(await boundedIndexWork(workSignal=>provider.embed('Allura local indexing readiness probe',workSignal),signal));
-  }catch{
+  }catch(error){
     signal.throwIfAborted();
+    if(error instanceof WorkBudgetError&&error.code==='busy'&&!error.started){return {outcome:'index_capacity_busy',claimed:false};}
     return {outcome:'local_model_unavailable',claimed:false};
   }
   signal.throwIfAborted();
-  return {jobs:[{...source,...await captureIndex(sql,identity,scope,source.kind,source.id,provider,signal)}]};
+  const {state,claimed}=await attemptIndex(sql,identity,scope,source.kind,source.id,provider,signal);
+  // Only the pre-lease branch of claim_index can prove another worker owns
+  // this job. A post-claim error or an unrecognized state must still stop.
+  if(!claimed&&state==='processing'){return {outcome:'lease_busy',claimed:false};}
+  return {jobs:[{...source,state}]};
 }
 export async function drainIndexBatch(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit=8,signal?:AbortSignal):Promise<{kind:'event'|'semantic';id:string;state:string}[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>8){throw new DecisionError('invalid');}validateModel(provider);
@@ -71,6 +77,10 @@ export async function drainIndexBatch(sql:SQL,identity:Identity,scope:Scope,prov
   return results;
 }
 export async function captureIndex(sql:SQL,identity:Identity,scope:Scope,kind:'event'|'semantic',sourceId:string,provider:Embedder,signal?:AbortSignal):Promise<{state:string}>{
+  const {state}=await attemptIndex(sql,identity,scope,kind,sourceId,provider,signal);
+  return {state};
+}
+async function attemptIndex(sql:SQL,identity:Identity,scope:Scope,kind:'event'|'semantic',sourceId:string,provider:Embedder,signal?:AbortSignal):Promise<{state:string;claimed:boolean}>{
   if(!['event','semantic'].includes(kind)||!validScope({...scope,workspaceId:sourceId})){throw new DecisionError('invalid');}validateModel(provider);
   signal?.throwIfAborted();try{
     const claim=await scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
@@ -78,12 +88,12 @@ export async function captureIndex(sql:SQL,identity:Identity,scope:Scope,kind:'e
       signal?.throwIfAborted();
       const [row]=await tx`SELECT allura.claim_index(${scope.groupId},${scope.workspaceId}::uuid,${kind},${sourceId}::uuid,${provider.identity.indexVersion}) AS claim`;return row.claim as {state:string;leaseId?:string;content?:string};
     });
-    if(claim.state!=='claimed'){return {state:claim.state};}
+    if(claim.state!=='claimed'){return {state:claim.state,claimed:false};}
     let vector:number[]=[];let success=false;
     try{vector=await boundedIndexWork(workSignal=>provider.embed(claim.content!,workSignal),signal);validateVector(vector);success=true;}catch{success=false;}
     return await scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
       await verifyDeviceRead(tx,identity,scope);
-      const [row]=await tx`SELECT allura.finish_index(${scope.groupId},${scope.workspaceId}::uuid,${kind},${sourceId}::uuid,${claim.leaseId!}::uuid,${vector}::jsonb,${success},${provider.identity.indexVersion}) AS state`;return {state:row.state as string};
+      const [row]=await tx`SELECT allura.finish_index(${scope.groupId},${scope.workspaceId}::uuid,${kind},${sourceId}::uuid,${claim.leaseId!}::uuid,${vector}::jsonb,${success},${provider.identity.indexVersion}) AS state`;return {state:row.state as string,claimed:true};
     });
   }catch(error){
     if(error instanceof AuthorityError||error instanceof DecisionError){throw error;}

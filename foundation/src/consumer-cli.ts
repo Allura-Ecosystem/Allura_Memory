@@ -17,7 +17,8 @@ async function supervise(once:boolean){
    const outcome=await device.drainLocalJob(pin,stop.signal);
    if(outcome==='stopped'){return;}
    if(previous!==outcome){process.stdout.write(JSON.stringify({outcome})+'\n');previous=outcome;}
-   if(outcome!=='idle'&&outcome!=='succeeded'&&(outcome!=='local_model_unavailable'||once)){process.exitCode=1;return;}
+   const paused=outcome==='local_model_unavailable'||outcome==='index_capacity_busy'||outcome==='lease_busy';
+   if(outcome!=='idle'&&outcome!=='succeeded'&&(!paused||once)){process.exitCode=1;return;}
    if(once||stop.signal.aborted){return;}
    if(outcome==='succeeded'){backoff=1000;continue;}
    try{await delay(backoff,undefined,{signal:stop.signal});}catch(error){if(!stop.signal.aborted){throw error;}}

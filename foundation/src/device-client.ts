@@ -4,7 +4,7 @@ import {deviceChallenge,parseDeviceCommand,type DeviceAction,type DeviceCommand}
 import {AlluraClient,ConsumerError} from './consumer-client.js';
 export type DeviceOptions=DeviceStoreScope&Readonly<{humanOrigin?:string;allowLoopback?:boolean}>;
 export type DevicePin=Readonly<{deviceId:string;generation:number}>;
-export type LocalIndexOutcome='succeeded'|'idle'|'local_model_unavailable'|'failed'|'retry_wait'|'processing'|'not_found'|'stopped';
+export type LocalIndexOutcome='succeeded'|'idle'|'local_model_unavailable'|'index_capacity_busy'|'lease_busy'|'failed'|'retry_wait'|'processing'|'not_found'|'stopped';
 type Pending={v:1;phase:'pending';command:DeviceCommand;generation?:number;verifier?:string;token?:string};
 type Active={v:1;phase:'active';deviceId:string;generation:number;token:string;expiresAt:string};
 type State=Pending|Active;
@@ -105,7 +105,8 @@ export class PersistentDevice{
    const response=await fetch(url,{method:'POST',redirect:'error',credentials:'omit',signal:controller.signal,
     headers:{'Content-Type':'application/json',Authorization:'Bearer '+state.token,'X-Allura-Device-Id':state.deviceId},body:'{}'});
    const data=await readReply(response,true);
-   if(Object.keys(data).length===2&&data.outcome==='local_model_unavailable'&&data.claimed===false){return 'local_model_unavailable';}
+   if(Object.keys(data).length===2&&data.claimed===false&&
+      (data.outcome==='local_model_unavailable'||data.outcome==='index_capacity_busy'||data.outcome==='lease_busy')){return data.outcome;}
    if(Object.keys(data).length!==1||!Array.isArray(data.jobs)||data.jobs.length>1){throw new ConsumerError('unknown');}
    if(data.jobs.length===0){return 'idle';}
    const job=data.jobs[0];

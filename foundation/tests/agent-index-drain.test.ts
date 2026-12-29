@@ -4,7 +4,7 @@ import {randomBytes,createHash} from 'node:crypto';
 import {type AuthorityRecord} from '../src/authority.ts';
 import {type MachineCredential} from '../src/authentication.ts';
 import {createCoreGateway} from '../src/core-api.ts';
-import {EMBEDDING,OPENAI_EMBEDDING,type Embedder} from '../src/embedding.ts';
+import {EMBEDDING,OPENAI_EMBEDDING,boundedIndexWork,type Embedder} from '../src/embedding.ts';
 const scope={groupId:'allura-fixture',workspaceId:'11111111-1111-4111-8111-111111111111'},principalId='22222222-2222-4222-8222-222222222222',source='33333333-3333-4333-8333-333333333333';
 // Synthetic SQL seam only: exercises real gateway/auth/transaction/indexing code,
 // not a substitute for PostgreSQL/RLS or deployed runtime acceptance.
@@ -97,6 +97,18 @@ test('agent drain preserves empty and denied claims without embedding or promoti
  expect(await paused.json()).toEqual({outcome:'local_model_unavailable',claimed:false});
  expect(offline.state.inputs).toEqual(['Allura local indexing readiness probe']);
  expect(offline.calls.some(c=>/claim_index|finish_index/.test(c.sql))).toBe(false);
+ const race=fixture('device',EMBEDDING);race.state.claimState='processing';
+ expect(await (await race.send('{}',supervised,pin)).json()).toEqual({outcome:'lease_busy',claimed:false});
+ expect(race.state.inputs).toEqual(['Allura local indexing readiness probe']);
+ expect(race.calls.filter(c=>c.sql.includes('claim_index'))).toHaveLength(1);
+ expect(race.calls.some(c=>c.sql.includes('finish_index'))).toBe(false);
+ const full=fixture('device',EMBEDDING);
+ let release!:()=>void;const hold=new Promise<void>(resolve=>{release=resolve;});
+ const occupied=Array.from({length:8},()=>boundedIndexWork(()=>hold));
+ try{
+  expect(await (await full.send('{}',supervised,pin)).json()).toEqual({outcome:'index_capacity_busy',claimed:false});
+  expect(full.state.embeds).toBe(0);expect(full.calls.some(c=>c.sql.includes('claim_index'))).toBe(false);
+ }finally{release();await Promise.all(occupied);}
 });
 test('agent drain rechecks read authority before disclosing completed work',async()=>{
  const f=fixture();f.state.afterEmbed=()=>{f.state.credential={...f.state.credential,actions:['proposal:write']};};

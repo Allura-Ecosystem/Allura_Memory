@@ -6,6 +6,9 @@ import {type CallToolResult,type TextContent} from '@modelcontextprotocol/sdk/ty
 import {type DeviceOperation} from '../src/device-broker.ts';
 import {fixture} from './lifecycle-fixture.ts';
 import {platformFixture} from './device-platform-fixture.ts';
+import {capture} from '../src/capture.ts';
+import {submitProposal} from '../src/proposals.ts';
+import {decideProposal} from '../src/decisions.ts';
 import {createCoreGateway} from '../src/core-api.ts';
 import {loadLocalEmbedder} from '../src/embedding.ts';
 import {PersistentDevice} from '../src/device-client.ts';
@@ -19,13 +22,21 @@ test('persistent device reconciles lost responses using actual secure store HTTP
  const f=await fixture(`allura-client-${randomUUID()}`),platform=await platformFixture(),origin='https://devices.invalid';
  const local=await loadLocalEmbedder();
  let probe:(()=>Promise<void>)|undefined,dropJob=false,requests=0;
+ let leased:{entered:()=>void;hold:Promise<void>}|undefined,contended:(()=>void)|undefined;
  const gateway=createCoreGateway(f.app,f.humanConfig,origin,randomBytes(32),{identity:local.identity,embed:async(text,signal)=>{
   if(probe&&text==='Allura local indexing readiness probe'){const work=probe;probe=undefined;await work();}
+  if(leased&&text!=='Allura local indexing readiness probe'){
+   const gate=leased;leased=undefined;gate.entered();await gate.hold;
+  }
   return local.embed(text,signal);
  }});
  let drop=false,pause:{ready:()=>void;wait:Promise<void>}|undefined;
  const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:async request=>{const result=await gateway(request);
   if(request.url.includes('/api/agent/index/supervised-drain')){
+   if(contended&&result.status===200){
+    const value=await result.clone().json() as Record<string,unknown>;
+    if(value.outcome==='lease_busy'&&value.claimed===false){contended();}
+   }
    requests++;if(dropJob&&result.status===200){dropJob=false;return new Response('',{status:504});}
   }
   if(pause&&request.url.includes('/api/devices/command')&&result.status===200){const gate=pause;pause=undefined;gate.ready();await gate.wait;}if(drop&&request.url.includes('/api/devices/command')&&result.status===200){drop=false;return new Response('',{status:504});}return result;}});
@@ -70,16 +81,24 @@ test('persistent device reconciles lost responses using actual secure store HTTP
   const protectedOutput=(...values:string[])=>{
    expect([...credentials].some(secret=>values.some(value=>value.includes(secret)))).toBe(false);
   };
-  const runWorker=async(once=true,extra:Record<string,string>={})=>{
+  const runWorker=async(once=true,extra:Record<string,string>={},untilSuccess=false)=>{
    await rememberWorker();
    const child=Bun.spawn([node,cli,'supervise-index',...(once?['--once']:[])],{cwd:directory,env:{...serviceEnv,...extra},stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:15000});
    const [argv,environment]=await Promise.all([readFile(`/proc/${child.pid}/cmdline`),readFile(`/proc/${child.pid}/environ`)]);
-   const [stdout,stderr,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+   const output=async()=>{
+    let text='';
+    for await(const chunk of child.stdout){
+     text+=Buffer.from(chunk).toString('utf8');
+     if(untilSuccess&&text.includes('"succeeded"')){child.kill('SIGTERM');}
+    }
+    return text;
+   };
+   const [stdout,stderr,exit]=await Promise.all([output(),new Response(child.stderr).text(),child.exited]);
    await rememberWorker();
    protectedOutput(stdout,stderr,argv.toString(),environment.toString());
    expect(stdout+stderr).not.toContain(active.token);
    expect(stdout+stderr).not.toContain(serviceEnv.ALLURA_DEVICE_ID);
-   return {exit,result:JSON.parse(stdout||stderr)};
+   return {exit,result:untilSuccess?stdout.trim().split('\n').map(line=>JSON.parse(line)):JSON.parse(stdout||stderr)};
   };
   const jobs=async()=>Array.from(await f.owner`SELECT source_id,state,attempts FROM allura.index_jobs WHERE group_id=${f.scope.groupId} AND workspace_id=${f.scope.workspaceId}::uuid ORDER BY source_id`);
   expect(await runWorker(true,{ALLURA_TOKEN:'invalid-mixed-mode'})).toEqual({exit:1,result:{outcome:'invalid'}});
@@ -152,6 +171,33 @@ test('persistent device reconciles lost responses using actual secure store HTTP
   expect(paired.exit).toBe(0);expect(paired.calls).toBe(1);expect(paired.result.outcome).toBe('issued');
   const pin={deviceId:String(paired.result.deviceId),generation:Number(paired.result.generation)};
   const pairedEnv={...serviceEnv,ALLURA_PROFILE_ID:pairedOptions.profileId,ALLURA_DEVICE_ID:pin.deviceId,ALLURA_DEVICE_GENERATION:String(pin.generation)};
+  // Both paired devices can index this approved version. Pause the first
+  // worker's probe until the rival holds its lease. Release the rival only
+  // after observing a confirmed no-claim response from the first worker.
+  const evidence=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{content:'Shared index race',idempotency_key:randomUUID()}));
+  const proposal=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Shared index race',assertionKind:'observation',evidenceIds:[evidence.event_id]});
+  const approvedVersion=JSON.parse(await decideProposal(f.app,f.identities.reviewer,f.scope,{proposalId:proposal.id,reviewedProposalVersion:1,decision:'approve',rationale:'Independent index race review',evidenceIds:[evidence.event_id],operationKey:randomUUID()}));
+  const laterWriter=await service.connect();
+  const later=await laterWriter.add({content:'Event after approved version',idempotency_key:randomUUID()});await laterWriter.close();
+  const rival=new PersistentDevice(pairedOptions,platform.env);
+  let mark!:()=>void,unblock!:()=>void,competing:Promise<string>|undefined;
+  const inside=new Promise<void>(resolve=>{mark=resolve;});
+  leased={entered:mark,hold:new Promise<void>(resolve=>{unblock=resolve;})};
+  contended=unblock;
+  probe=async()=>{
+   competing=rival.drainLocalJob(pin);
+   await Promise.race([inside,competing.then(()=>{throw new Error('rival_missed_claim');})]);
+  };
+  try{
+   const race=await runWorker(false,{},true);
+   expect(race.exit).toBe(0);
+   expect(race.result.slice(0,2)).toEqual([{outcome:'lease_busy'},{outcome:'succeeded'}]);
+   expect(await competing).toBe('succeeded');
+   const rows=await jobs();expect(rows).toHaveLength(4);
+   for(const source_id of [approvedVersion.semantic_version_id,later.event_id]){
+    expect(rows).toContainEqual({source_id,state:'succeeded',attempts:1});
+   }
+  }finally{unblock();contended=undefined;leased=undefined;await competing;}
   const add={content:'Paired CLI receipt',idempotency_key:randomUUID()};
   const memoryAdd=async(extra:Record<string,string>={})=>{
    const child=Bun.spawn([node,cli,'memory_add'],{cwd:directory,env:{...pairedEnv,...extra},stdin:Buffer.from(JSON.stringify(add)),stdout:'pipe',stderr:'pipe',timeout:15000});
