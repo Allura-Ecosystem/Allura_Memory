@@ -7,7 +7,7 @@ import {type Embedder} from './embedding.ts';
 import {validateModel} from './indexing.ts';
 import {rankedVectors,VECTOR_RETRIEVAL_POLICY} from './retrieval-index.ts';
 import {normalizeAllLimit,mergeCandidates,type RetrievalCandidate} from './retrieval-policy.ts';
-import {auditRead} from './retrieval.ts';
+import {auditRead,scopedProjection,visibleSemantics,projectionStatement} from './retrieval.ts';
 export type FederatedQuery={query:string;status:'approved'|'all';limit?:number;min_score?:number;history?:boolean};
 export type FederatedHit={id:string;kind:'semantic'|'evidence';approval:'approved'|'unapproved';content:string;contentTruncated:boolean;score:number;scoreKind:string;confidence:number|null;createdAt:string;knowledgeId?:string;version?:number;lifecycle?:string};
 export type FederatedResult={results:FederatedHit[];outcome:'succeeded'|'partial'|'failed';degraded:boolean;paths:{path:'semantic'|'vector'|'events';state:'succeeded'|'failed'|'skipped'}[];storesAttempted:string[];storesUsed:string[];candidateTruncated:boolean;confidenceFilter:'known_only'|null;vectorPolicy:typeof VECTOR_RETRIEVAL_POLICY};
@@ -31,9 +31,12 @@ export async function searchFederated(sql:SQL,identity:Identity,scope:Scope,inpu
    catch(error){if(error instanceof AuthorityError||(error instanceof Error&&error.message==='forbidden')){throw new AuthorityError('forbidden');}result.paths.push({path,state:'failed'});}
   };
   await attempt('semantic',async save=>{
-   const rows=await save`SELECT id,content,created_at,jsonb_build_object('kind','semantic','approval','approved','knowledgeId',knowledge_id,'version',version,'lifecycle',lifecycle) AS metadata,ts_rank_cd(to_tsvector('english',content),plainto_tsquery('english',${query})) AS lexical FROM allura.memory_projection
+   const deadline=performance.now()+2000;
+   const {projection}=await scopedProjection(save,scope);
+   const request=save<Row[]>`SELECT id,content,created_at,jsonb_build_object('kind','semantic','approval','approved','knowledgeId',knowledge_id,'version',version,'lifecycle',lifecycle) AS metadata,ts_rank_cd(to_tsvector('english',content),plainto_tsquery('english',${query})) AS lexical FROM (${projection}) p
     WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid AND (${history} OR lifecycle='current') AND (${query}='' OR strpos(lower(content),lower(${query}))>0 OR to_tsvector('english',content)@@plainto_tsquery('english',${query}))
-    ORDER BY allura.retrieval_literal_priority(content,${query}) DESC,lexical DESC,created_at DESC,id LIMIT ${limit+1}` as Row[];
+    ORDER BY allura.retrieval_literal_priority(content,${query}) DESC,lexical DESC,created_at DESC,id LIMIT ${limit+1}`;
+   const rows=await projectionStatement(save,request,deadline,signal);
    result.candidateTruncated ||= rows.length>limit;return rows.slice(0,limit).map(row=>candidate(row,'semantic',row.lexical!,'lexical_rank'));
   });
   if(query){result.storesAttempted.push('ruvector');await attempt('vector',async save=>{
@@ -50,7 +53,7 @@ export async function searchFederated(sql:SQL,identity:Identity,scope:Scope,inpu
   });}else{result.paths.push({path:'vector',state:'skipped'});}
   signal?.throwIfAborted();if(all){await attempt('events',async save=>{const rows=await save`SELECT * FROM allura.retrieval_events(${scope.groupId},${scope.workspaceId}::uuid,${query},${limit+1})` as Row[];result.candidateTruncated ||= rows.length>limit;return rows.slice(0,limit).map(row=>candidate(row,'event',0,'unscored'));});}
   const chosen=mergeCandidates(query,limit,batches,input.min_score),semanticIds=chosen.filter(row=>row.metadata.kind==='semantic').map(row=>row.id),eventIds=chosen.filter(row=>row.metadata.kind==='evidence').map(row=>row.id);
-  const current=semanticIds.length?await tx`SELECT v.id,CASE WHEN h.current_version_id=v.id THEN h.lifecycle ELSE 'superseded' END AS lifecycle FROM allura.semantic_versions v JOIN allura.semantic_heads h ON h.group_id=v.group_id AND h.workspace_id=v.workspace_id AND h.knowledge_id=v.knowledge_id WHERE v.group_id=${scope.groupId} AND v.workspace_id=${scope.workspaceId}::uuid AND v.id IN(SELECT value::uuid FROM jsonb_array_elements_text(${semanticIds}::jsonb)) AND (${history} OR(h.current_version_id=v.id AND h.lifecycle='current'))` as {id:string;lifecycle:string}[]:[];
+  const current=await visibleSemantics(tx,scope,semanticIds,history);
   const raw=eventIds.length?await tx`SELECT * FROM allura.retrieval_visible_events(${scope.groupId},${scope.workspaceId}::uuid,${eventIds}::jsonb)` as {id:string}[]:[];
   if(all&&initial.evidence){const [final]=await tx`SELECT allura.additional_action(${scope.groupId},${scope.workspaceId}::uuid,'evidence:read') AS evidence`;if(!final.evidence){throw new AuthorityError('forbidden');}}
   const semanticVisible=new Map(current.map(row=>[row.id,row.lifecycle])),rawVisible=new Set(raw.map(row=>row.id));

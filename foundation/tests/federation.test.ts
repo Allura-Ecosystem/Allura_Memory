@@ -10,6 +10,7 @@ import {searchFederated} from '../src/retrieval-federation.ts';
 import {createRetrievalGateway} from '../src/retrieval-api.ts';
 import {deleteMemory} from '../src/lifecycle.ts';
 import {appendEvent,scopedTransaction} from '../src/persistence.ts';
+import {projectionStatement} from '../src/retrieval.ts';
 import {nativeSearch} from '../src/retrieval-index.ts';
 let f:Awaited<ReturnType<typeof fixture>>,provider:Embedder,event:string,memory:string;
 beforeAll(async()=>{
@@ -63,6 +64,20 @@ test('live indexed evidence preserves cosine score and explicit unknown confiden
  }
 });
 test('federation reports real path failures without presenting raw fallback as native readiness',async()=>{
+ await scopedTransaction(f.app,f.identities.machine,f.scope,'memory:read',async tx=>{
+  const timeout=async()=>Number((await tx`SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'`)[0].setting);
+  expect(await timeout()).toBe(5000);
+  const observed=await tx.savepoint(save=>projectionStatement(save,
+   save`SELECT setting::integer AS ms FROM pg_catalog.pg_settings WHERE name='statement_timeout'`,performance.now()+750));
+  expect(observed[0].ms).toBeGreaterThan(0);expect(observed[0].ms).toBeLessThanOrEqual(750);
+  expect(await timeout()).toBe(5000);
+  await expect(tx.savepoint(save=>projectionStatement(save,save`SELECT pg_sleep(1)`,performance.now()+250))).rejects.toThrow('statement timeout');
+  expect(await timeout()).toBe(5000);
+  await tx`SELECT set_config('statement_timeout','400',true)`;
+  const stricter=await tx.savepoint(save=>projectionStatement(save,
+   save`SELECT setting::integer AS ms FROM pg_catalog.pg_settings WHERE name='statement_timeout'`,performance.now()+2000));
+  expect(stricter[0].ms).toBe(400);expect(await timeout()).toBe(400);
+ });
  const broken:Embedder={identity:EMBEDDING,embed:async()=>{throw new Error('private model failure');}};
  const partial=await searchFederated(f.app,f.identities.machine,f.scope,{query:'fresh needle',status:'all',limit:2},broken);
  expect(partial.outcome).toBe('partial');expect(partial.degraded).toBe(true);expect(partial.storesUsed).toEqual(['postgres']);expect(partial.results[0]?.id).toBe(event);expect(JSON.stringify(partial)).not.toContain('private model failure');

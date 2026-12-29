@@ -9,7 +9,7 @@ import {scopedTransaction} from './persistence.ts';
 import {DecisionError} from './decisions.ts';
 import {EMBEDDING,type Embedder,validateVector,boundedIndexWork} from './embedding.ts';
 import {validateModel} from './indexing.ts';
-import {auditRead} from './retrieval.ts';
+import {auditRead,scopedProjection,visibleSemantics,projectionStatement} from './retrieval.ts';
 // Measured local conformance policy, not confidence or general relevance.
 export const VECTOR_RETRIEVAL_POLICY=Object.freeze({version:'cosine-floor-v1',minimumSimilarity:0.5,literalMatchException:true});
 export type IndexQuery={query:string;mode:'vector'|'text'|'hybrid';limit:number;history?:boolean};
@@ -35,24 +35,27 @@ export function semanticVectorWindow(sql:SQL,vector:number[]){
 export async function rankedVectors<E extends {id:string;content:string;embedding:number[]}>(
   sql:SQL,scope:Scope,history:boolean,query:string,provider:Embedder,limit:number,events:readonly E[],signal?:AbortSignal
 ){
+  const {projection}=await scopedProjection(sql,scope);
   let pending:Promise<VectorCandidate[]>|undefined;
   try{
+    const deadline=performance.now()+2000;
     return await boundedIndexWork(async workSignal=>{
       const vector=await provider.embed(query,workSignal);
       workSignal.throwIfAborted();validateVector(vector);
-      const request=sql<VectorCandidate[]>`WITH eligible AS (
+      const request=sql<VectorCandidate[]>`WITH scoped_vectors AS MATERIALIZED (
+        SELECT group_id,workspace_id,source_id,embedding FROM allura.source_vectors
+        WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid AND source_kind='semantic'
+          AND model_id=${provider.identity.model} AND model_revision=${provider.identity.revision}
+          AND dimensions=${provider.identity.dimensions} AND index_version=${provider.identity.indexVersion}
+      ), eligible AS (
         SELECT p.id,p.knowledge_id,p.version,p.lifecycle,p.content,p.created_at,v.embedding
-        FROM allura.memory_projection p LEFT JOIN allura.source_vectors v
-          ON v.group_id=p.group_id AND v.workspace_id=p.workspace_id AND v.source_kind='semantic' AND v.source_id=p.id
-          AND v.model_id=${provider.identity.model} AND v.model_revision=${provider.identity.revision}
-          AND v.dimensions=${provider.identity.dimensions} AND v.index_version=${provider.identity.indexVersion}
-        WHERE p.group_id=${scope.groupId} AND p.workspace_id=${scope.workspaceId}::uuid AND (${history} OR p.lifecycle='current')
+        FROM (${projection}) p LEFT JOIN scoped_vectors v
+          ON v.group_id=p.group_id AND v.workspace_id=p.workspace_id AND v.source_id=p.id
+        WHERE (${history} OR p.lifecycle='current')
       ) ${semanticVectorWindow(sql,vector)}`;
-      const cancel=()=>{request.cancel();};
-      workSignal.addEventListener('abort',cancel,{once:true});
       let selected:VectorCandidate[];
-      try{pending=Promise.resolve(request);selected=await pending;}
-      finally{workSignal.removeEventListener('abort',cancel);pending=undefined;}
+      try{pending=projectionStatement(sql,request,deadline,workSignal);selected=await pending;}
+      finally{pending=undefined;}
       workSignal.throwIfAborted();
       const semantics=selected.slice(0,nativeWindow);
       // Source IDs can coincide between semantic and event
@@ -110,9 +113,10 @@ export async function searchIndex(sql:SQL,identity:Identity,scope:Scope,input:In
     signal?.throwIfAborted();const useText=input.mode!=='vector'||result.degraded;
     if(useText){
       result.attempted.push('text');
+      const {projection}=await scopedProjection(tx,scope);
       const selected=await tx<LexicalCandidate[]>`SELECT id,knowledge_id,version,lifecycle,content,
         ts_rank_cd(to_tsvector('english',content),plainto_tsquery('english',${input.query})) AS lexical
-        FROM allura.memory_projection WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid
+        FROM (${projection}) p WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid
           AND (${input.history??false} OR lifecycle='current')
         ORDER BY lexical DESC,id LIMIT ${nativeWindow+1}`;
       result.candidateTruncated ||= selected.length>nativeWindow;
@@ -131,7 +135,7 @@ export async function searchIndex(sql:SQL,identity:Identity,scope:Scope,input:In
     result.results=[...scores.entries()].sort((a,b)=>b[1].score-a[1].score||a[0].localeCompare(b[0])).slice(0,input.limit).map(([id,value])=>{
       const row=byId.get(id)!;return {id,knowledgeId:row.knowledge_id,version:row.version,lifecycle:row.lifecycle,content:row.content.slice(0,1000),contentTruncated:row.content.length>1000,score:value.score,scoreKind:value.kind};
     });
-    const stillCurrent=await tx`SELECT v.id,CASE WHEN h.current_version_id=v.id THEN h.lifecycle ELSE 'superseded' END AS lifecycle FROM allura.semantic_versions v JOIN allura.semantic_heads h ON h.group_id=v.group_id AND h.workspace_id=v.workspace_id AND h.knowledge_id=v.knowledge_id WHERE v.group_id=${scope.groupId} AND v.workspace_id=${scope.workspaceId}::uuid AND (${input.history??false} OR(h.current_version_id=v.id AND h.lifecycle='current')) AND v.id IN (SELECT value::uuid FROM jsonb_array_elements_text(${result.results.map(x=>x.id)}::jsonb))` as {id:string;lifecycle:IndexHit['lifecycle']}[];
+    const stillCurrent=await visibleSemantics(tx,scope,result.results.map(x=>x.id),input.history??false);
     const visible=new Map(stillCurrent.map(row=>[row.id,row.lifecycle]));result.results=result.results.filter(row=>visible.has(row.id)).map(row=>({...row,lifecycle:visible.get(row.id)!}));
     await auditRead(tx,scope,'search',result.results.length,input.history??false,result.degraded?'partial':'succeeded',result.degraded?'fallback':null);
     // scopedTransaction also re-resolves authority after asynchronous work.
