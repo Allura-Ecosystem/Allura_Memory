@@ -1,5 +1,9 @@
 import {expect,test} from 'bun:test';
 import {randomBytes,randomUUID} from 'node:crypto';
+import {Client} from '@modelcontextprotocol/sdk/client/index.js';
+import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
+import {type CallToolResult,type TextContent} from '@modelcontextprotocol/sdk/types.js';
+import {type DeviceOperation} from '../src/device-broker.ts';
 import {fixture} from './lifecycle-fixture.ts';
 import {platformFixture} from './device-platform-fixture.ts';
 import {createCoreGateway} from '../src/core-api.ts';
@@ -56,9 +60,23 @@ test('persistent device reconciles lost responses using actual secure store HTTP
    ALLURA_PROFILE_ID:serviceOptions.profileId,ALLURA_DEVICE_ID:String(granted.deviceId),ALLURA_DEVICE_GENERATION:'1',
    ALLURA_ALLOW_LOOPBACK:'1',ALLURA_FIXTURE_HUMAN_ORIGIN:origin};
   const cli=join(directory,'node_modules/@allura/memory-consumer/dist/consumer-cli.js');
+  const workerStore=new LinuxDeviceSecretStore(serviceOptions,platform.env,true);
+  const credentials=new Set<string>([active.token]);
+  const rememberWorker=async()=>{
+   const raw=await workerStore.read();if(!raw){return;}
+   const state=JSON.parse(raw);
+   if(state.phase==='active'){expect(typeof state.token==='string'&&state.token.length===43).toBe(true);credentials.add(state.token);}
+  };
+  const protectedOutput=(...values:string[])=>{
+   expect([...credentials].some(secret=>values.some(value=>value.includes(secret)))).toBe(false);
+  };
   const runWorker=async(once=true,extra:Record<string,string>={})=>{
+   await rememberWorker();
    const child=Bun.spawn([node,cli,'supervise-index',...(once?['--once']:[])],{cwd:directory,env:{...serviceEnv,...extra},stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:15000});
+   const [argv,environment]=await Promise.all([readFile(`/proc/${child.pid}/cmdline`),readFile(`/proc/${child.pid}/environ`)]);
    const [stdout,stderr,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+   await rememberWorker();
+   protectedOutput(stdout,stderr,argv.toString(),environment.toString());
    expect(stdout+stderr).not.toContain(active.token);
    expect(stdout+stderr).not.toContain(serviceEnv.ALLURA_DEVICE_ID);
    return {exit,result:JSON.parse(stdout||stderr)};
@@ -88,6 +106,80 @@ test('persistent device reconciles lost responses using actual secure store HTTP
   expect(requests).toBe(beforeLoss+1);
   expect(await jobs()).toContainEqual({source_id:second.event_id,state:'succeeded',attempts:1});
   expect(await jobs()).toHaveLength(2);
+  expect(credentials.size).toBe(3);
+  // An authorized operator reconciles the committed job first. A fresh worker
+  // then discovers no eligible duplicate, without resubmitting the write.
+  expect(await runWorker()).toEqual({exit:0,result:{outcome:'idle'}});
+  expect(await jobs()).toHaveLength(2);
+
+  // Run the exact packed host adapter and CLI, with a synthetic issuer behind
+  // the one-use callback. The resulting profile must also work via stdio MCP.
+  const pairedOptions={...options,profileId:randomUUID()};
+  await writeFile(join(directory,'broker.mjs'),`
+   import {runDeviceCommand} from '@allura/memory-consumer/device-broker';
+   const chunks=[];for await(const b of process.stdin)chunks.push(b);
+   const {options,request,assertion}=JSON.parse(Buffer.concat(chunks).toString());
+   let calls=0;
+   try{
+    const result=await runDeviceCommand(options,request,async scope=>{
+     if(++calls!==1||!['endpoint','groupId','workspaceId','profileId'].every(k=>scope[k]===options[k]))throw new Error();
+     return assertion;
+    });
+    console.log(JSON.stringify({calls,result}));
+   }catch(error){console.log(JSON.stringify({calls,result:{outcome:error.outcome??'unknown'}}));process.exitCode=1;}
+  `);
+  const dispatch=async(request:DeviceOperation,scope=pairedOptions)=>{
+   const assertion=f.jwt('curator');
+   const child=Bun.spawn([node,'broker.mjs'],{cwd:directory,env:platform.env,stdin:Buffer.from(JSON.stringify({options:scope,request,assertion})),stdout:'pipe',stderr:'pipe',timeout:15000});
+   const [stdout,stderr,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+   const raw=await new LinuxDeviceSecretStore(pairedOptions,platform.env,true).read();
+   if(raw){
+    const state=JSON.parse(raw);
+    for(const secret of [state.token,state.command?.token,state.command?.verifier]){if(secret){credentials.add(secret);}}
+   }
+   protectedOutput(stdout,stderr);
+   expect((stdout+stderr).includes(assertion)).toBe(false);expect(stderr).toBe('');
+   return {exit,...JSON.parse(stdout)};
+  };
+  const begin={operation:'device-begin',label:'Bounded login',actions} as const;
+  expect(await dispatch(begin,{...pairedOptions,endpoint:'https://other.invalid/mcp'})).toEqual({exit:1,calls:0,result:{outcome:'invalid'}});
+  const begun=await dispatch(begin);expect(begun.exit).toBe(0);expect(begun.calls).toBe(1);
+  expect(begun.result.outcome).toBe('pending');
+  const signed=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,'Sec-Fetch-Site':'same-origin','Cf-Access-Jwt-Assertion':f.jwt('author')},
+   body:JSON.stringify({kind:'approve',enrollmentId:begun.result.enrollmentId,expectedRevision:begun.result.revision,actions})});
+  expect(signed.status).toBe(200);
+  const paired=await dispatch({operation:'device-resume'});
+  expect(paired.exit).toBe(0);expect(paired.calls).toBe(1);expect(paired.result.outcome).toBe('issued');
+  const pin={deviceId:String(paired.result.deviceId),generation:Number(paired.result.generation)};
+  const pairedEnv={...serviceEnv,ALLURA_PROFILE_ID:pairedOptions.profileId,ALLURA_DEVICE_ID:pin.deviceId,ALLURA_DEVICE_GENERATION:String(pin.generation)};
+  const add={content:'Paired CLI receipt',idempotency_key:randomUUID()};
+  const memoryAdd=async(extra:Record<string,string>={})=>{
+   const child=Bun.spawn([node,cli,'memory_add'],{cwd:directory,env:{...pairedEnv,...extra},stdin:Buffer.from(JSON.stringify(add)),stdout:'pipe',stderr:'pipe',timeout:15000});
+   const [stdout,stderr,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+   protectedOutput(stdout,stderr);
+   return {exit,stdout};
+  };
+  expect((await memoryAdd({ALLURA_TOKEN:'invalid-mixed-mode'})).exit).toBe(1);
+  const created=await memoryAdd();expect(created.exit).toBe(0);expect(await memoryAdd()).toEqual(created);
+  const receipt=JSON.parse(created.stdout);expect(receipt.promotion).toBe('not_requested');
+  const bridge=new StdioClientTransport({command:node,args:[join(directory,'node_modules/@allura/memory-consumer/dist/consumer-mcp.js')],env:pairedEnv,stderr:'pipe'});
+  const stdio=new Client({name:'pinned-profile',version:'1'});let errors='';
+  bridge.stderr?.on('data',chunk=>{errors+=String(chunk);});
+  try{
+   await stdio.connect(bridge,{timeout:10000});expect((await stdio.listTools()).tools).toHaveLength(5);
+   const read=await stdio.callTool({name:'memory_get',arguments:{kind:'receipt',id:receipt.receipt_id}}) as CallToolResult;
+   expect(JSON.parse((read.content[0] as TextContent).text)).toEqual(receipt);
+   const rotated=await dispatch({operation:'device-rotate',pin});
+   expect(rotated.exit).toBe(0);expect(rotated.result.generation).toBe(2);
+   const denied=await stdio.callTool({name:'memory_get',arguments:{kind:'receipt',id:receipt.receipt_id}}) as CallToolResult;
+   expect(denied.isError).toBe(true);protectedOutput(errors,JSON.stringify(denied));
+  }finally{await stdio.close();}
+  expect((await memoryAdd()).exit).toBe(1);
+  expect(await memoryAdd({ALLURA_DEVICE_GENERATION:'2'})).toEqual(created);
+  expect((await dispatch({operation:'device-revoke',pin})).result.outcome).toBe('unauthenticated');
+  const revoked=await dispatch({operation:'device-revoke',pin:{...pin,generation:2}});
+  expect(revoked.exit).toBe(0);expect(revoked.result.outcome).toBe('revoked');
+  expect((await memoryAdd({ALLURA_DEVICE_GENERATION:'2'})).exit).toBe(1);
   expect((await service.revoke(f.jwt('curator'))).outcome).toBe('revoked');
   expect(await runWorker(false)).toEqual({exit:1,result:{outcome:'unauthenticated'}});
   let ready!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>{ready=r;}),wait=new Promise<void>(r=>{release=r;});pause={ready,wait};drop=true;

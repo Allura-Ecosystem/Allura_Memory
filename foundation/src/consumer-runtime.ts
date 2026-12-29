@@ -1,4 +1,4 @@
-import {ConsumerError,type ConsumerOptions} from './consumer-client.js';
+import {AlluraClient,ConsumerError,type ConsumerOptions} from './consumer-client.js';
 import {PersistentDevice,type DevicePin} from './device-client.js';
 
 export function profileDevice():PersistentDevice{
@@ -24,7 +24,15 @@ export function profilePin():DevicePin{
  return Object.freeze({deviceId,generation:Number(value)});
 }
 
-export function consumerEnvironment():ConsumerOptions{
+export function consumerConnection():()=>Promise<AlluraClient>{
+ if(['ALLURA_PROFILE_ID','ALLURA_DEVICE_ID','ALLURA_DEVICE_GENERATION','ALLURA_FIXTURE_HUMAN_ORIGIN'].some(key=>process.env[key]!==undefined)){
+  const pin=profilePin(),device=profileDevice();
+  return ()=>device.connect(pin);
+ }
+ const client=new AlluraClient(consumerEnvironment());
+ return async()=>{try{await client.connect();return client;}catch(error){await client.close();throw error;}};
+}
+function consumerEnvironment():ConsumerOptions{
  const {ALLURA_ENDPOINT:endpoint,ALLURA_GROUP_ID:groupId,ALLURA_WORKSPACE_ID:workspaceId,ALLURA_TOKEN:token,ALLURA_ALLOW_LOOPBACK:loopback}=process.env;
  if(!endpoint||!groupId||!workspaceId||!token||(loopback!==undefined&&loopback!=='1')){throw new ConsumerError('invalid');}
  return {endpoint,groupId,workspaceId,token:async()=>token,allowLoopback:loopback==='1'};

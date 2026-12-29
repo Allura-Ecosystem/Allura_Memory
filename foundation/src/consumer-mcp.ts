@@ -3,12 +3,12 @@ import {Transform} from 'node:stream';
 import {Server} from '@modelcontextprotocol/sdk/server/index.js';
 import {StdioServerTransport} from '@modelcontextprotocol/sdk/server/stdio.js';
 import {CallToolRequestSchema,ListToolsRequestSchema} from '@modelcontextprotocol/sdk/types.js';
-import {AlluraClient,ConsumerError,DISCLOSURE,CONSUMER_VERSION} from './consumer-client.js';
+import {ConsumerError,DISCLOSURE,CONSUMER_VERSION} from './consumer-client.js';
 import {MEMORY_TOOLS,type MemoryTool} from './consumer-contract.js';
-import {consumerEnvironment} from './consumer-runtime.js';
+import {consumerConnection} from './consumer-runtime.js';
 async function main(){
  if(process.argv.length!==2){throw new ConsumerError('invalid');}
- const client=new AlluraClient(consumerEnvironment());process.stderr.write(DISCLOSURE+'\n');await client.connect();
+ const connect=consumerConnection();process.stderr.write(DISCLOSURE+'\n');const client=await connect();
  const server=new Server({name:'allura-stdio-bridge',version:CONSUMER_VERSION},{capabilities:{tools:{}},instructions:DISCLOSURE});let active=0,bytes=0;
  server.setRequestHandler(ListToolsRequestSchema,async()=>({tools:MEMORY_TOOLS}));
  server.setRequestHandler(CallToolRequestSchema,async(request,extra)=>{

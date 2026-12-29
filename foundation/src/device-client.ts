@@ -5,7 +5,7 @@ import {AlluraClient,ConsumerError} from './consumer-client.js';
 export type DeviceOptions=DeviceStoreScope&Readonly<{humanOrigin?:string;allowLoopback?:boolean}>;
 export type DevicePin=Readonly<{deviceId:string;generation:number}>;
 export type LocalIndexOutcome='succeeded'|'idle'|'local_model_unavailable'|'failed'|'retry_wait'|'processing'|'not_found'|'stopped';
-type Pending={v:1;phase:'pending';command:DeviceCommand;verifier?:string;token?:string};
+type Pending={v:1;phase:'pending';command:DeviceCommand;generation?:number;verifier?:string;token?:string};
 type Active={v:1;phase:'active';deviceId:string;generation:number;token:string;expiresAt:string};
 type State=Pending|Active;
 const id=(value:unknown):value is string=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -45,8 +45,15 @@ export class PersistentDevice{
    return await readReply(response);
   }catch(error){throw error instanceof ConsumerError?error:new ConsumerError('unknown');}finally{clearTimeout(timer);}
  }
- async #resume(human:string):Promise<Record<string,unknown>>{
-  const state=await this.#load();if(!state||state.phase!=='pending'){throw new ConsumerError('conflict');}const command=state.command,result=await this.#post(command,human);
+ async #resume(human:string,pin?:DevicePin|null):Promise<Record<string,unknown>>{
+  const state=await this.#load();if(!state||state.phase!=='pending'){throw new ConsumerError('conflict');}const command=state.command;
+  if(pin!==undefined){
+   if(command.kind==='rotate'||command.kind==='revoke'){
+    const generation=command.kind==='rotate'?command.expectedGeneration:state.generation;
+    if(!pin||pin.deviceId!==command.deviceId||pin.generation!==generation){throw new ConsumerError('unauthenticated');}
+   }else if(pin!==null){throw new ConsumerError('conflict');}
+  }
+  const result=await this.#post(command,human);
   if(command.kind==='begin'){
    if(result.outcome!=='pending'||!id(result.enrollmentId)||result.revision!==1){throw new ConsumerError('unknown');}
    await this.#save({v:1,phase:'pending',command:parseDeviceCommand({kind:'complete',enrollmentId:result.enrollmentId,verifier:state.verifier,token:state.token})});return {outcome:'pending',enrollmentId:result.enrollmentId,revision:1};
@@ -60,9 +67,23 @@ export class PersistentDevice{
  async begin(label:string,actions:readonly DeviceAction[],human:string):Promise<Record<string,unknown>>{
   return this.#store.exclusive(async()=>{if(await this.#load()){throw new ConsumerError('conflict');}const verifier=randomBytes(32).toString('base64url'),token=randomBytes(32).toString('base64url');let command:DeviceCommand;try{command=parseDeviceCommand({kind:'begin',label,actions,challenge:deviceChallenge(verifier),operationKey:randomUUID()});}catch{throw new ConsumerError('invalid');}await this.#save({v:1,phase:'pending',command,verifier,token});return this.#resume(human);});
  }
- async resume(human:string):Promise<Record<string,unknown>>{return this.#store.exclusive(()=>this.#resume(human));}
- async rotate(human:string):Promise<Record<string,unknown>>{return this.#store.exclusive(async()=>{const state=await this.#load();if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}await this.#save({v:1,phase:'pending',command:{kind:'rotate',deviceId:state.deviceId,expectedGeneration:state.generation,token:randomBytes(32).toString('base64url'),operationKey:randomUUID()}});return this.#resume(human);});}
- async revoke(human:string):Promise<Record<string,unknown>>{return this.#store.exclusive(async()=>{const state=await this.#load();if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}await this.#save({v:1,phase:'pending',command:{kind:'revoke',deviceId:state.deviceId,operationKey:randomUUID()}});return this.#resume(human);});}
+ async resume(human:string,pin?:DevicePin|null):Promise<Record<string,unknown>>{return this.#store.exclusive(()=>this.#resume(human,pin));}
+ async rotate(human:string,pin?:DevicePin):Promise<Record<string,unknown>>{
+  return this.#store.exclusive(async()=>{
+   const state=await this.#load();if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}
+   if(pin!==undefined&&(pin.deviceId!==state.deviceId||pin.generation!==state.generation)){throw new ConsumerError('unauthenticated');}
+   await this.#save({v:1,phase:'pending',command:{kind:'rotate',deviceId:state.deviceId,expectedGeneration:state.generation,token:randomBytes(32).toString('base64url'),operationKey:randomUUID()}});
+   return this.#resume(human,pin);
+  });
+ }
+ async revoke(human:string,pin?:DevicePin):Promise<Record<string,unknown>>{
+  return this.#store.exclusive(async()=>{
+   const state=await this.#load();if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}
+   if(pin!==undefined&&(pin.deviceId!==state.deviceId||pin.generation!==state.generation)){throw new ConsumerError('unauthenticated');}
+   await this.#save({v:1,phase:'pending',generation:state.generation,command:{kind:'revoke',deviceId:state.deviceId,operationKey:randomUUID()}});
+   return this.#resume(human,pin);
+  });
+ }
  async #active(pin?:DevicePin):Promise<Active>{
   const state=await this.#load();
   if(!state||state.phase!=='active'||Date.parse(state.expiresAt)<=Date.now()||
@@ -93,10 +114,11 @@ export class PersistentDevice{
    return job.state as LocalIndexOutcome;
   }catch(error){throw error instanceof ConsumerError?error:new ConsumerError('unknown');}finally{clearTimeout(timer);}
  }
- async connect():Promise<AlluraClient>{
+ async connect(pin?:DevicePin):Promise<AlluraClient>{
+  const expected=pin===undefined?undefined:Object.freeze({...pin});
   // Secret Service item replacement is atomic. Reads do not compete with each
   // other for the mutation lock; the server always rejects stale generations.
-  const client=new AlluraClient({...this.#options,terminalDenial:true,token:async()=>(await this.#active()).token});
+  const client=new AlluraClient({...this.#options,terminalDenial:true,token:async()=>(await this.#active(expected)).token});
   try{await client.connect();return client;}catch(error){await client.close();throw error instanceof ConsumerError?error:new ConsumerError('unknown');}
  }
 }

@@ -44,7 +44,7 @@ Import `PersistentDevice` from `@allura/memory-consumer/device`. This is a Node/
 Construct with `{endpoint,groupId,workspaceId,profileId}`. The endpoint is a canonical HTTPS URL ending `/mcp`; profileId is an explicit stable local UUID, not a server role. Endpoint/tenant/workspace/profile form distinct secure-store namespaces. Keep different human accounts in different local profiles. Local fixtures alone may opt into `allowLoopback:true` for127.0.0.1/[::1] and a separately configured HTTPS `humanOrigin`; production humanOrigin must match the endpoint origin. Never use a device token as a human assertion.
 
 1. `await device.begin(label,['memory:read','memory:capture'],humanAssertion)` persists random verifier/token and the operation key securely BEFORE requesting enrollment. Returns only public enrollment metadata. Acquire the current signed Cloudflare human session through the authorized host login flow; this package does not acquire/store it or modify grants.
-2. A currently authorized human workspace administrator approves that exact enrollment through POST `/api/devices/command`, kind approve, enrollmentId, expectedRevision1 and the explicit requested action subset. The browser settings surface is separate work. Enrollment approval does not authorize semantic promotion.
+2. A currently authorized human workspace administrator approves that exact enrollment through POST `/api/devices/command`, kind approve, enrollmentId, expectedRevision1 and the explicit requested action subset. An administrator can approve that enrollment in the dashboard under Devices & agents. Enrollment approval does not authorize semantic promotion.
 3. `await device.resume(humanAssertion)` completes the approved proof exchange and stores active metadata/token. Resume also reconciles any pending begin/rotate/revoke using the identical pre-stored request after unknown outcomes; never generate a replacement request/key blindly. There is no automatic retry loop.
 4. `const client=await device.connect()` returns the existing governed AlluraClient; use add/search/get/list, then close(). A new process with the same local profile reads the actual secure store. Current401/403 or authorization-denied tool results terminate this session; restoration requires a new explicit connect, not a retry inside the denied session. Every request obtains current stored state and the server rechecks authority. Pending rotation cannot use the old cached token.
 5. `await device.rotate(humanAssertion)` pre-stores a replacement, then atomically rotates server authority. `await device.revoke(humanAssertion)` first stops local use, then revokes remotely and removes the local record only after a matching receipt. Unknown results retain pending state. `secure_store_busy` means another local mutation owns this exact profile; do not clear its record or launch an automatic retry.
@@ -52,6 +52,27 @@ Construct with `{endpoint,groupId,workspaceId,profileId}`. The endpoint is a can
 Expired/abandoned enrollment needs a new explicit profile/enrollment and current human authentication; it is not refreshed through a device bearer. Ask an authorized administrator to revoke any abandoned outstanding device first. There is deliberately no automatic credential-reset or local-forget operation that could be mistaken for remote revocation. The kernel mutation lock survives arbitrary callback duration and releases on process death; its owner-only zero-content file is coordination metadata, not a credential. Concurrent MCP reads remain lock-free against atomic Secret Service item replacement; server generation checks reject a racing obsolete token.
 
 Credentials/proofs travel through bounded child stdin or HTTPS bodies, never argv, URLs, result JSON or local plaintext files. Human assertions stay ephemeral. OS-user compromise or an unlocked keyring accessible to another process of the same OS user is outside this storage boundary; profile namespaces are not OS-user isolation. Test witnesses include encrypted keyring bytes, separate installed Node processes, lost responses after actual server commits, real foreign-scope/current-authority denials and client-process death. Local platform evidence is not a deployed or real-human onboarding witness.
+
+## Pair from a trusted Linux login host
+
+The private export `@allura/memory-consumer/device-broker` runs on Node 24.19.0. It requires the Linux session and Secret Service above, a mounted `/proc`, a verified HTTPS endpoint and an operator-controlled login adapter for the configured issuer and audience. Only the host obtains the fresh signed assertion after sign-in. This package neither signs users in nor issues assertions. Never copy browser cookies or sign-in proofs into a shell, environment, config, file, chat or dashboard form.
+
+Configure a dedicated profile UUID and the exact endpoint, tenant and workspace approved for that account. The trusted host calls `runDeviceCommand` with a callback that validates the supplied scope against that configuration and returns a fresh, short-lived Cloudflare Access assertion for that origin. Never obtain this scope from an untrusted message or page. The broker starts only the installed sibling CLI with an isolated environment. It passes the one assertion on inherited anonymous descriptor 3, sends only public request fields on stdin and returns only enrollment or device metadata. The server validates the human signature, audience, issuer, expiry, current grants and same-origin request.
+
+```js
+import {runDeviceCommand} from '@allura/memory-consumer/device-broker'
+
+// Both approvedProfile and obtainFreshAssertion belong to the trusted host.
+const pending = await runDeviceCommand(approvedProfile, {
+  operation: 'device-begin', label: 'Private capture agent',
+  actions: ['memory:read', 'memory:capture']
+}, obtainFreshAssertion)
+```
+
+1. Show the enrollment ID and revision to the designated administrator for independent review. The administrator verifies the exact scope and action subset in Devices & agents. The broker has no approval operation.
+2. After approval, call `runDeviceCommand(approvedProfile, {operation:'device-resume'}, obtainFreshAssertion)`. Record the returned nonsecret device ID, generation and expiry. Do not copy the keyring entry.
+3. Launch `allura-memory` or `allura-memory-mcp` with the six profile settings listed below. Both pin the device and generation and re-read the same keyring slot on each request. They share the original five MCP tools. A legacy token-only client must omit all profile settings. Mixed configuration fails closed.
+4. Stop dependent clients before `device-rotate` or `device-revoke`. Include `pin: {deviceId, generation}` in that operation. After rotation verify the new generation before restarting. Following an unknown mutation, reconcile through `device-resume` with the original pin for rotation or revocation. Enrollment reconciliation omits the pin. A pending request retains its original proof and operation key. Never begin a replacement to retry an uncertain operation.
 
 ## Opt-in local index supervisor
 
@@ -62,6 +83,10 @@ Run the private packed `allura-memory supervise-index --once` with an isolated e
 Remove `--once` to keep running in the foreground under an operator-managed process supervisor. Disable automatic restart. The process sends one request at a time to the device-only supervised drain route. It reports outcome changes without identifiers. `succeeded` allows a new discovery. `idle` means no work was eligible in this scope at that instant. After idle or a confirmed preclaim `local_model_unavailable` response, the loop waits 1 second, doubling up to 30 seconds. In single-step mode, model unavailability exits unsuccessfully. SIGINT or SIGTERM stops further discovery while awaiting any dispatched request.
 
 Other failures stop the worker with a nonzero exit, including a denied device, locked keyring, ambiguous response or unsuccessful job state. Preserve the outcome and investigate with an authorized operator before restarting. An uncertain result can follow a committed job. Check its receipt and index state independently. The worker never resets a job, resends a selected source or approves knowledge.
+
+### Recover after an interruption
+
+If configuration or keyring validation fails before dispatch, verify the exact profile, current device generation and unlocked store before starting another single step. A network interruption can occur after the server committed work. Keep automatic restarts disabled. For any uncertain dispatch, have the authorized operator correlate the affected capture receipt or semantic version with scoped job state, attempts and retrieval evidence. Recheck the current device and grants. A live lease must finish or expire through normal server rules. Escalate terminal failure or an unresolved outcome for review. Never clear a lease or change a failed row. After reconciling, start one new discovery with `--once` and check its result before resuming supervision. An idle result alone cannot prove the earlier outcome.
 
 ## General error and migration contract
 
