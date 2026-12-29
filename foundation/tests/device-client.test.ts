@@ -13,8 +13,18 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 test('persistent device reconciles lost responses using actual secure store HTTP and MCP',async()=>{
  const f=await fixture(`allura-client-${randomUUID()}`),platform=await platformFixture(),origin='https://devices.invalid';
- const gateway=createCoreGateway(f.app,f.humanConfig,origin,randomBytes(32),await loadLocalEmbedder());let drop=false,pause:{ready:()=>void;wait:Promise<void>}|undefined;
- const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:async request=>{const result=await gateway(request);if(pause&&request.url.includes('/api/devices/command')&&result.status===200){const gate=pause;pause=undefined;gate.ready();await gate.wait;}if(drop&&request.url.includes('/api/devices/command')&&result.status===200){drop=false;return new Response('',{status:504});}return result;}});
+ const local=await loadLocalEmbedder();
+ let probe:(()=>Promise<void>)|undefined,dropJob=false,requests=0;
+ const gateway=createCoreGateway(f.app,f.humanConfig,origin,randomBytes(32),{identity:local.identity,embed:async(text,signal)=>{
+  if(probe&&text==='Allura local indexing readiness probe'){const work=probe;probe=undefined;await work();}
+  return local.embed(text,signal);
+ }});
+ let drop=false,pause:{ready:()=>void;wait:Promise<void>}|undefined;
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:async request=>{const result=await gateway(request);
+  if(request.url.includes('/api/agent/index/supervised-drain')){
+   requests++;if(dropJob&&result.status===200){dropJob=false;return new Response('',{status:504});}
+  }
+  if(pause&&request.url.includes('/api/devices/command')&&result.status===200){const gate=pause;pause=undefined;gate.ready();await gate.wait;}if(drop&&request.url.includes('/api/devices/command')&&result.status===200){drop=false;return new Response('',{status:504});}return result;}});
  const options={endpoint:`http://127.0.0.1:${server.port}/mcp`,...f.scope,profileId:randomUUID(),humanOrigin:origin,allowLoopback:true},device=new PersistentDevice(options,platform.env);
  try{
   drop=true;await expect(device.begin('Real platform',['memory:read','memory:capture'],f.jwt('curator'))).rejects.toThrow('unknown');
@@ -33,6 +43,53 @@ test('persistent device reconciles lost responses using actual secure store HTTP
   await expect(new PersistentDevice({...options,workspaceId:f.foreignWorkspace},platform.env).connect()).rejects.toThrow('unauthenticated');
   const foreign=new AlluraClient({...options,workspaceId:f.foreignWorkspace,token:async()=>active.token});try{await expect(foreign.connect()).rejects.toThrow();}finally{await foreign.close();}
   const client=await device.connect();try{expect((await client.add({content:'Persistent platform evidence only',idempotency_key:randomUUID()})).promotion).toBe('not_requested');}finally{await client.close();}
+  // Use a distinct paired device for the supervised process. Existing events
+  // belong to another actor and must never become a claim for this device.
+  const serviceOptions={...options,profileId:randomUUID()},service=new PersistentDevice(serviceOptions,platform.env);
+  const actions=['memory:read','proposal:write','memory:capture'] as const;
+  const enrollment=await service.begin('Local worker',actions,f.jwt('curator'));
+  const permit=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,'Sec-Fetch-Site':'same-origin','Cf-Access-Jwt-Assertion':f.jwt('author')},
+   body:JSON.stringify({kind:'approve',enrollmentId:enrollment.enrollmentId,expectedRevision:1,actions})});
+  expect(permit.status).toBe(200);
+  const granted=await service.resume(f.jwt('curator'));expect(granted.outcome).toBe('issued');
+  const serviceEnv={...platform.env,ALLURA_ENDPOINT:options.endpoint,ALLURA_GROUP_ID:f.scope.groupId,ALLURA_WORKSPACE_ID:f.scope.workspaceId,
+   ALLURA_PROFILE_ID:serviceOptions.profileId,ALLURA_DEVICE_ID:String(granted.deviceId),ALLURA_DEVICE_GENERATION:'1',
+   ALLURA_ALLOW_LOOPBACK:'1',ALLURA_FIXTURE_HUMAN_ORIGIN:origin};
+  const cli=join(directory,'node_modules/@allura/memory-consumer/dist/consumer-cli.js');
+  const runWorker=async(once=true,extra:Record<string,string>={})=>{
+   const child=Bun.spawn([node,cli,'supervise-index',...(once?['--once']:[])],{cwd:directory,env:{...serviceEnv,...extra},stdin:'ignore',stdout:'pipe',stderr:'pipe',timeout:15000});
+   const [stdout,stderr,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
+   expect(stdout+stderr).not.toContain(active.token);
+   expect(stdout+stderr).not.toContain(serviceEnv.ALLURA_DEVICE_ID);
+   return {exit,result:JSON.parse(stdout||stderr)};
+  };
+  const jobs=async()=>Array.from(await f.owner`SELECT source_id,state,attempts FROM allura.index_jobs WHERE group_id=${f.scope.groupId} AND workspace_id=${f.scope.workspaceId}::uuid ORDER BY source_id`);
+  expect(await runWorker(true,{ALLURA_TOKEN:'invalid-mixed-mode'})).toEqual({exit:1,result:{outcome:'invalid'}});
+  expect(await runWorker(true,{ALLURA_DEVICE_GENERATION:'2'})).toEqual({exit:1,result:{outcome:'unauthenticated'}});
+  expect(await runWorker(true,{ALLURA_DEVICE_ID:randomUUID()})).toEqual({exit:1,result:{outcome:'unauthenticated'}});
+  expect(requests).toBe(0);
+  expect(await runWorker()).toEqual({exit:0,result:{outcome:'idle'}});
+  const writer=await service.connect();
+  const first=await writer.add({content:'Scoped local worker capture',idempotency_key:randomUUID()});await writer.close();
+  probe=async()=>{throw new Error('synthetic_model_unavailable');};
+  expect(await runWorker()).toEqual({exit:1,result:{outcome:'local_model_unavailable'}});
+  expect(await jobs()).toHaveLength(0);
+  probe=async()=>{expect((await service.rotate(f.jwt('curator'))).generation).toBe(2);};
+  expect(await runWorker(false)).toEqual({exit:1,result:{outcome:'forbidden'}});
+  expect(await jobs()).toHaveLength(0);
+  expect(await runWorker()).toEqual({exit:1,result:{outcome:'unauthenticated'}});
+  serviceEnv.ALLURA_DEVICE_GENERATION='2';
+  expect(await runWorker()).toEqual({exit:0,result:{outcome:'succeeded'}});
+  expect(await jobs()).toEqual([{source_id:first.event_id,state:'succeeded',attempts:1}]);
+  const nextWriter=await service.connect();
+  const second=await nextWriter.add({content:'Second worker capture',idempotency_key:randomUUID()});await nextWriter.close();
+  const beforeLoss=requests;dropJob=true;
+  expect(await runWorker(false)).toEqual({exit:1,result:{outcome:'unknown'}});
+  expect(requests).toBe(beforeLoss+1);
+  expect(await jobs()).toContainEqual({source_id:second.event_id,state:'succeeded',attempts:1});
+  expect(await jobs()).toHaveLength(2);
+  expect((await service.revoke(f.jwt('curator'))).outcome).toBe('revoked');
+  expect(await runWorker(false)).toEqual({exit:1,result:{outcome:'unauthenticated'}});
   let ready!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>{ready=r;}),wait=new Promise<void>(r=>{release=r;});pause={ready,wait};drop=true;
   const rotating=device.rotate(f.jwt('curator')).then(()=>false,(error:unknown)=>error instanceof Error&&error.message==='unknown');try{await Promise.race([entered,Bun.sleep(5000).then(()=>{throw new Error('mutation_not_reached');})]);await expect(new PersistentDevice(options,platform.env).rotate(f.jwt('curator'))).rejects.toThrow('secure_store_busy');}finally{release();expect(await rotating).toBe(true);}
   await expect(device.connect()).rejects.toThrow('unauthenticated');expect((await new PersistentDevice(options,platform.env).resume(f.jwt('curator'))).generation).toBe(2);

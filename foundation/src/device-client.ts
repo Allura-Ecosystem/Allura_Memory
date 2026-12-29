@@ -3,12 +3,25 @@ import {LinuxDeviceSecretStore,type DeviceStoreScope} from './device-secret-stor
 import {deviceChallenge,parseDeviceCommand,type DeviceAction,type DeviceCommand} from './device-contract.js';
 import {AlluraClient,ConsumerError} from './consumer-client.js';
 export type DeviceOptions=DeviceStoreScope&Readonly<{humanOrigin?:string;allowLoopback?:boolean}>;
+export type DevicePin=Readonly<{deviceId:string;generation:number}>;
+export type LocalIndexOutcome='succeeded'|'idle'|'local_model_unavailable'|'failed'|'retry_wait'|'processing'|'not_found'|'stopped';
 type Pending={v:1;phase:'pending';command:DeviceCommand;verifier?:string;token?:string};
 type Active={v:1;phase:'active';deviceId:string;generation:number;token:string;expiresAt:string};
 type State=Pending|Active;
 const id=(value:unknown):value is string=>typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
 const secret=(value:unknown):value is string=>typeof value==='string'&&/^[A-Za-z0-9_-]{43}$/.test(value)&&Buffer.from(value,'base64url').toString('base64url')===value;
 const version=(value:unknown):value is number=>typeof value==='number'&&Number.isSafeInteger(value)&&value>0;
+async function readReply(response:Response,strict=false):Promise<Record<string,unknown>>{
+ if(response.status!==200){void response.body?.cancel();throw new ConsumerError(response.status===401?'unauthenticated':response.status===403?'forbidden':response.status===409?'conflict':response.status===404?'not_found':response.status===400?'invalid':'unknown');}
+ if(strict&&response.headers.get('content-type')?.split(';')[0]?.toLowerCase()!=='application/json'){void response.body?.cancel();throw new ConsumerError('unknown');}
+ const reader=response.body?.getReader();if(!reader){throw new ConsumerError('unknown');}const chunks:Uint8Array[]=[];let size=0;
+ try{while(true){const part=await reader.read();if(part.done){break;}size+=part.value.byteLength;if(size>16384){await reader.cancel();throw new ConsumerError('unknown');}chunks.push(part.value);}}finally{reader.releaseLock();}
+ const text=new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks)),data:unknown=JSON.parse(text);
+ // Accept only the exact server serialization for a supervised operation.
+ // In particular a duplicate field cannot disguise an uncertain outcome.
+ if(!data||typeof data!=='object'||Array.isArray(data)||(strict&&JSON.stringify(data)!==text)){throw new ConsumerError('unknown');}
+ return data as Record<string,unknown>;
+}
 export class PersistentDevice{
  readonly #store:LinuxDeviceSecretStore;readonly #options:DeviceOptions;readonly #url:URL;readonly #origin:string;
  constructor(options:DeviceOptions,environment:NodeJS.ProcessEnv=process.env){
@@ -29,10 +42,7 @@ export class PersistentDevice{
   const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),6000);
   try{
    const response=await fetch(this.#url,{method:'POST',redirect:'error',signal:controller.signal,headers:{'Content-Type':'application/json',Origin:this.#origin,'Sec-Fetch-Site':'same-origin','Cf-Access-Jwt-Assertion':humanAssertion},body:JSON.stringify(command)});
-   if(response.status!==200){void response.body?.cancel();throw new ConsumerError(response.status===401?'unauthenticated':response.status===403?'forbidden':response.status===409?'conflict':response.status===404?'not_found':response.status===400?'invalid':'unknown');}
-   const reader=response.body?.getReader();if(!reader){throw new ConsumerError('unknown');}const chunks:Uint8Array[]=[];let size=0;
-   try{while(true){const part=await reader.read();if(part.done){break;}size+=part.value.byteLength;if(size>16384){await reader.cancel();throw new ConsumerError('unknown');}chunks.push(part.value);}}finally{reader.releaseLock();}
-   const data:unknown=JSON.parse(Buffer.concat(chunks).toString('utf8'));if(!data||typeof data!=='object'||Array.isArray(data)){throw new ConsumerError('unknown');}return data as Record<string,unknown>;
+   return await readReply(response);
   }catch(error){throw error instanceof ConsumerError?error:new ConsumerError('unknown');}finally{clearTimeout(timer);}
  }
  async #resume(human:string):Promise<Record<string,unknown>>{
@@ -53,10 +63,40 @@ export class PersistentDevice{
  async resume(human:string):Promise<Record<string,unknown>>{return this.#store.exclusive(()=>this.#resume(human));}
  async rotate(human:string):Promise<Record<string,unknown>>{return this.#store.exclusive(async()=>{const state=await this.#load();if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}await this.#save({v:1,phase:'pending',command:{kind:'rotate',deviceId:state.deviceId,expectedGeneration:state.generation,token:randomBytes(32).toString('base64url'),operationKey:randomUUID()}});return this.#resume(human);});}
  async revoke(human:string):Promise<Record<string,unknown>>{return this.#store.exclusive(async()=>{const state=await this.#load();if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}await this.#save({v:1,phase:'pending',command:{kind:'revoke',deviceId:state.deviceId,operationKey:randomUUID()}});return this.#resume(human);});}
+ async #active(pin?:DevicePin):Promise<Active>{
+  const state=await this.#load();
+  if(!state||state.phase!=='active'||Date.parse(state.expiresAt)<=Date.now()||
+     pin!==undefined&&(state.deviceId!==pin.deviceId||state.generation!==pin.generation)){
+   throw new ConsumerError('unauthenticated');
+  }
+  return state;
+ }
+ // No human assertion, MCP tool or caller-supplied source selector. Reopen the
+ // pinned Secret Service slot on every iteration. After dispatch always await
+ // the response, even when the process receives a graceful stop request.
+ async drainLocalJob(pin:DevicePin,stop?:AbortSignal):Promise<LocalIndexOutcome>{
+  if(!pin||!id(pin.deviceId)||!version(pin.generation)){throw new ConsumerError('invalid');}
+  const state=await this.#active(pin);
+  if(stop?.aborted){return 'stopped';}
+  const url=new URL(this.#url);url.pathname='/api/agent/index/supervised-drain';
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),6000);
+  try{
+   const response=await fetch(url,{method:'POST',redirect:'error',credentials:'omit',signal:controller.signal,
+    headers:{'Content-Type':'application/json',Authorization:'Bearer '+state.token,'X-Allura-Device-Id':state.deviceId},body:'{}'});
+   const data=await readReply(response,true);
+   if(Object.keys(data).length===2&&data.outcome==='local_model_unavailable'&&data.claimed===false){return 'local_model_unavailable';}
+   if(Object.keys(data).length!==1||!Array.isArray(data.jobs)||data.jobs.length>1){throw new ConsumerError('unknown');}
+   if(data.jobs.length===0){return 'idle';}
+   const job=data.jobs[0];
+   if(!job||typeof job!=='object'||Object.keys(job).length!==3||!id(job.id)||!['event','semantic'].includes(job.kind)||
+      !['succeeded','failed','retry_wait','processing','not_found'].includes(job.state)){throw new ConsumerError('unknown');}
+   return job.state as LocalIndexOutcome;
+  }catch(error){throw error instanceof ConsumerError?error:new ConsumerError('unknown');}finally{clearTimeout(timer);}
+ }
  async connect():Promise<AlluraClient>{
   // Secret Service item replacement is atomic. Reads do not compete with each
   // other for the mutation lock; the server always rejects stale generations.
-  const client=new AlluraClient({...this.#options,terminalDenial:true,token:async()=>{const state=await this.#load();if(!state||state.phase!=='active'||Date.parse(state.expiresAt)<=Date.now()){throw new ConsumerError('unauthenticated');}return state.token;}});
+  const client=new AlluraClient({...this.#options,terminalDenial:true,token:async()=>(await this.#active()).token});
   try{await client.connect();return client;}catch(error){await client.close();throw error instanceof ConsumerError?error:new ConsumerError('unknown');}
  }
 }
