@@ -207,6 +207,28 @@ test('real browser reviews signed scoped evidence and preserves stale denial and
    await page.evaluate("document.dispatchEvent(new Event('visibilitychange'))");
    await expect(page.getByLabel('Workspace status')).toContainText('Workspace closed');
    expect(replay).toEqual([]);expect(errors).toEqual([]);
+
+   // Keep this page visible while the shared HttpOnly login disappears. A
+   // successful check must not reload content or erase an in-progress query.
+   await page.getByLabel('Tenant namespace').fill(data.scope.groupId);
+   await workspace.fill(data.scope.workspaceId);await open.click();
+   await expect(page.getByText('Handbook onboarding rule',{exact:true})).toBeVisible();
+   await search.fill('Private visible-window draft');replay.length=0;
+   const checkFocus=async()=>{
+    const checked=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/dashboard/context');
+    await page.evaluate("window.dispatchEvent(new Event('focus'))");
+    return (await checked).status();
+   };
+   expect(await checkFocus()).toBe(200);
+   await expect(search).toHaveValue('Private visible-window draft');
+   await context.clearCookies();
+   expect(await page.evaluate('document.visibilityState')).toBe('visible');
+   expect(await checkFocus()).toBe(401);
+   await expect(page.getByLabel('Workspace status')).toContainText('Workspace closed');
+   await expect(workspace).toHaveValue('');await expect(page.getByLabel('Tenant namespace')).toHaveValue('');
+   await expect(search).toHaveCount(0);
+   await expect(page.getByText('Handbook onboarding rule',{exact:true})).toHaveCount(0);
+   expect(replay).toEqual([]);expect(errors).toEqual([]);
   });expect(checks).toBeGreaterThanOrEqual(23);
  }finally{await b.close();}
 },90000);

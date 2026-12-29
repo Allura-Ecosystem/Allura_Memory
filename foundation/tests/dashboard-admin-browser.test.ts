@@ -60,6 +60,18 @@ test('browser access requests need independent current admin and never imply a c
    await expect(page.getByLabel('Request or invitation UUID',{exact:true})).toHaveValue(request);
    await execute();await expect(page.getByLabel('Access outcome',{exact:true})).toContainText('pending');
    await expect(page.getByText(request,{exact:true})).toBeVisible();
+
+   // A member can have a private pending outcome without a content grant.
+   await context.clearCookies();
+   const memberCheck=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/access/identity');
+   await page.evaluate("window.dispatchEvent(new Event('focus'))");
+   expect((await memberCheck).status()).toBe(401);
+   await expect(page.getByLabel('Workspace status')).toContainText('Workspace closed');
+   await expect(tenant).toHaveValue('');await expect(workspace).toHaveValue('');
+   await expect(page.getByText(request,{exact:true})).toHaveCount(0);
+   await expect(page.getByLabel('Access result details')).toHaveCount(0);
+   await signIn('viewer');await scope();await open.click();
+   await expect(page.getByRole('alert')).toContainText('Access denied');
    await page.getByLabel('Access action',{exact:true}).selectOption('decide_request');await page.getByLabel('Request or invitation UUID',{exact:true}).fill(request);await execute();await expect(page.getByLabel('Access outcome',{exact:true})).toContainText('denied');expect(await action('pending')).toBe(request);
    await signIn('author');await page.reload();await scope();await open.click();await expect(page.getByText('Current role: workspace_admin',{exact:true})).toBeVisible();await page.getByLabel('Access action',{exact:true}).selectOption('decide_request');await page.getByLabel('Request or invitation UUID',{exact:true}).fill(request);await page.getByLabel('Requested role',{exact:true}).selectOption('curator');await execute();await expect(page.getByLabel('Access outcome',{exact:true})).toContainText('approved');expect(await action('approved')).toBe(true);
    await signIn('viewer');await page.reload();await scope();await page.getByRole('button',{name:'Open workspace',exact:true}).click();await expect(page.getByText('Current role: curator',{exact:true})).toBeVisible();

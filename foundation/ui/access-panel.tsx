@@ -1,5 +1,6 @@
 import {useEffect,useRef,useState} from 'react';
 import {Confirm} from './controls.tsx';
+import {watchSession} from './session-watch.tsx';
 import {DashboardTransport,DashboardError} from '../src/dashboard-transport.ts';
 import {validPrincipalId} from '../src/dashboard-contract.ts';
 import {type Scope} from '../src/authority.ts';
@@ -13,7 +14,7 @@ async function accessIdentity(client:DashboardTransport){
  if(!result||!validPrincipalId(result.principalId)){throw new DashboardError('unknown');}
  return result.principalId;
 }
-export function AccessPanel({scope,principalId,onChanged}:{scope:Scope|null;principalId:string|undefined;onChanged:()=>void}){
+export function AccessPanel({scope,principalId,onChanged,onLost}:{scope:Scope|null;principalId:string|undefined;onChanged:()=>void;onLost:()=>void}){
  const groupId=scope?.groupId??'',workspaceId=scope?.workspaceId??'';
  const [actor,setActor]=useState(principalId),[requestId,setRequestId]=useState<string|null>(null);
  const [op,setOp]=useState('request'),[values,setValues]=useState<Record<string,string>>({role:'viewer',decision:'approve',category:'other'}),[reviewApprove,setReviewApprove]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState('No access operation has run.'),[result,setResult]=useState<unknown>(null);const epoch=useRef(0),transport=useRef<DashboardTransport|null>(null);
@@ -28,6 +29,9 @@ export function AccessPanel({scope,principalId,onChanged}:{scope:Scope|null;prin
   void accessIdentity(client).then(id=>{if(live){setActor(id);}}).catch(()=>{if(live){setMessage('Could not verify membership. Check the namespace and sign in again.');}});
   return ()=>{live=false;client.close();};
  },[actor,groupId,workspaceId]);
+ useEffect(()=>{
+  if(actor&&!principalId&&scope){return watchSession({scope,principalId:actor},onLost);}
+ },[actor,principalId,scope]);
  const visible=fields[op]!.filter(f=>!(op==='decide_request'&&values.decision==='deny'&&f==='role')),valid=groupId.length>0&&workspaceId.length>0&&visible.every(f=>f==='reviewApprove'||!!values[f]?.trim());
  const body:DashboardRow={op};for(const name of visible){body[name]=name==='reviewApprove'?reviewApprove:name==='revision'?Number(values[name]):values[name];}if(op==='decide_request'&&values.decision==='deny'){body.category=values.category;}
  const accessChanged=()=>{

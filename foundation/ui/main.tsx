@@ -6,6 +6,7 @@ import {OAuthConsent} from './oauth-consent.tsx';
 import {SelectedConsent} from './selected-consent.tsx';
 import {ProposalComposer} from './proposal-composer.tsx';
 import {AccessPanel} from './access-panel.tsx';
+import {watchSession} from './session-watch.tsx';
 import {DeviceApproval} from './device-approval.tsx';
 import {MemoryMap} from './memory-map.tsx';
 import {ProjectionPanel} from './projection-panel.tsx';
@@ -67,6 +68,12 @@ function App(){
  function closeWorkspace(){
   resetWorkspace();setGroup('');setWorkspace('');
   setNotice('Workspace closed. Your identity provider may still be signed in.');tenantInput.current?.focus();
+ }
+ function lostSession(){
+  flushSync(()=>{
+   closeWorkspace();
+   setNotice('Workspace closed. Sign-in or permissions could not be verified. Check any pending action before retrying.');
+  });
  }
  const failure=(error:unknown)=>{const code=error instanceof DashboardError?error.code:'unknown';setNotice(({denied:'Access denied. Sign in again or ask for an explicit workspace grant.',conflict:'Conflict. This version changed. Reload before a new decision.',unknown:'Outcome unknown. No success or rollback is inferred.',stale:'The previous view was discarded.',invalid:'Invalid request. Check the supplied values.',unavailable:'Unavailable. Try again explicitly later.',not_found:'Not found in this authorized scope.'} as Record<string,string>)[code]??'Outcome unknown.');};
  // A callback from an unmounted panel must never use its successor's transport.
@@ -148,6 +155,11 @@ function App(){
    client.current?.close();
   };
  },[]);
+ useEffect(()=>{
+  if(session&&active){
+   return watchSession(session,()=>{if(client.current===active){lostSession();}});
+  }
+ },[session,active]);
  useEffect(()=>{if(session&&!invalid){void load().then(current=>{if(current&&focus&&['memories','curator'].includes(page)){void inspect({id:focus});}});}if(menu.current){menu.current.open=false;}},[location,session?.principalId,session?.scope.groupId,session?.scope.workspaceId,history]);
  const navigate=(path:string)=>{clear();window.history.pushState({opening:opening.current},'',path);setLocation({path:window.location.pathname,search:window.location.search});document.getElementById('content')?.focus();};
  async function inspect(row:Row){
@@ -163,14 +175,14 @@ function App(){
  const can=(action:string)=>session?.actions.includes(action)===true;
  return <div className="shell"><a className="skip" href="#content">Skip to content</a><aside className="sidebar"><a href="/dashboard" aria-label="Allura Home" onClick={e=>{e.preventDefault();navigate('/dashboard');}}><img src="/assets/allura-lettermark.png" alt="Allura AL icon" width="64" height="64"/></a><p>A space for shared knowledge</p>{nav}<p className="muted">Evidence first.<br/>Independent human decisions.</p></aside><div className="column"><header><strong>Allura Memory</strong><details className="mobile-menu" ref={menu}><summary>Menu</summary>{nav}</details><span>{session?`Current role: ${session.role}`:'No workspace access verified'}</span></header><main id="content" tabIndex={-1}><h1>{currentRoute.label}</h1><p className="muted">Tenant and workspace → source → evidence → allowed action → receipt.</p>
   <p id="scope-help">Enter both fields or paste the tenant namespace and workspace UUID together in either field, separated by a space. Review both before choosing Open workspace.</p>
-  <p id="scope-warning"><strong>Switching tabs or hiding this page closes the workspace and clears both fields and all unsaved changes.</strong></p>
+  <p id="scope-warning"><strong>Switching tabs or hiding this page closes the workspace and clears both fields and all unsaved changes.</strong> The workspace also closes if access changes or cannot be verified.</p>
   <form className="scope" onSubmit={e=>{e.preventDefault();void connect();}}><label>Tenant namespace<input ref={tenantInput} aria-describedby="scope-help scope-warning" onPaste={pasteScope} value={group} onChange={e=>{if(client.current||submittedScope){resetWorkspace();}setGroup(e.target.value);}} autoComplete="off" required/></label><label>Workspace UUID<input aria-describedby="scope-help scope-warning" onPaste={pasteScope} value={workspace} onChange={e=>{if(client.current||submittedScope){resetWorkspace();}setWorkspace(e.target.value);}} autoComplete="off" required/></label><button disabled={busy}>Open workspace</button>
    {(group||workspace||focus)&&<button type="button" onClick={closeWorkspace}>Close workspace</button>}
   </form>
   {session&&<p className="scope-read"><strong>Active scope</strong> <code>{session.scope.groupId} / {session.scope.workspaceId}</code><br/><span>Identity: <code>{session.principalId}</code> · checked {session.observedAt}</span></p>}
   {invalid?<section role="alert"><h2>Invalid navigation</h2><p>No record was selected. Fractional, malformed or ambiguous identifiers are rejected.</p><a href="/dashboard" onClick={e=>{e.preventDefault();navigate('/dashboard');}}>Return Home</a></section>:<Boundary key={page}>
    <p role={notice.startsWith('Access denied')?'alert':'status'} aria-label="Workspace status" aria-live="polite" aria-atomic="true">{notice}</p>
-   {page==='settings'&&(session?verified:!busy)&&<AccessPanel key={accessEpoch} scope={submittedScope} principalId={session?.principalId} onChanged={()=>resetWorkspace({keepAccessOutcome:true,keepSubmittedScope:true})}/>}
+   {page==='settings'&&(session?verified:!busy)&&<AccessPanel key={accessEpoch} scope={submittedScope} principalId={session?.principalId} onLost={()=>{if(!client.current){lostSession();}}} onChanged={()=>resetWorkspace({keepAccessOutcome:true,keepSubmittedScope:true})}/>}
    {session&&<><div className="toolbar"><button disabled={busy} onClick={()=>void load()}>Refresh current view</button>{busy&&<span>Loading…</span>}</div>
     {(page==='overview'||page==='memories')&&<><form className="toolbar" onSubmit={e=>{e.preventDefault();void load();}}><label>Search company knowledge<input value={query} onChange={e=>setQuery(e.target.value)} maxLength={2000}/></label><button disabled={busy}>Search</button><label className="check"><input type="checkbox" checked={history} onChange={e=>setHistory(e.target.checked)}/>Include immutable history</label></form><p>Capture evidence with an enrolled device or agent. Saving evidence does not approve knowledge.</p></>}
     {['overview','memories','curator'].includes(page)&&<div className="split"><section tabIndex={-1} aria-busy={busy} aria-label={page==='curator'?'Pending proposals':'Memory results'}>
