@@ -11,7 +11,7 @@ import {capture} from '../src/capture.ts';
 import {submitProposal} from '../src/proposals.ts';
 import {decideProposal} from '../src/decisions.ts';
 import {fixture} from './lifecycle-fixture.ts';
-import {runBrowserScenario} from './browser-runtime.ts';
+import {withBrowserScenario} from './browser-runtime.ts';
 import {buildDashboard} from '../scripts/build-dashboard.ts';
 import {createDashboardHandler} from '../src/dashboard-server.ts';
 import {createCoreGateway} from '../src/core-api.ts';
@@ -20,7 +20,8 @@ import {LocalOAuthProvider} from '../src/oauth-provider.ts';
 import {startOAuthHttp,stopOAuthHttp} from '../src/oauth-http.ts';
 import {type OAuthConfig} from '../src/core-config.ts';
 export async function selectedConsentBrowser(observeDisplay?:(response:ReturnType<Response['clone']>)=>void){
- const f=await fixture(`allura-selected-browser-${randomUUID()}`),dir=await mkdtemp(join(tmpdir(),'allura-selected-browser-'));
+ return withBrowserScenario(async()=>{
+ const f=await fixture(`allura-selected-browser-${randomUUID()}`),dir=await mkdtemp(join(tmpdir(),'allura-selected-browser-')).catch(async error=>{await f.close();throw error;});
  let core:ReturnType<typeof Bun.serve>|undefined,callback:ReturnType<typeof Bun.serve>|undefined,issuer:Awaited<ReturnType<typeof startOAuthHttp>>|undefined;
  let loseResponse:'GET'|'POST'|undefined;
  let delayResponse:'GET'|'POST'|undefined,releaseResponse:(()=>void)|undefined;let delayed=false;
@@ -63,6 +64,7 @@ export async function selectedConsentBrowser(observeDisplay?:(response:ReturnTyp
    if(!authorization||tokens){throw new Error('missing_discovery');}
    return {authorization:authorization.href,state,authProvider,transport,mappedFetch};
   };
-  return {delay:(method:'GET'|'POST')=>{delayResponse=method;delayed=false;},delayed:()=>delayed,release,f,dir,origin,config,memory,callbacks,witness,begin,lose:(method:'GET'|'POST')=>{loseResponse=method;},run:runBrowserScenario,close,data:{origin,scope:f.scope,foreignWorkspace:f.foreignWorkspace,client:config.client,redirect,tokens:{expired,author:f.jwt('author'),viewer:f.jwt('viewer'),curator:f.jwt('curator'),org:f.jwt('org'),reviewer:f.jwt('reviewer')}},disable:async(mode:'human'|'machine-only'='human')=>{handler=await createDashboardHandler(createCoreGateway(f.app,mode==='human'?f.humanConfig:undefined,origin,randomBytes(32),embedder,undefined,undefined,mode),assets,mode);}};
+  return {delay:(method:'GET'|'POST')=>{delayResponse=method;delayed=false;},delayed:()=>delayed,release,f,dir,origin,config,memory,callbacks,witness,begin,lose:(method:'GET'|'POST')=>{loseResponse=method;},close,data:{origin,scope:f.scope,foreignWorkspace:f.foreignWorkspace,client:config.client,redirect,tokens:{expired,author:f.jwt('author'),viewer:f.jwt('viewer'),curator:f.jwt('curator'),org:f.jwt('org'),reviewer:f.jwt('reviewer')}},disable:async(mode:'human'|'machine-only'='human')=>{handler=await createDashboardHandler(createCoreGateway(f.app,mode==='human'?f.humanConfig:undefined,origin,randomBytes(32),embedder,undefined,undefined,mode),assets,mode);}};
  }catch(error){await close();throw error;}
+ });
 }

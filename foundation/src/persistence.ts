@@ -1,29 +1,57 @@
 import { type SQL, type TransactionSQL } from 'bun';
 import { createHash, randomUUID } from 'node:crypto';
+import { lstat, readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { resolveAuthority, AuthorityError, type AuthorityStore, type AuthorityRecord, type Scope, type Action } from './authority.ts';
 import { type Identity, type MachineCredential } from './authentication.ts';
 
-export async function migrate(owner: SQL): Promise<'applied' | 'unchanged'> {
-  const migrations = await Promise.all(['001-authority.sql', '002-access.sql', '003-capture.sql', '004-proposals.sql', '005-decisions.sql', '006-corrections.sql', '007-lifecycle.sql', '008-restoration.sql', '009-index.sql', '010-retrieval.sql', '011-federation.sql', '012-operations.sql', '013-device-authority.sql', '014-device-lifecycle.sql', '015-projection.sql', '016-bumblebee-configuration.sql', '017-bumblebee-leases.sql', '018-bumblebee-ingestion.sql', '019-app-modules.sql', '020-embedding-providers.sql', '021-client-authority.sql', '022-client-oauth.sql', '023-selected-version-sharing.sql', '024-selected-client.sql', '025-durable-runs.sql', '026-run-prepare.sql', '027-run-decision.sql', '028-run-resume.sql', '029-run-cancel.sql', '030-run-inspection.sql', '031-run-prepare-expiry.sql', '032-work-plane.sql', '033-work-plane-http-run8.sql', '034-work-plane-list.sql', '035-work-plane-create.sql'].map(async (file, index) => {
-    const source = await Bun.file(new URL(`../migrations/${file}`, import.meta.url)).text();
-    return { version: index + 1, source, digest: createHash('sha256').update(source).digest('hex') };
+export const MIGRATION_LOCK = 20861026;
+const migrationFiles = Object.freeze(['001-authority.sql', '002-access.sql', '003-capture.sql', '004-proposals.sql', '005-decisions.sql', '006-corrections.sql', '007-lifecycle.sql', '008-restoration.sql', '009-index.sql', '010-retrieval.sql', '011-federation.sql', '012-operations.sql', '013-device-authority.sql', '014-device-lifecycle.sql', '015-projection.sql', '016-bumblebee-configuration.sql', '017-bumblebee-leases.sql', '018-bumblebee-ingestion.sql', '019-app-modules.sql', '020-embedding-providers.sql', '021-client-authority.sql', '022-client-oauth.sql', '023-selected-version-sharing.sql', '024-selected-client.sql', '025-durable-runs.sql', '026-run-prepare.sql', '027-run-decision.sql', '028-run-resume.sql', '029-run-cancel.sql', '030-run-inspection.sql', '031-run-prepare-expiry.sql', '032-work-plane.sql', '033-work-plane-http-run8.sql', '034-work-plane-list.sql', '035-work-plane-create.sql']);
+// SHA256 of ordered "filename digest\n" records for this release. Keep the
+// SQL identity independent of source HEAD, dirty builds and package metadata.
+const inventoryDigest = '281ce153a09affcd5533957b99adf50aa4296dc6a37d4c2ed9f00e5a652c5441';
+
+export async function readMigrations(root = fileURLToPath(new URL('..', import.meta.url))) {
+  const directory = join(root, 'migrations');
+  const entries = (await readdir(directory)).sort();
+  if (entries.length !== migrationFiles.length || entries.some((file, i) => file !== migrationFiles[i])) {
+    throw new Error('migration inventory mismatch');
+  }
+  const migrations = await Promise.all(migrationFiles.map(async (file, i) => {
+    const path = join(directory, file);
+    const metadata = await lstat(path);
+    if (!metadata.isFile() || metadata.size > 2 * 1024 * 1024) { throw new Error('invalid migration'); }
+    const bytes = await readFile(path);
+    return { file, version: i + 1, digest: createHash('sha256').update(bytes).digest('hex'), source: bytes.toString('utf8') };
   }));
-  return owner.begin(async tx => {
-    await tx`SELECT pg_advisory_xact_lock(20861026)`;
-    await tx.unsafe('CREATE SCHEMA IF NOT EXISTS allura; REVOKE ALL ON SCHEMA allura FROM PUBLIC; CREATE TABLE IF NOT EXISTS allura.schema_migrations(version integer PRIMARY KEY, digest text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())');
-    let applied = false;
-    for (const { version, source, digest } of migrations) {
-      const existing = await tx`SELECT digest FROM allura.schema_migrations WHERE version=${version}`;
-      if (existing.length) {
-        if (existing[0].digest !== digest) { throw new Error('migration checksum mismatch'); }
-      } else {
-        await tx.unsafe(source);
-        await tx`INSERT INTO allura.schema_migrations(version,digest) VALUES(${version},${digest})`;
-        applied = true;
-      }
+  const records = migrations.map(({file, digest}) => file + ' ' + digest + '\n').join('');
+  if (createHash('sha256').update(records).digest('hex') !== inventoryDigest) { throw new Error('migration inventory mismatch'); }
+  return migrations;
+}
+
+export async function migrate(owner: SQL): Promise<'applied' | 'unchanged'> {
+  return owner.begin('ISOLATION LEVEL READ COMMITTED', applyMigrations);
+}
+
+export async function applyMigrations(tx: TransactionSQL): Promise<'applied' | 'unchanged'> {
+  const migrations = await readMigrations();
+  const [lock] = await tx`SELECT pg_advisory_xact_lock(${MIGRATION_LOCK}::bigint),
+    current_setting('transaction_isolation') AS isolation`;
+  if (lock?.isolation !== 'read committed') { throw new Error('migration isolation mismatch'); }
+  await tx.unsafe('CREATE SCHEMA IF NOT EXISTS allura; REVOKE ALL ON SCHEMA allura FROM PUBLIC; CREATE TABLE IF NOT EXISTS allura.schema_migrations(version integer PRIMARY KEY, digest text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())');
+  let applied = false;
+  for (const { version, source, digest } of migrations) {
+    const existing = await tx`SELECT digest FROM allura.schema_migrations WHERE version=${version}`;
+    if (existing.length) {
+      if (existing[0].digest !== digest) { throw new Error('migration checksum mismatch'); }
+    } else {
+      await tx.unsafe(source);
+      await tx`INSERT INTO allura.schema_migrations(version,digest) VALUES(${version},${digest})`;
+      applied = true;
     }
-    return applied ? 'applied' : 'unchanged';
-  });
+  }
+  return applied ? 'applied' : 'unchanged';
 }
 
 export class DatabaseStore implements AuthorityStore {

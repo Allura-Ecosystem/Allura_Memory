@@ -6,8 +6,9 @@ import {authorizationHandler} from '@modelcontextprotocol/sdk/server/auth/handle
 import {tokenHandler} from '@modelcontextprotocol/sdk/server/auth/handlers/token.js';
 import {revocationHandler} from '@modelcontextprotocol/sdk/server/auth/handlers/revoke.js';
 
-export async function startOAuthHttp(config:OAuthConfig,provider:LocalOAuthProvider):Promise<Server>{
+export async function startOAuthHttp(config:OAuthConfig,provider:LocalOAuthProvider,ready:()=>boolean=()=>true):Promise<Server>{
  const app=express();app.disable('x-powered-by');app.set('trust proxy',false);
+ app.use((_request,response,next)=>{if(!ready()){response.status(503).end();return;}next();});
  app.use((_request,response,next)=>{response.set({'Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff'});next();});
  app.get('/.well-known/oauth-authorization-server',(_request,response)=>{response.json({issuer:config.issuer,authorization_endpoint:config.issuer+'/authorize',token_endpoint:config.issuer+'/token',revocation_endpoint:config.issuer+'/revoke',response_types_supported:['code'],grant_types_supported:['authorization_code'],code_challenge_methods_supported:['S256'],token_endpoint_auth_methods_supported:['none'],revocation_endpoint_auth_methods_supported:['none'],scopes_supported:config.client.actions});});
  app.use('/authorize',express.urlencoded({extended:false,limit:4096,parameterLimit:16}),(request,response,next)=>{

@@ -568,6 +568,8 @@ export async function runDbTests(url: string) {
       "packed dashboard serves integrity bound browser assets without granting anonymous content",
       "clean packed core initializes without seed knowledge and survives real server and database restarts",
       "packed core refuses occupied initialization elevated runtime roles and missing offline model",
+      "packed startup refuses two distinct 43 row siblings and partial or filtered ledgers without writes",
+      "packaged startup holds the migration lock through binding and rejects missing or overprivileged verification",
       "packed core refuses tampered source before database work and never prints injected credentials",
       "packed recovery backs up and restores without a source checkout or git provenance fallback",
       "packed DOC-J01 through DOC-J06 journey preserves review atomicity replay provenance and current retrieval"

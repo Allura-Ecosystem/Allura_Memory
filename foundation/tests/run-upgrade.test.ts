@@ -1,4 +1,5 @@
 import { test, expect } from 'bun:test';
+import { originalSources } from './original-sources.ts';
 import { SQL } from 'bun';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, symlink, rm, lstat, appendFile } from 'node:fs/promises';
@@ -90,8 +91,7 @@ async function withRevisionOneSource(work: (exported: string) => Promise<void>, 
     expect(tree.exitCode).toBe(0);
     const paths = tree.stdout.toString().trim().split('\n');
     expect(paths.length).toBeGreaterThan(0);
-    for (const path of paths) {
-      const original = Bun.spawnSync(['git', 'show', `${pin}:${path}`], { cwd: root });
+    for await (const { path, original } of originalSources(root, pin, paths)) {
       expect(original.exitCode).toBe(0);
       const bytes = Buffer.from(await Bun.file(join(exported, path)).arrayBuffer());
       hashes[path] = createHash('sha256').update(bytes).digest('hex');
@@ -261,8 +261,7 @@ async function withRevisionTwoSource(work: (exported: string) => Promise<void>, 
   async function verifySource() {
     const tree = Bun.spawnSync(['git', 'ls-tree', '-r', '--name-only', pin, 'foundation'], { cwd: root });
     expect(tree.exitCode).toBe(0);
-    for (const path of tree.stdout.toString().trim().split('\n')) {
-      const original = Bun.spawnSync(['git', 'show', `${pin}:${path}`], { cwd: root });
+    for await (const { path, original } of originalSources(root, pin, tree.stdout.toString().trim().split('\n'))) {
       expect(original.exitCode).toBe(0);
       const bytes = Buffer.from(await Bun.file(join(exported, path)).arrayBuffer());
       hashes[path] = createHash('sha256').update(bytes).digest('hex');

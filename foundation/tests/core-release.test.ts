@@ -1,5 +1,5 @@
 import {test,expect,beforeAll,afterAll} from 'bun:test';
-import {mkdtemp,writeFile,readFile,rm,stat,rename,mkdir,chmod,symlink,cp} from 'node:fs/promises';
+import {mkdtemp,writeFile,readFile,rm,stat,rename,mkdir,chmod,symlink} from 'node:fs/promises';
 import {join,dirname} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {tmpdir} from 'node:os';
@@ -12,13 +12,16 @@ import {runBumblebeeScan} from '../src/bumblebee-runner.ts';
 import {SQL} from 'bun';
 import {packCore} from '../scripts/pack-core.ts';
 import {verifyCoreRelease} from '../src/core-release.ts';
+import {withVerifiedStartup} from '../src/core-startup.ts';
+import {migrate} from '../src/persistence.ts';
 import {createRecoveryTarget,recoveryConnection,restartRecoveryTarget,closeRecoveryTarget,type RecoveryTarget} from '../src/recovery-target.ts';
 import {fixture} from './lifecycle-fixture.ts';
+import {preparePackedCore} from './packed-core-fixture.ts';
 import {AlluraClient} from '../src/consumer-client.ts';
 import {submitProposal} from '../src/proposals.ts';
 import {decideProposal} from '../src/decisions.ts';
 let target:RecoveryTarget,directory:string,environment:Record<string,string>,f:Awaited<ReturnType<typeof fixture>>,child:ReturnType<typeof Bun.spawn>|undefined,endpoint:string,credential:string,scannerEvidenceId:string;
-async function run(args:string[],env=environment,timeout=180000){const p=Bun.spawn(args,{cwd:directory,env,stdout:'pipe',stderr:'pipe',timeout});const [stdout,stderr,exit]=await Promise.all([new Response(p.stdout).text(),new Response(p.stderr).text(),p.exited]);if(exit){console.log(JSON.stringify({coreFailure:{command:args[0],exit,stderr:stderr.replaceAll(env.ALLURA_INIT_APP_PASSWORD??'SECRET_NOT_SET','[redacted]').replaceAll(env.ALLURA_DATABASE_URL??'SECRET_NOT_SET','[redacted]')}}));}return {stdout,stderr,exit};}
+async function run(args:string[],env=environment,timeout=180000){const p=Bun.spawn(args,{cwd:directory,env,stdout:'pipe',stderr:'pipe',timeout});const [stdout,stderr,exit]=await Promise.all([new Response(p.stdout).text(),new Response(p.stderr).text(),p.exited]);return {stdout,stderr,exit};}
 async function start(protocol='http:'){
  const p=Bun.spawn([process.execPath,'src/core-server.ts','config.json'],{cwd:directory,env:environment,stdout:'pipe',stderr:'pipe'});child=p;const reader=p.stdout.getReader();let text='';const timeout=setTimeout(()=>p.kill(),35000);
  try{while(!text.includes('\n')){const next=await reader.read();if(next.done){throw new Error('Core did not report readiness');}text+=new TextDecoder().decode(next.value);if(text.length>4096){throw new Error('Core readiness overflow');}}const ready=JSON.parse(text.split('\n')[0]!);expect(ready.event).toBe('listening');expect(ready.host).toBe('127.0.0.1');endpoint=`${protocol}//127.0.0.1:${ready.port}/mcp`;return p;
@@ -33,42 +36,84 @@ beforeAll(async()=>{
  const listMigration='migrations/034-work-plane-list.sql',listBytes=await readFile(new URL('../'+listMigration,import.meta.url));expect(release.inputs[listMigration]).toBe(createHash('sha256').update(listBytes).digest('hex'));expect(await readFile(join(directory,listMigration))).toEqual(listBytes);
  const createMigration='migrations/035-work-plane-create.sql',createBytes=await readFile(new URL('../'+createMigration,import.meta.url));expect(release.inputs[createMigration]).toBe(createHash('sha256').update(createBytes).digest('hex'));expect(await readFile(join(directory,createMigration))).toEqual(createBytes);
  environment={PATH:[dirname(node.stdout.toString().trim()),dirname(process.execPath),process.env.PATH].join(':'),HOME:directory,TMPDIR:tmpdir(),BUN_INSTALL_CACHE_DIR:join(tmpdir(),'allura-core-dependency-cache')};
- const offlineCache=process.env.ALLURA_TEST_OFFLINE_PACKAGE_CACHE;
- if(offlineCache){
-  // Fixture-only Linux cache lane: genuine clean install, immutable packed sources,
-  // and real model preparation/inference; no download-path coverage is claimed.
-  // A private cache copy prevents the installer from modifying shared caches.
-  environment.BUN_INSTALL_CACHE_DIR=join(directory,'dependency-cache');
-  await cp(offlineCache,environment.BUN_INSTALL_CACHE_DIR,{recursive:true,dereference:true});
-  const isolated=['unshare','--user','--map-root-user','--net'];
-  expect((await run([...isolated,process.execPath,'run','install:frozen'])).exit).toBe(0);
-  expect(await readFile(join(directory,'bun.lock'))).toEqual(await readFile(new URL('../bun.lock',import.meta.url)));
-  // Digests of the installed revision-qualified inputs retained in the admission
-  // dependency inventory; these are fixture pins, not new production model policy.
-  const modelPrefix='Xenova/all-MiniLM-L6-v2/751bff37182d3f1213fa05d7196b954e230abad9',modelInputs={
-   'config.json':'7135149f7cffa1a573466c6e4d8423ed73b62fd2332c575bf738a0d033f70df7',
-   'tokenizer_config.json':'9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3',
-   'tokenizer.json':'da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0',
-   'onnx/model_quantized.onnx':'afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1'
-  };
-  for(const [file,digest] of Object.entries(modelInputs)){
-   const bytes=await readFile(new URL('../node_modules/.cache/allura-models/'+modelPrefix+'/'+file,import.meta.url));expect(createHash('sha256').update(bytes).digest('hex')).toBe(digest);
-   const destination=join(directory,'node_modules/.cache/allura-models',modelPrefix,file);await mkdir(dirname(destination),{recursive:true});await writeFile(destination,bytes);expect(createHash('sha256').update(await readFile(destination)).digest('hex')).toBe(digest);
-  }
-  // Fail on any fetch attempt, not merely on a failed connection. Namespace
-  // isolation also prevents native dependency or installer network access.
-  const guard=join(directory,'offline-fetch-guard.ts');await writeFile(guard,"globalThis.fetch=(()=>{throw new Error('offline_fixture_fetch_forbidden');}) as typeof fetch;\n");
-  const prepared=await run([...isolated,process.execPath,'--preload',guard,'scripts/prepare-model.ts']);expect(prepared.exit).toBe(0);expect(JSON.parse(prepared.stdout)).toMatchObject({dimensions:384,inference:'exercised'});
-  await rm(guard);expect(await verifyCoreRelease(directory)).toEqual(release);
-  console.log(JSON.stringify({offlinePackedFixture:{install:'clean-frozen-lockfile-private-cache',network:'isolated-namespace-and-fetch-denial',modelInputs,modelPreparation:'actual-packed-script-and-inference',downloadCoverage:false}}));
- }else{
-  expect((await run([process.execPath,'run','install:frozen'])).exit).toBe(0);expect((await run([process.execPath,'run','prepare:model'])).exit).toBe(0);
- }
+ const offlineCache=await preparePackedCore(directory,environment,release);
  target=await createRecoveryTarget();const password=randomBytes(32).toString('hex'),ownerUrl=await recoveryConnection(target);
- const initialized=await run([process.execPath,'run','init:empty'],{...environment,ALLURA_INIT_DATABASE_URL:ownerUrl,ALLURA_INIT_APP_PASSWORD:password});expect(initialized.exit).toBe(0);expect(initialized.stdout).toContain('initialized');expect(initialized.stderr).not.toContain(password);
+ const startupPassword=randomBytes(32).toString('hex');
+ const init={...environment,ALLURA_INIT_DATABASE_URL:ownerUrl,ALLURA_INIT_APP_PASSWORD:password};
+ for(const env of [init,{...init,ALLURA_INIT_STARTUP_PASSWORD:password},{...init,ALLURA_INIT_STARTUP_PASSWORD:new URL(ownerUrl).password}]){
+  const invalid=await run([process.execPath,'src/core-init.ts'],env,10000);expect(invalid.exit).toBe(1);
+  expect(invalid.stdout).toBe('');expect(JSON.parse(invalid.stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});
+ }
+ const empty=new SQL(ownerUrl);
+ try{
+  await empty.unsafe('CREATE TABLE public.occupied (id integer)');
+  const occupied=await run([process.execPath,'src/core-init.ts'],{...init,ALLURA_INIT_STARTUP_PASSWORD:startupPassword},10000);
+  expect(occupied.exit).toBe(1);expect(occupied.stdout).toBe('');
+  expect((await empty`SELECT to_regclass('public.occupied') IS NOT NULL AND to_regnamespace('allura') IS NULL
+    AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname IN ('allura_app','allura_startup')) AS unchanged`)[0].unchanged).toBe(true);
+  await empty.unsafe('DROP TABLE public.occupied');
+  const refuseNonempty=async()=>{
+   const denied=await run([process.execPath,'src/core-init.ts'],{...init,ALLURA_INIT_STARTUP_PASSWORD:startupPassword},10000);
+   expect(denied.exit).toBe(1);expect(denied.stdout).toBe('');
+   expect(JSON.parse(denied.stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});
+   expect((await empty`SELECT to_regnamespace('allura') IS NULL
+     AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname IN ('allura_app','allura_startup')) AS unchanged`)[0].unchanged).toBe(true);
+  };
+  await empty.unsafe('ALTER DATABASE allura_test IS_TEMPLATE true');
+  try{await refuseNonempty();}finally{await empty.unsafe('ALTER DATABASE allura_test IS_TEMPLATE false');}
+  const [object]=await empty`SELECT lo_create(0) AS id`;
+  try{await refuseNonempty();}finally{expect((await empty`SELECT lo_unlink(${object.id}::oid) AS removed`)[0].removed).toBe(1);}
+
+  // A fresh connection must see this hostile default. Observe the initializer
+  // waiting on our exact lock before committing an otherwise unrelated table.
+  await empty.unsafe("ALTER ROLE postgres SET default_transaction_isolation='repeatable read'");
+  const probe=new SQL(ownerUrl,{max:1});
+  let attempt:ReturnType<typeof run>|undefined;
+  try{
+   expect((await probe`SHOW transaction_isolation`)[0].transaction_isolation).toBe('repeatable read');
+   await empty.begin(async gate=>{
+    await gate`SELECT pg_advisory_xact_lock(20861026)`;
+    attempt=run([process.execPath,'src/core-init.ts'],{...init,ALLURA_INIT_STARTUP_PASSWORD:startupPassword},10000);
+    const deadline=performance.now()+5000;
+    let waiting=false;
+    while(performance.now()<deadline){
+     const [state]=await gate`SELECT EXISTS (SELECT FROM pg_locks l
+       WHERE l.locktype='advisory' AND l.classid=0 AND l.objid=20861026 AND l.objsubid=1
+         AND NOT l.granted AND pg_backend_pid()=ANY(pg_blocking_pids(l.pid))
+         AND EXISTS (SELECT FROM pg_locks i WHERE i.pid=l.pid AND i.locktype='advisory'
+           AND i.classid=0 AND i.objid=20861027 AND i.objsubid=1 AND i.granted)) AS waiting`;
+     if(state.waiting){waiting=true;break;}
+     await Bun.sleep(10);
+    }
+    expect(waiting).toBe(true);
+    await gate.unsafe('CREATE TABLE public.overlap (id integer)');
+   });
+   const refused=await attempt!;
+   expect(refused.exit).toBe(1);expect(refused.stdout).toBe('');
+   expect(JSON.parse(refused.stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});
+   expect((await probe`SELECT to_regclass('public.overlap') IS NOT NULL AND to_regnamespace('allura') IS NULL
+     AND NOT EXISTS (SELECT FROM pg_roles WHERE rolname IN ('allura_app','allura_startup')) AS unchanged`)[0].unchanged).toBe(true);
+   await empty.unsafe('DROP TABLE public.overlap');
+  }finally{
+   await attempt;await probe.close();await empty.unsafe('ALTER ROLE postgres RESET default_transaction_isolation');
+  }
+ }finally{await empty.close();}
+ const initialized=await run([process.execPath,'run','init:empty'],{...init,ALLURA_INIT_STARTUP_PASSWORD:startupPassword});expect(initialized.exit).toBe(0);expect(initialized.stdout).toContain('initialized');expect(initialized.stderr).not.toContain(password);expect(initialized.stderr).not.toContain(startupPassword);
+ expect(initialized.stdout+initialized.stderr).not.toContain('SCRAM-SHA-256$');
+ environment.ALLURA_STARTUP_PASSWORD=startupPassword;
+ // Check both original logins before fixture() replaces the application password.
+ const original=new URL(ownerUrl);original.username='allura_app';original.password=password;
+ environment.ALLURA_DATABASE_URL=original.href;environment.ALLURA_CURSOR_KEY=randomBytes(32).toString('base64url');
+ const held=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null,{status:404})});
+ const port=held.port!;await held.stop(true);
+ await writeFile(join(directory,'config.json'),JSON.stringify({mode:'machine-only',origin:`http://127.0.0.1:${port}`,port}));
+ try{
+  await start();const health=await fetch(new URL('/health/live',endpoint));
+  expect(health.status).toBe(200);expect(await health.json()).toEqual({status:'up'});
+ }finally{await stop();}
  const owner=new SQL(ownerUrl);try{expect((await owner`SELECT count(*)::integer AS n FROM allura.events`)[0].n).toBe(0);expect((await owner`SELECT count(*)::integer AS n FROM allura.principals`)[0].n).toBe(0);}finally{await owner.close();}
  f=await fixture('allura-core-package',ownerUrl);credential=randomBytes(32).toString('base64url');await f.owner`INSERT INTO allura.machine_credentials(principal_id,digest,group_id,workspace_id,actions,expires_at) VALUES(${f.ids.machine}::uuid,decode(${createHash('sha256').update(credential).digest('hex')},'hex'),${f.scope.groupId},${f.scope.workspaceId}::uuid,ARRAY['memory:read','memory:capture'],clock_timestamp()+interval '1 hour')`;
- environment.ALLURA_DATABASE_URL=f.appUrl;environment.ALLURA_CURSOR_KEY=randomBytes(32).toString('base64url');await writeFile(join(directory,'config.json'),JSON.stringify({origin:'https://core.invalid',issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,port:0,keys:[{kid:'key',pem:f.humanConfig.keys.get('key')!.export({type:'spki',format:'pem'}).toString()}]}));
+ environment.ALLURA_DATABASE_URL=f.appUrl;await writeFile(join(directory,'config.json'),JSON.stringify({origin:'https://core.invalid',issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,port:0,keys:[{kid:'key',pem:f.humanConfig.keys.get('key')!.export({type:'spki',format:'pem'}).toString()}]}));
  scannerEvidenceId=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{idempotency_key:randomUUID(),content:'Owned scanner fixture authorization'})).event_id;
  console.log(JSON.stringify({coreArtifact:artifact,cleanInstall:true,publicModelPrepared:!offlineCache,offlineModelPrepared:!!offlineCache}));
 },240000);
@@ -107,9 +152,162 @@ test('clean packed core initializes without seed knowledge and survives real ser
  const b=new AlluraClient(options());try{await b.connect();expect(await b.get({kind:'receipt',id:String(receipt.receipt_id)})).toEqual(receipt);expect((await b.get({id:approved.semantic_version_id})).content).toBe('Approved orchid system knowledge');await f.owner`UPDATE allura.workspace_grants SET active=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.machine}::uuid`;await expect(b.list()).rejects.toThrow('forbidden');}finally{await b.close();}
  await stop();
 },60000);
+// Hash every synthetic user-table row, the schema and grants without putting
+// any of the source values in an assertion failure or a test report.
+async function startupInventory(db:SQL){
+ const [inventory]=await db`SELECT
+   (SELECT jsonb_agg(to_jsonb(r) ORDER BY r.oid) FROM pg_roles r WHERE rolname IN ('allura_app','allura_startup')) AS roles,
+   (SELECT jsonb_agg(to_jsonb(n) ORDER BY n.oid) FROM pg_namespace n WHERE nspname IN ('allura','public','startup_create_only')) AS schemas,
+   (SELECT jsonb_agg(jsonb_build_array(c.oid,c.relname,c.relkind,c.relowner,c.relacl,c.relrowsecurity,c.relforcerowsecurity) ORDER BY c.oid)
+    FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname IN ('allura','public')) AS relations,
+   (SELECT jsonb_agg(jsonb_build_array(a.attrelid,a.attnum,a.attname,a.atttypid,a.attacl) ORDER BY a.attrelid,a.attnum)
+    FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname IN ('allura','public')) AS columns,
+   (SELECT jsonb_agg(jsonb_build_array(p.oid,p.proname,p.proowner,p.proacl,md5(p.prosrc)) ORDER BY p.oid)
+    FROM pg_proc p JOIN pg_namespace n ON p.pronamespace=n.oid WHERE n.nspname IN ('allura','public')) AS functions`;
+ const [tables]=await db`SELECT string_agg(format(
+    'SELECT %L AS relation, md5(coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text)::text, ''[]'')) AS digest FROM ONLY %I.%I t',
+    c.oid,n.nspname,c.relname),' UNION ALL ' ORDER BY c.oid) AS query
+   FROM pg_class c JOIN pg_namespace n ON c.relnamespace=n.oid WHERE n.nspname IN ('allura','public') AND c.relkind='r'`;
+ const data=tables.query?await db.unsafe(tables.query):[];
+ return createHash('sha256').update(JSON.stringify([inventory,data])).digest('hex');
+}
+
+async function refusedGuard(db:SQL,app:SQL,env:Record<string,string>,reason:string){
+ const before=await startupInventory(db);
+ let called=false;
+ await expect(withVerifiedStartup(app,env.ALLURA_DATABASE_URL!,env.ALLURA_STARTUP_PASSWORD,async()=>{called=true;})).rejects.toThrow(reason);
+ expect(called).toBe(false);expect(await startupInventory(db)).toBe(before);
+}
+
+async function refusedStartup(db:SQL,env:Record<string,string>){
+ const before=await startupInventory(db);
+ const result=await run([process.execPath,'src/core-server.ts','config.json'],env,15000);
+ expect(result.exit).toBe(1);expect(result.stdout).toBe('');
+ expect(JSON.parse(result.stderr)).toEqual({outcome:'unavailable',reason:'core_start_failed'});
+ expect(await startupInventory(db)).toBe(before);
+}
+
+test('packed startup refuses two distinct 43 row siblings and partial or filtered ledgers without writes',async()=>{
+ const histories:{version:number;digest:string}[][]=[];
+ for(const suffix of ['a','b']){
+  const name='startup_sibling_'+suffix,ownerUrl=new URL(await recoveryConnection(target)),appUrl=new URL(environment.ALLURA_DATABASE_URL!);
+  ownerUrl.pathname=appUrl.pathname='/'+name;
+  await f.owner.unsafe('CREATE DATABASE '+name);
+  const db=new SQL(ownerUrl.href),app=new SQL(appUrl.href),env:Record<string,string>={...environment,ALLURA_DATABASE_URL:appUrl.href};
+  try{
+   await f.owner.unsafe("ALTER DATABASE "+name+" SET default_transaction_isolation='repeatable read'");
+   expect((await db`SHOW transaction_isolation`)[0].transaction_isolation).toBe('repeatable read');
+   if(suffix==='a'){
+    await db.unsafe('CREATE TABLE public.occupied (id integer)');await refusedStartup(db,env);
+    await db.unsafe('DROP TABLE public.occupied');
+   }
+   await migrate(db);
+   await db.unsafe('GRANT USAGE ON SCHEMA allura TO allura_startup; GRANT SELECT (version,digest) ON allura.schema_migrations TO allura_startup');
+   const rows=async()=>[...await db`SELECT version,digest FROM allura.schema_migrations ORDER BY version`];
+   const base=await rows();expect(base).toHaveLength(35);
+   expect(base).toEqual([...await f.owner`SELECT version,digest FROM allura.schema_migrations ORDER BY version`]);
+   let admitted=false;
+   await withVerifiedStartup(app,appUrl.href,env.ALLURA_STARTUP_PASSWORD,async tx=>{
+    const [mode]=await tx`SELECT current_setting('default_transaction_isolation') AS defaults,
+      current_setting('transaction_isolation') AS isolation, current_setting('transaction_read_only') AS readonly`;
+    expect(mode).toEqual({defaults:'repeatable read',isolation:'read committed',readonly:'on'});
+    admitted=true;
+   });
+   expect(admitted).toBe(true);
+   // A valid ledger in a different database cannot vouch for the application.
+   await expect(withVerifiedStartup(f.app,appUrl.href,env.ALLURA_STARTUP_PASSWORD,async()=>{throw new Error('listener reached');})).rejects.toThrow('startup_target_invalid');
+   if(suffix==='a'){
+    await db`UPDATE allura.schema_migrations SET version=36 WHERE version=35`;
+    await refusedGuard(db,app,env,'startup_migration_mismatch');
+    await db`UPDATE allura.schema_migrations SET version=35 WHERE version=36`;expect(await rows()).toEqual(base);
+   }
+   for(let version=36;version<=43;version++){
+    const branch=version===43?suffix:'shared';
+    const digest=createHash('sha256').update('synthetic-'+branch+'-'+version).digest('hex');
+    await db`INSERT INTO allura.schema_migrations(version,digest) VALUES(${version},${digest})`;
+   }
+   const sibling=await rows();expect(sibling).toHaveLength(43);expect(sibling.slice(0,35)).toEqual(base);
+   expect(sibling[35].version).toBe(36);expect(sibling[42].version).toBe(43);histories.push(sibling);
+   await refusedStartup(db,env);
+   expect(await rows()).toEqual(sibling);
+   if(suffix==='b'){
+    await db`DELETE FROM allura.schema_migrations WHERE version>36`;await refusedStartup(db,env);
+    await db`DELETE FROM allura.schema_migrations WHERE version=17`;await refusedStartup(db,env); // 35, with a gap
+    await db`UPDATE allura.schema_migrations SET version=17,digest=${base[16].digest} WHERE version=36`;
+    await db`UPDATE allura.schema_migrations SET digest=repeat('0',64) WHERE version=21`;await refusedStartup(db,env);
+    await db`UPDATE allura.schema_migrations SET digest=${base[20].digest} WHERE version=21`;
+    await db.unsafe('ALTER TABLE allura.schema_migrations ENABLE ROW LEVEL SECURITY');await refusedStartup(db,env);
+    await db.unsafe('ALTER TABLE allura.schema_migrations DISABLE ROW LEVEL SECURITY');
+    await db`DELETE FROM allura.schema_migrations WHERE version=35`;await refusedStartup(db,env);
+    await db.unsafe('ALTER TABLE allura.schema_migrations RENAME TO old_ledger');await refusedStartup(db,env);
+   }
+  }finally{
+   await app.close();await db.close();await f.owner.unsafe('DROP DATABASE '+name+' WITH (FORCE)');
+   expect(await f.owner`SELECT FROM pg_database WHERE datname=${name}`).toHaveLength(0);
+  }
+ }
+ expect(histories).toHaveLength(2);
+ expect(histories[0]!.slice(0,42)).toEqual(histories[1]!.slice(0,42));
+ expect(histories[0]![42]!.digest).not.toBe(histories[1]![42]!.digest);
+},60000);
+
+test('packaged startup holds the migration lock through binding and rejects missing or overprivileged verification',async()=>{
+ const url=new URL(environment.ALLURA_DATABASE_URL!);url.username='allura_startup';url.password=environment.ALLURA_STARTUP_PASSWORD!;
+ const verifier=new SQL(url.href);
+ try{
+  expect(await verifier`SELECT version,digest FROM allura.schema_migrations ORDER BY version`).toHaveLength(35);
+  await expect(verifier`SELECT applied_at FROM allura.schema_migrations`.execute()).rejects.toThrow();
+  await expect(verifier`SELECT * FROM allura.events`.execute()).rejects.toThrow();
+  await expect(verifier`UPDATE allura.schema_migrations SET digest='denied' WHERE false`.execute()).rejects.toThrow();
+  await expect(f.app`SELECT version,digest FROM allura.schema_migrations`.execute()).rejects.toThrow();
+ }finally{await verifier.close();}
+ const exclusive=async()=>f.owner.begin(async tx=>(await tx`SELECT pg_try_advisory_xact_lock(20861026) AS held`)[0].held);
+ await withVerifiedStartup(f.app,environment.ALLURA_DATABASE_URL!,environment.ALLURA_STARTUP_PASSWORD,async app=>{
+  expect((await app`SHOW transaction_read_only`)[0].transaction_read_only).toBe('on');
+  expect((await app`SELECT count(DISTINCT pid)::int AS holders FROM pg_locks
+    WHERE database=(SELECT oid FROM pg_database WHERE datname=current_database())
+     AND locktype='advisory' AND classid=0 AND objid=20861026 AND objsubid=1 AND mode='ShareLock' AND granted`)[0].holders).toBe(2);
+  expect(await exclusive()).toBe(false);
+ });
+ expect(await exclusive()).toBe(true);
+ await f.owner.begin(async tx=>{await tx`SELECT pg_advisory_xact_lock(20861026)`;await refusedStartup(f.owner,environment);});
+ expect(await exclusive()).toBe(true);
+ const missing={...environment};delete missing.ALLURA_STARTUP_PASSWORD;
+ await refusedStartup(f.owner,missing);
+ await refusedStartup(f.owner,{...environment,ALLURA_STARTUP_PASSWORD:randomBytes(32).toString('hex')});
+ for(const [fault,restore] of [
+  ['ALTER ROLE allura_startup BYPASSRLS','ALTER ROLE allura_startup NOBYPASSRLS'],
+  ['GRANT SELECT ON allura.events TO allura_startup','REVOKE SELECT ON allura.events FROM allura_startup'],
+  ['REVOKE SELECT (digest) ON allura.schema_migrations FROM allura_startup','GRANT SELECT (digest) ON allura.schema_migrations TO allura_startup'],
+  ['ALTER ROLE allura_startup NOLOGIN','ALTER ROLE allura_startup LOGIN'],
+  ['REVOKE EXECUTE ON FUNCTION allura.claim_index(text,uuid,text,uuid,text) FROM allura_app',
+   'GRANT EXECUTE ON FUNCTION allura.claim_index(text,uuid,text,uuid,text) TO allura_app']
+ ] as const){
+  await f.owner.unsafe(fault);try{await refusedStartup(f.owner,environment);}finally{await f.owner.unsafe(restore);}
+ }
+ for(const [fault,restore,reason] of [
+  ['GRANT SELECT (digest) ON allura.schema_migrations TO allura_app','REVOKE SELECT (digest) ON allura.schema_migrations FROM allura_app','startup_target_invalid'],
+  ['GRANT UPDATE (digest) ON allura.schema_migrations TO allura_app','REVOKE UPDATE (digest) ON allura.schema_migrations FROM allura_app','startup_target_invalid'],
+  ['GRANT CREATE ON SCHEMA public TO allura_startup','REVOKE CREATE ON SCHEMA public FROM allura_startup','startup_ledger_invalid'],
+  ['GRANT USAGE ON SCHEMA public TO allura_startup WITH GRANT OPTION','REVOKE USAGE ON SCHEMA public FROM allura_startup','startup_ledger_invalid'],
+  ['CREATE SCHEMA startup_create_only; REVOKE ALL ON SCHEMA startup_create_only FROM PUBLIC,allura_startup; GRANT CREATE ON SCHEMA startup_create_only TO allura_startup',
+   'DROP SCHEMA startup_create_only','startup_ledger_invalid'],
+  ['CREATE VIEW public.startup_report AS SELECT id FROM allura.events; GRANT SELECT ON public.startup_report TO PUBLIC',
+   'DROP VIEW public.startup_report','startup_ledger_invalid'],
+  ['CREATE SEQUENCE allura.startup_sequence; GRANT USAGE ON SEQUENCE allura.startup_sequence TO allura_startup',
+   'DROP SEQUENCE allura.startup_sequence','startup_ledger_invalid'],
+  ['CREATE FUNCTION public.startup_report() RETURNS integer LANGUAGE SQL AS $$ SELECT 1 $$; GRANT EXECUTE ON FUNCTION public.startup_report() TO PUBLIC',
+   'DROP FUNCTION public.startup_report()','startup_ledger_invalid']
+ ] as const){
+  await f.owner.unsafe(fault);try{await refusedGuard(f.owner,f.app,environment,reason);}finally{await f.owner.unsafe(restore);}
+ }
+ expect(await exclusive()).toBe(true);
+},60000);
+
 test('packed core refuses occupied initialization elevated runtime roles and missing offline model',async()=>{
  const count=Number((await f.owner`SELECT count(*) AS n FROM allura.events`)[0].n),ownerUrl=await recoveryConnection(target),password=randomBytes(32).toString('hex');
- const denied=await run([process.execPath,'run','init:empty'],{...environment,ALLURA_INIT_DATABASE_URL:ownerUrl,ALLURA_INIT_APP_PASSWORD:password});expect(denied.exit).toBe(1);expect(denied.stderr).not.toContain(password);expect(Number((await f.owner`SELECT count(*) AS n FROM allura.events`)[0].n)).toBe(count);
+ const before=await startupInventory(f.owner);
+ const denied=await run([process.execPath,'run','init:empty'],{...environment,ALLURA_INIT_DATABASE_URL:ownerUrl,ALLURA_INIT_APP_PASSWORD:password,ALLURA_INIT_STARTUP_PASSWORD:randomBytes(32).toString('hex')});expect(denied.exit).toBe(1);expect(denied.stderr).not.toContain(password);expect(await startupInventory(f.owner)).toBe(before);expect(Number((await f.owner`SELECT count(*) AS n FROM allura.events`)[0].n)).toBe(count);
  await f.owner.unsafe('ALTER ROLE allura_app BYPASSRLS');try{const elevated=await run([process.execPath,'src/core-server.ts','config.json']);expect(elevated.exit).toBe(1);expect(elevated.stdout).not.toContain('listening');}finally{await f.owner.unsafe('ALTER ROLE allura_app NOBYPASSRLS');}
  const model=join(directory,'node_modules/.cache/allura-models');await rename(model,model+'-held');try{const missing=await run([process.execPath,'src/core-server.ts','config.json']);expect(missing.exit).toBe(1);expect(missing.stdout).not.toContain('listening');await expect(stat(model)).rejects.toThrow();}finally{await rename(model+'-held',model);}
 },60000);
@@ -209,5 +407,12 @@ test('packed core refuses tampered source before database work and never prints 
   const path=join(directory,file);try{await writeFile(path,original);await writeFile(manifestPath,JSON.stringify({...release,inputs:{...release.inputs,[file]:release.inputs[migration]}}));await expect(verifyCoreRelease(directory)).rejects.toThrow('core_release_integrity');}finally{await writeFile(manifestPath,manifestBytes);await rm(path);}
  }
  expect(await verifyCoreRelease(directory)).toEqual(release);
- const path=join(directory,'src/core-api.ts');expect((await stat(path)).isSymbolicLink()).toBe(false);await writeFile(path,(await readFile(path,'utf8'))+'\n// deliberate integrity fault\n');const denied=await run([process.execPath,'src/core-server.ts','config.json']);expect(denied.exit).toBe(1);expect(denied.stdout).not.toContain('listening');expect(denied.stderr).not.toContain(environment.ALLURA_DATABASE_URL!);expect(denied.stderr).not.toContain(environment.ALLURA_CURSOR_KEY!);
+ const verifier=join(directory,'src/core-startup.ts'),bytes=await readFile(verifier);
+ try{
+  await rm(verifier);await refusedStartup(f.owner,environment);
+  const init=await run([process.execPath,'src/core-init.ts'],environment,10000);
+  expect(init.exit).toBe(1);expect(init.stdout).toBe('');
+  expect(JSON.parse(init.stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});
+ }finally{await writeFile(verifier,bytes);}
+ const path=join(directory,'src/core-api.ts');expect((await stat(path)).isSymbolicLink()).toBe(false);await writeFile(path,(await readFile(path,'utf8'))+'\n// deliberate integrity fault\n');const denied=await run([process.execPath,'src/core-server.ts','config.json']);expect(denied.exit).toBe(1);expect(denied.stdout).not.toContain('listening');expect(denied.stderr).not.toContain(environment.ALLURA_DATABASE_URL!);expect(denied.stderr).not.toContain(environment.ALLURA_CURSOR_KEY!);expect(denied.stderr).not.toContain(environment.ALLURA_STARTUP_PASSWORD!);
 });
