@@ -9,7 +9,37 @@ export function validateModel(provider:Embedder):void{
 }
 export async function drainIndexBatch(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit=8,signal?:AbortSignal):Promise<{kind:'event'|'semantic';id:string;state:string}[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>8){throw new DecisionError('invalid');}validateModel(provider);
-  signal?.throwIfAborted();const candidates=await scopedTransaction(sql,identity,scope,'proposal:write',async tx=>await tx`SELECT * FROM allura.index_candidates(${scope.groupId},${scope.workspaceId}::uuid,${limit},${provider.identity.indexVersion})` as {kind:'event'|'semantic';id:string}[]);
+  signal?.throwIfAborted();
+  const candidates=await scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
+    const regular=await tx`SELECT * FROM allura.index_candidates(${scope.groupId},${scope.workspaceId}::uuid,${limit},${provider.identity.indexVersion})` as {kind:'event'|'semantic';id:string}[];
+    const remaining=limit-regular.length;
+    if(remaining<=0||provider.identity.indexVersion!==EMBEDDING.indexVersion){return regular;}
+    // Correction and restoration transactions create capture events without
+    // index_intents. Only the submitter's immutable receipts may supply missing
+    // work, and only for local MiniLM. Never broaden a remote provider's inputs.
+    signal?.throwIfAborted();
+    const supplemental=await tx`
+      WITH submissions AS (
+        SELECT event_id,receipt_text FROM allura.correction_receipts
+          WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid
+            AND actor_id=current_setting('allura.principal')::uuid
+        UNION ALL
+        SELECT event_id,receipt_text FROM allura.restoration_receipts
+          WHERE group_id=${scope.groupId} AND workspace_id=${scope.workspaceId}::uuid
+            AND actor_id=current_setting('allura.principal')::uuid
+      )
+      SELECT 'event' AS kind,s.event_id AS id FROM submissions s
+      LEFT JOIN allura.index_jobs j ON j.group_id=${scope.groupId}
+        AND j.workspace_id=${scope.workspaceId}::uuid AND j.source_kind='event'
+        AND j.source_id=s.event_id AND j.index_version=${provider.identity.indexVersion}
+      WHERE j.source_id IS NULL OR j.state='queued'
+        OR (j.state='processing' AND j.lease_until<=clock_timestamp())
+        OR (j.state='retry_wait' AND j.next_attempt_at<=clock_timestamp())
+      ORDER BY (s.receipt_text::jsonb->>'accepted_at')::timestamptz,s.event_id
+      LIMIT ${remaining}` as {kind:'event';id:string}[];
+    // claim_index remains the authority for eligibility and concurrent leases.
+    return [...regular,...supplemental];
+  });
   const results:{kind:'event'|'semantic';id:string;state:string}[]=[];
   for(const source of candidates){signal?.throwIfAborted();results.push({...source,...await captureIndex(sql,identity,scope,source.kind,source.id,provider,signal)});}
   return results;

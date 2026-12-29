@@ -1,6 +1,7 @@
 import { test, expect } from 'bun:test';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { createGateway, SerializedJsonReply, GatewayReply } from '../src/gateway.ts';
+import { bindDashboardPrincipal } from '../src/dashboard-api.ts';
 import type { AuthorityRecord, AuthorityStore } from '../src/authority.ts';
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const config = { issuer: 'https://fixture.cloudflareaccess.com', audience: 'fixture', keys: new Map([['key', publicKey]]) };
@@ -84,6 +85,22 @@ test('gateway rejects mixed identity on human routes before authority body or ha
     }
     expect(authorityCalls).toBe(0); expect(machineCalls).toBe(0); expect(handlerCalls).toBe(0);
   }
+
+  let writes = 0, admitted = 0;
+  const guarded = createGateway({ human: config, origin, store: {resolve: async () => ({...row, reviewApprove: true})}, machineLookup: async () => null, routes: [
+    bindDashboardPrincipal({ path: '/api/review/decision', method: 'POST', identity: 'human', action: 'review:approve',
+      admission: async () => { admitted++; }, handle: async () => { writes++; return {}; } }),
+  ] });
+  const command = (extra: Record<string,string>) => new Request(origin + '/api/review/decision' + query, { method:'POST', headers:{...headers,...extra}, body:'{}' });
+  const browser = {'Sec-Fetch-Dest':'empty'};
+  for (const extra of [browser, {...browser,'X-Allura-Expected-Principal':scope.workspaceId}, {'X-Allura-Expected-Principal':scope.workspaceId}] as Record<string,string>[]) {
+    const request = command(extra);
+    expect((await guarded(request)).status).toBe(403); expect(request.bodyUsed).toBe(false);
+  }
+  expect(writes).toBe(0); expect(admitted).toBe(0);
+  expect((await guarded(command({...browser,'X-Allura-Expected-Principal':row.principalId}))).status).toBe(200);
+  expect((await guarded(command({}))).status).toBe(200);
+  expect(writes).toBe(2); expect(admitted).toBe(2);
 });
 
 test('gateway bounds streamed body rejects malformed JSON and cross-site', async () => {

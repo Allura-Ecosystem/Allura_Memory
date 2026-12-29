@@ -33,6 +33,8 @@ test('browser graph contains invalid roots malformed responses and evidence deni
   const event=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{content:'Do not disclose raw graph evidence',idempotency_key:randomUUID()})).event_id;
   const p=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Readable graph memory',assertionKind:'observation',evidenceIds:[event]});
   const current=JSON.parse(await decideProposal(f.app,f.identities.reviewer,f.scope,{proposalId:p.id,reviewedProposalVersion:1,decision:'approve',rationale:'Checked source',evidenceIds:[event],operationKey:randomUUID()})).semantic_version_id;
+  await f.owner`INSERT INTO allura.workspace_grants(group_id,workspace_id,principal_id,role,issuer)
+   VALUES (${f.scope.groupId},${f.foreignWorkspace},${f.ids.curator},'viewer',${f.ids.author})`;
   const checks=await b.run({...b.data,current,missing:randomUUID(),foreign:f.foreignWorkspace},{},async({page,context,expect,data})=>{
    await context.addCookies([{name:'CF_Authorization',value:data.tokens.viewer,url:data.origin,httpOnly:true,secure:true,sameSite:'Strict'}]);await page.goto(data.origin+'/dashboard/graph?focus='+data.current);await page.getByLabel('Tenant namespace').fill(data.scope.groupId);await page.getByLabel('Workspace UUID').fill(data.scope.workspaceId);await page.getByRole('button',{name:'Open workspace',exact:true}).click();const map=page.getByRole('region',{name:'Memory Map explorer',exact:true});await expect(map).toContainText('Readable graph memory');await expect(page.getByLabel('Include source evidence',{exact:true})).toBeDisabled();expect(await page.getByText('Do not disclose raw graph evidence',{exact:true}).count()).toBe(0);
    await page.getByLabel('Root semantic UUID (optional)',{exact:true}).fill(data.missing);await page.getByRole('button',{name:'Reload graph',exact:true}).click();await expect(map).toContainText('Not found in the current authorized graph.');expect(await page.getByText('Readable graph memory',{exact:true}).count()).toBe(0);
@@ -42,6 +44,25 @@ test('browser graph contains invalid roots malformed responses and evidence deni
    const canvas=page.getByRole('region',{name:'Graph canvas',exact:true});await canvas.scrollIntoViewIfNeeded();const box=(await canvas.boundingBox())!;await page.mouse.move(box.x+20,box.y+400);await page.mouse.down();await page.mouse.move(box.x+100,box.y+400);await page.mouse.up();await expect(page.getByLabel('Graph camera')).toContainText('x 80');await page.getByRole('button',{name:'Pan left',exact:true}).click();await page.getByRole('button',{name:'Pan up',exact:true}).click();await page.getByRole('button',{name:'Pan down',exact:true}).click();await expect(page.getByLabel('Graph camera')).toContainText('x 0 · y 0');await page.getByRole('button',{name:'Zoom out',exact:true}).click();await expect(page.getByLabel('Graph camera')).toContainText('50%');
    await page.emulateMedia({forcedColors:'active',reducedMotion:'reduce'});await expect(map.getByRole('button',{name:'Select Readable graph memory current · v1',exact:true})).toBeVisible();await page.getByRole('button',{name:'List',exact:true}).click();await expect(page.getByRole('list',{name:'Graph nodes'})).toContainText('Readable graph memory');
    await page.getByLabel('Workspace UUID').fill(data.foreign);await page.getByRole('button',{name:'Open workspace',exact:true}).click();await expect(page.getByRole('alert')).toContainText('Access denied');expect(await page.getByText('Readable graph memory',{exact:true}).count()).toBe(0);expect(await page.getByText('Do not disclose raw graph evidence',{exact:true}).count()).toBe(0);
+
+   const connect=async(workspace:string)=>{
+    await page.getByLabel('Tenant namespace').fill(data.scope.groupId);await page.getByLabel('Workspace UUID').fill(workspace);
+    await page.getByRole('button',{name:'Open workspace',exact:true}).click();
+    await expect(map).toContainText('Current scoped graph loaded.');
+   };
+   const url=data.origin+'/dashboard/graph?focus='+data.current,root=page.getByLabel('Root semantic UUID (optional)',{exact:true});
+   await page.goto(url);await connect(data.scope.workspaceId);await expect(root).toHaveValue(data.current);
+   await context.clearCookies();await context.addCookies([{name:'CF_Authorization',value:data.tokens.curator,url:data.origin,httpOnly:true,secure:true,sameSite:'Strict'}]);
+   const posts:string[]=[];
+   page.on('request',r=>{if(new URL(r.url()).pathname==='/api/memory/graph'){posts.push(r.postData()??'');}});
+   await page.getByRole('button',{name:'Refresh current view',exact:true}).click();
+   await expect(page.getByLabel('Workspace status')).toContainText('Sign-in changed');
+   expect(posts).toEqual([]);await expect(map).toHaveCount(0);
+
+   await page.goto(url);await connect(data.scope.workspaceId);await expect(root).toHaveValue(data.current);
+   posts.length=0;await page.reload();await connect(data.foreign);
+   expect(new URL(page.url()).search).toBe('');await expect(root).toHaveValue('');
+   expect(posts.length).toBeGreaterThan(0);expect(posts.some(body=>body.includes(data.current))).toBe(false);
   });expect(checks).toBeGreaterThanOrEqual(20);
  }finally{await b.close();}
 },90000);

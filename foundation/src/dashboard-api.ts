@@ -3,7 +3,27 @@ import {actions,allowedRoleAction,AuthorityError} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
 import {type Route} from './gateway.ts';
 import {DecisionError} from './decisions.ts';
+import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute} from './dashboard-contract.ts';
+
+// Admission runs after authentication and grant resolution, before reading the
+// request body. Fetch metadata can require a guard, never confer authority.
+// Non-browser API callers can opt in without changing their payloads.
+export function bindDashboardPrincipal(route:Route):Route{
+ const kind=dashboardRoute(route.path);
+ if(route.identity!=='human'||(!kind&&route.path!=='/api/projection/delivery')){return route;}
+ return {...route,admission:async context=>{
+  const headers=context.request.headers,expected=headers.get(DASHBOARD_EXPECTED_PRINCIPAL);
+  const browserCommand=kind==='command'&&headers.get('Sec-Fetch-Dest')==='empty';
+  if((browserCommand||expected!==null)&&expected!==context.authority.principalId){
+   throw new AuthorityError('forbidden');
+  }
+  await route.admission?.(context);
+ }};
+}
 export function createDashboardRoutes(sql:SQL):Route[]{return [
+ // A member can request access before a content grant exists. Reveal only
+ // this member's own ID so confirmation can be bound to that same principal.
+ {path:'/api/access/identity',method:'GET',identity:'human',action:'tenant:member',handle:async c=>({principalId:c.authority.principalId})},
  {path:'/api/dashboard/context',method:'GET',identity:'human',action:'memory:read',handle:async c=>scopedTransaction(sql,c.identity,c.scope,'memory:read',async tx=>{
   const row=await new DatabaseStore(tx).resolve(c.identity,c.scope);if(!row||row.kind!=='human'){throw new AuthorityError('forbidden');}
   const [clock]=await tx`SELECT clock_timestamp() AS now`;

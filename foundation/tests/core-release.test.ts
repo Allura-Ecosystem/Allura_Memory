@@ -140,7 +140,18 @@ test('packed DOC-J01 through DOC-J06 journey preserves review atomicity replay p
   const second=new AlluraClient({endpoint,groupId:f.scope.groupId,workspaceId:f.scope.workspaceId,token:async()=>credential,allowLoopback:true});try{await second.connect();expect(await second.get({id:approved.semantic_version_id})).toMatchObject({id:approved.semantic_version_id,content:refreshed.summary,lifecycle:'current'});}finally{await second.close();}
   const correction=await value(await human('curator','/api/review/correction',{baseMemoryId:approved.semantic_version_id,expectedBaseVersion:'1',content:'Journey cobalt regulator setting three',rationale:'Revised interpretation of original evidence',evidenceIds:[receipt.event_id],operationKey:'journey-correction'}));const corrected=await value(await human('reviewer','/api/review/decision',{...request,proposalId:correction.proposal_id,reviewedProposalVersion:1,operationKey:'journey-correction-decision'}));
   await expect(agent.get({id:approved.semantic_version_id})).rejects.toThrow('not_found');expect((await agent.get({id:approved.semantic_version_id,history:true})).lifecycle).toBe('superseded');
-  const current=await agent.get({id:String(corrected.semantic_version_id)});expect(current.content).toBe('Journey cobalt regulator setting three');expect((await human('viewer','/api/memory/get',{id:corrected.semantic_version_id},f.foreignWorkspace)).status).toBe(403);for(let i=0;i<3;i++){await value(await human('curator','/api/index/drain',{}));}const updated=await value(await human('viewer','/api/memory/search',{query:'cobalt regulator',mode:'vector',limit:10}));expect(updated.used).toContain('vector');const currentIds=(updated.results as {id:string}[]).map(r=>r.id);expect(currentIds).toContain(String(corrected.semantic_version_id));expect(currentIds).not.toContain(approved.semantic_version_id);
+  const current=await agent.get({id:String(corrected.semantic_version_id)});expect(current.content).toBe('Journey cobalt regulator setting three');expect((await human('viewer','/api/memory/get',{id:corrected.semantic_version_id},f.foreignWorkspace)).status).toBe(403);
+  // Keep the ordinary semantic job first, then fill an otherwise empty drain
+  // with just the correction author's local evidence. Never repeat either job.
+  for(const expected of [
+   [{kind:'semantic',id:corrected.semantic_version_id,state:'succeeded'}],
+   [{kind:'event',id:correction.evidence_event_id,state:'succeeded'}],
+   []
+  ]){
+   const drained=await value(await human('curator','/api/index/drain',{}));
+   expect(drained.jobs).toEqual(expected);
+  }
+  const updated=await value(await human('viewer','/api/memory/search',{query:'cobalt regulator',mode:'vector',limit:10}));expect(updated.used).toContain('vector');const currentIds=(updated.results as {id:string}[]).map(r=>r.id);expect(currentIds).toContain(String(corrected.semantic_version_id));expect(currentIds).not.toContain(approved.semantic_version_id);
   const removed=await value(await human('author','/api/memory/delete',{memoryId:corrected.semantic_version_id,expectedHeadRevision:2,reason:'Journey fixture lifecycle validation',operationKey:'journey-delete'}));expect(removed.outcome).toBe('deprecated');await expect(agent.get({id:String(corrected.semantic_version_id)})).rejects.toThrow('not_found');expect((await agent.get({id:String(corrected.semantic_version_id),history:true})).lifecycle).toBe('deprecated');expect(await agent.get({kind:'receipt',id:String(receipt.receipt_id)})).toEqual(receipt);
   expect((await agent.search({query:'cobalt'})).results).toEqual([]);
  }finally{await agent.close();await stop();await f.owner`UPDATE allura.workspace_grants SET review_approve=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.author}::uuid`;}

@@ -31,6 +31,13 @@ test('index publishing and all retrieval paths bind the selected identity withou
   const f=await fixture(),provider:Embedder={identity:model,embed:async()=>[1,...Array<number>(383).fill(0)]};
   await captureIndex(f.sql,f.identity,scope,'event',source,provider);
   await drainIndexBatch(f.sql,f.identity,scope,provider);
+  const fallback=f.calls.filter(c=>c.sql.includes('allura.correction_receipts'));
+  expect(fallback).toHaveLength(model===EMBEDDING?1:0);
+  if(model===EMBEDDING){
+   expect(fallback[0]!.sql).toContain('allura.restoration_receipts');
+   expect(fallback[0]!.values).toContain(model.indexVersion);
+   expect(fallback[0]!.values.at(-1)).toBe(8);
+  }
   await searchIndex(f.sql,f.identity,scope,{query:'synthetic',mode:'vector',limit:1},provider);
   await searchFederated(f.sql,f.identity,scope,{query:'synthetic',status:'all'},provider);
   const health=await scopedHealth(f.sql,f.identity,scope,provider);expect(health.model).toEqual(model);

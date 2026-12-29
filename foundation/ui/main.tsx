@@ -1,4 +1,5 @@
-import {Component,useEffect,useRef,useState,type ReactNode} from 'react';
+import {Component,useEffect,useRef,useState,type ClipboardEvent,type ReactNode} from 'react';
+import {flushSync} from 'react-dom';
 import {createRoot} from 'react-dom/client';
 import {Confirm} from './controls.tsx';
 import {OAuthConsent} from './oauth-consent.tsx';
@@ -9,8 +10,8 @@ import {DeviceApproval} from './device-approval.tsx';
 import {MemoryMap} from './memory-map.tsx';
 import {ProjectionPanel} from './projection-panel.tsx';
 import {AppsPanel} from './apps-panel.tsx';
-import {DashboardTransport,DashboardError} from '../src/dashboard-transport.ts';
-import {DASHBOARD_ROUTES,parseDashboardLocation} from '../src/dashboard-contract.ts';
+import {DashboardTransport,DashboardError,parseDashboardPair} from '../src/dashboard-transport.ts';
+import {DASHBOARD_ROUTES,dashboardRoute,parseDashboardLocation} from '../src/dashboard-contract.ts';
 import {readDashboardContext,dashboardRows,dashboardNotice,knowledgeQuery,type DashboardSession} from '../src/dashboard-view.ts';
 import '@fontsource/ibm-plex-sans/latin-400.css';
 import '@fontsource/ibm-plex-sans/latin-600.css';
@@ -29,15 +30,67 @@ function App(){
  const [session,setSession]=useState<Session|null>(null),[model,setModel]=useState<Row|Row[]|null>(null),[detail,setDetail]=useState<Row|null>(null),[evidence,setEvidence]=useState<Row[]>([]),[notice,setNotice]=useState('Choose an authorized workspace.'),[busy,setBusy]=useState(false),[receipt,setReceipt]=useState<Row|null>(null);
  const [query,setQuery]=useState(''),[history,setHistory]=useState(false),[decision,setDecision]=useState('approve'),[rationale,setRationale]=useState(''),[retry,setRetry]=useState<{path:string;payload:Row}|null>(null);
  const [records,setRecords]=useState<Row[]>([]);
+ const [verified,setVerified]=useState(false),tenantInput=useRef<HTMLInputElement>(null);
+ // Draft fields can temporarily pair one tenant with another workspace.
+ // Only an explicit Open workspace submission can supply an access scope.
+ const [submittedScope,setSubmittedScope]=useState<Session['scope']|null>(null);
+ const [accessEpoch,setAccessEpoch]=useState(0),opening=useRef<string|null>(null);
  const client=useRef<DashboardTransport|null>(null),generation=useRef(0),menu=useRef<HTMLDetailsElement>(null);let page='overview',focus:string|undefined,appId:string|undefined,invalid=false;
  try{const parsed=parseDashboardLocation(location.path,location.search);page=parsed.page;focus=parsed.focus;appId=parsed.app;}catch{invalid=true;}
  const currentRoute=DASHBOARD_ROUTES.find(r=>r.page===page)!;
- const clear=()=>{generation.current++;setModel(null);setRecords([]);setDetail(null);setEvidence([]);setReceipt(null);setRetry(null);setRationale('');setBusy(false);setNotice('Loading…');};
+ const clear=()=>{generation.current++;setVerified(false);setModel(null);setRecords([]);setDetail(null);setEvidence([]);setReceipt(null);setRetry(null);setRationale('');setBusy(false);setNotice('Loading…');};
+ // Navigation may retain a search. A different workspace or sign-in must start clean.
+ function removeFocus(){
+  const url=new URL(window.location.href);
+  if(url.searchParams.has('focus')){
+   url.searchParams.delete('focus');window.history.replaceState(null,'',url);
+   setLocation({path:url.pathname,search:url.search});
+  }
+ }
+ function resetWorkspace({keepLink=false,keepAccessOutcome=false,keepSubmittedScope=false}={}){
+  const previous=client.current;client.current=null;previous?.close();opening.current=null;
+  clear();setSession(null);setQuery('');setHistory(false);setDecision('approve');
+  if(!keepAccessOutcome){setAccessEpoch(n=>n+1);}
+  if(!keepSubmittedScope){setSubmittedScope(null);}
+  if(!keepLink){removeFocus();}
+  setNotice('Workspace content cleared.');
+ }
+ function pasteScope(event:ClipboardEvent<HTMLInputElement>){
+  const raw=event.clipboardData.getData('text/plain');
+  if(/^[a-z0-9-]{1,87}$/.test(raw)){return;} // Native editing for individual values.
+  event.preventDefault();
+  if(client.current||submittedScope){resetWorkspace();}
+  const pair=parseDashboardPair(raw);
+  setGroup(pair?.groupId??'');setWorkspace(pair?.workspaceId??'');
+  setNotice(pair?'Review both fields and choose Open workspace.':'Paste only the tenant namespace and workspace UUID, separated by a space.');
+ }
+ function closeWorkspace(){
+  resetWorkspace();setGroup('');setWorkspace('');
+  setNotice('Workspace closed. Your identity provider may still be signed in.');tenantInput.current?.focus();
+ }
  const failure=(error:unknown)=>{const code=error instanceof DashboardError?error.code:'unknown';setNotice(({denied:'Access denied. Sign in again or ask for an explicit workspace grant.',conflict:'Conflict. This version changed. Reload before a new decision.',unknown:'Outcome unknown. No success or rollback is inferred.',stale:'The previous view was discarded.',invalid:'Invalid request. Check the supplied values.',unavailable:'Unavailable. Try again explicitly later.',not_found:'Not found in this authorized scope.'} as Record<string,string>)[code]??'Outcome unknown.');};
- const invoke=async(path:string,body?:Row)=>{if(!client.current){throw new DashboardError('denied');}return client.current.request(path,body);};
+ // A callback from an unmounted panel must never use its successor's transport.
+ const active=client.current;
+ const invoke=async(path:string,body?:Row)=>{
+  if(!session||!active||active!==client.current){throw new DashboardError('stale');}
+  if(dashboardRoute(path)==='command'){
+   // Don't transmit an old form or exact retry after a sign-in change. The
+   // server also checks our original principal if the cookie changes in flight.
+   const id=generation.current;
+   const current=readDashboardContext(await active.request('/api/dashboard/context'),session.scope);
+   if(id!==generation.current||active!==client.current||changedSignIn(current)){throw new DashboardError('stale');}
+  }
+  return active.request(path,body,path==='/api/dashboard/context'?undefined:session.principalId);
+ };
+ function changedSignIn(current:Session){
+  if(!session||current.principalId===session.principalId){return false;}
+  resetWorkspace();setNotice('Sign-in changed. Open the workspace again.');return true;
+ }
  async function load(target=page,cursor?:string){
-  if(!client.current||!session){return false;}clear();const id=generation.current;setBusy(true);setNotice('Loading…');
-  try{const current=readDashboardContext(await invoke('/api/dashboard/context'),session.scope);if(id!==generation.current){return false;}setSession(current);let result:unknown;
+  if(!active||active!==client.current||!session){return false;}clear();const id=generation.current;setBusy(true);setNotice('Loading…');
+  try{const current=readDashboardContext(await invoke('/api/dashboard/context'),session.scope);if(id!==generation.current){return false;}
+   if(changedSignIn(current)){return false;}
+   setSession(current);setVerified(true);let result:unknown;
    if(target==='overview'||target==='memories'){result=query.trim()?await invoke('/api/memory/search',knowledgeQuery(query,history)):await invoke('/api/memory/list',{limit:20,history,...(cursor?{cursor}:{})});}
    else if(target==='curator'){result=await invoke('/api/dashboard/proposals',{limit:20});}
    else if(target==='audit'){result=await invoke('/api/operations',{limit:100});}
@@ -48,15 +101,55 @@ function App(){
   }catch(error){if(id===generation.current){failure(error);}return false;}finally{if(id===generation.current){setBusy(false);}}
  }
  async function connect(){
-  clear();setSession(null);client.current?.close();const id=++generation.current;setBusy(true);setNotice('Checking current access…');let transport:DashboardTransport|undefined;
-  try{transport=new DashboardTransport(window.location.origin,{groupId:group,workspaceId:workspace},reason=>{clear();setSession(null);setBusy(false);setNotice(reason==='denied'?'Access denied. Sign in again or ask for an explicit workspace grant.':'Workspace content cleared.');});client.current=transport;const value=object(await transport.request('/api/dashboard/context'));
-   if(client.current!==transport){return;}setSession(readDashboardContext(value,{groupId:group,workspaceId:workspace}));setNotice('Current access verified.');
-  }catch(error){if(id===generation.current){failure(error);}}finally{if(id===generation.current){setBusy(false);}}
+  // An entry from a previous page lifetime is not a fresh explicit link.
+  // Its opaque opening marker cannot prove the scope after a reload.
+  const navigation=performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming|undefined;
+  const direct=!window.history.state?.opening&&navigation?.type==='navigate';
+  const sameScope=session?.scope.groupId===group&&session.scope.workspaceId===workspace;
+  resetWorkspace({keepLink:client.current?sameScope:direct});
+  const id=generation.current;setBusy(true);setNotice('Checking current access…');
+  try{
+   const transport=new DashboardTransport(window.location.origin,{groupId:group,workspaceId:workspace},reason=>{
+    if(client.current!==transport){return;}
+    resetWorkspace({keepSubmittedScope:reason==='denied'});
+    if(reason==='denied'){failure(new DashboardError('denied'));}
+   });
+   client.current=transport;setSubmittedScope({groupId:group,workspaceId:workspace});
+   const value=await transport.request('/api/dashboard/context');
+   if(client.current!==transport){return;}
+   const current=readDashboardContext(value,{groupId:group,workspaceId:workspace});
+   if(changedSignIn(current)){return;}
+   opening.current=crypto.randomUUID();
+   window.history.replaceState({opening:opening.current},'',window.location.href);
+   setSession(current);setNotice('Current access verified.');
+  }catch(error){if(id===generation.current){resetWorkspace();failure(error);}}finally{if(id===generation.current){setBusy(false);}}
  }
- useEffect(()=>{const pop=()=>{clear();setLocation({path:window.location.pathname,search:window.location.search});};window.addEventListener('popstate',pop);return()=>window.removeEventListener('popstate',pop);},[]);
- useEffect(()=>{if(session&&!invalid){void load().then(current=>{if(current&&focus&&['memories','curator'].includes(page)){void inspect({id:focus});}});}if(menu.current){menu.current.open=false;}},[page,session?.principalId,session?.scope.groupId,session?.scope.workspaceId,history,focus]);
- useEffect(()=>()=>client.current?.close(),[]);
- const navigate=(path:string)=>{clear();window.history.pushState(null,'',path);setLocation({path:window.location.pathname,search:window.location.search});document.getElementById('content')?.focus();};
+ useEffect(()=>{
+  const pop=(event:PopStateEvent)=>{
+   clear();
+   // Back/forward can revisit an older entry even after the visible URL was scrubbed.
+   if(!opening.current||event.state?.opening!==opening.current){removeFocus();}
+   setLocation({path:window.location.pathname,search:window.location.search});
+  };
+  // Another tab can change the browser identity without notifying this one.
+  // Unmount protected views before the document is frozen or cached.
+  const discard=()=>flushSync(closeWorkspace);
+  const visibility=()=>{if(document.visibilityState==='hidden'){discard();}};
+  const restore=(event:PageTransitionEvent)=>{if(event.persisted){discard();}};
+  window.addEventListener('popstate',pop);
+  window.addEventListener('pagehide',discard);
+  window.addEventListener('pageshow',restore);
+  document.addEventListener('visibilitychange',visibility);
+  return()=>{
+   window.removeEventListener('popstate',pop);
+   window.removeEventListener('pagehide',discard);
+   window.removeEventListener('pageshow',restore);
+   document.removeEventListener('visibilitychange',visibility);
+   client.current?.close();
+  };
+ },[]);
+ useEffect(()=>{if(session&&!invalid){void load().then(current=>{if(current&&focus&&['memories','curator'].includes(page)){void inspect({id:focus});}});}if(menu.current){menu.current.open=false;}},[location,session?.principalId,session?.scope.groupId,session?.scope.workspaceId,history]);
+ const navigate=(path:string)=>{clear();window.history.pushState({opening:opening.current},'',path);setLocation({path:window.location.pathname,search:window.location.search});document.getElementById('content')?.focus();};
  async function inspect(row:Row){
   setDetail(null);setEvidence([]);setReceipt(null);setRetry(null);setRationale('');const id=++generation.current;setBusy(true);
   try{const value=object(await invoke(page==='curator'?'/api/review/proposal':'/api/memory/get',page==='curator'?{proposalId:row.id}:{id:row.id,history}));if(id!==generation.current){return;}const linked:Row[]=[];
@@ -69,11 +162,15 @@ function App(){
 
  const can=(action:string)=>session?.actions.includes(action)===true;
  return <div className="shell"><a className="skip" href="#content">Skip to content</a><aside className="sidebar"><a href="/dashboard" aria-label="Allura Home" onClick={e=>{e.preventDefault();navigate('/dashboard');}}><img src="/assets/allura-lettermark.png" alt="Allura AL icon" width="64" height="64"/></a><p>A space for shared knowledge</p>{nav}<p className="muted">Evidence first.<br/>Independent human decisions.</p></aside><div className="column"><header><strong>Allura Memory</strong><details className="mobile-menu" ref={menu}><summary>Menu</summary>{nav}</details><span>{session?`Current role: ${session.role}`:'No workspace access verified'}</span></header><main id="content" tabIndex={-1}><h1>{currentRoute.label}</h1><p className="muted">Tenant and workspace → source → evidence → allowed action → receipt.</p>
-  <form className="scope" onSubmit={e=>{e.preventDefault();void connect();}}><label>Tenant namespace<input value={group} onChange={e=>setGroup(e.target.value)} autoComplete="off" required/></label><label>Workspace UUID<input value={workspace} onChange={e=>setWorkspace(e.target.value)} autoComplete="off" required/></label><button disabled={busy}>Open workspace</button></form>
+  <p id="scope-help">Enter both fields or paste the tenant namespace and workspace UUID together in either field, separated by a space. Review both before choosing Open workspace.</p>
+  <p id="scope-warning"><strong>Switching tabs or hiding this page closes the workspace and clears both fields and all unsaved changes.</strong></p>
+  <form className="scope" onSubmit={e=>{e.preventDefault();void connect();}}><label>Tenant namespace<input ref={tenantInput} aria-describedby="scope-help scope-warning" onPaste={pasteScope} value={group} onChange={e=>{if(client.current||submittedScope){resetWorkspace();}setGroup(e.target.value);}} autoComplete="off" required/></label><label>Workspace UUID<input aria-describedby="scope-help scope-warning" onPaste={pasteScope} value={workspace} onChange={e=>{if(client.current||submittedScope){resetWorkspace();}setWorkspace(e.target.value);}} autoComplete="off" required/></label><button disabled={busy}>Open workspace</button>
+   {(group||workspace||focus)&&<button type="button" onClick={closeWorkspace}>Close workspace</button>}
+  </form>
   {session&&<p className="scope-read"><strong>Active scope</strong> <code>{session.scope.groupId} / {session.scope.workspaceId}</code><br/><span>Identity: <code>{session.principalId}</code> · checked {session.observedAt}</span></p>}
   {invalid?<section role="alert"><h2>Invalid navigation</h2><p>No record was selected. Fractional, malformed or ambiguous identifiers are rejected.</p><a href="/dashboard" onClick={e=>{e.preventDefault();navigate('/dashboard');}}>Return Home</a></section>:<Boundary key={page}>
-   <p role={notice.startsWith('Access denied')?'alert':'status'} aria-label="Workspace status" aria-live="polite">{notice}</p>
-   {page==='settings'&&<AccessPanel key={`${group}/${workspace}`} groupId={group} workspaceId={workspace} onChanged={()=>{client.current?.close();setSession(null);}}/>}
+   <p role={notice.startsWith('Access denied')?'alert':'status'} aria-label="Workspace status" aria-live="polite" aria-atomic="true">{notice}</p>
+   {page==='settings'&&(session?verified:!busy)&&<AccessPanel key={accessEpoch} scope={submittedScope} principalId={session?.principalId} onChanged={()=>resetWorkspace({keepAccessOutcome:true,keepSubmittedScope:true})}/>}
    {session&&<><div className="toolbar"><button disabled={busy} onClick={()=>void load()}>Refresh current view</button>{busy&&<span>Loading…</span>}</div>
     {(page==='overview'||page==='memories')&&<><form className="toolbar" onSubmit={e=>{e.preventDefault();void load();}}><label>Search company knowledge<input value={query} onChange={e=>setQuery(e.target.value)} maxLength={2000}/></label><button disabled={busy}>Search</button><label className="check"><input type="checkbox" checked={history} onChange={e=>setHistory(e.target.checked)}/>Include immutable history</label></form><p>Capture evidence with an enrolled device or agent. Saving evidence does not approve knowledge.</p></>}
     {['overview','memories','curator'].includes(page)&&<div className="split"><section aria-label={page==='curator'?'Pending proposals':'Memory results'}>
@@ -85,14 +182,14 @@ function App(){
      <aside className="inspector" aria-label="Record inspector">{detail?<><h2>{page==='curator'?'Proposal details':'Memory details'}</h2><p>{text(detail.summary??detail.content)}</p><dl><dt>Exact version</dt><dd>{text(detail.version)}</dd><dt>Record</dt><dd><code>{text(detail.id)}</code></dd><dt>State</dt><dd>{text(detail.state??detail.lifecycle)}</dd></dl>{page==='curator'&&<><h3>Linked evidence</h3>{evidence.map(item=><section key={text(item.id)}><p>{text(object(item.payload).content)}</p><details><summary>Source technical details</summary><Json value={item}/></details></section>)}<label>Decision<select aria-label="Decision" value={decision} onChange={e=>setDecision(e.target.value)}><option value="approve">Approve exact version</option><option value="request_evidence">Request evidence</option><option value="reject">Reject</option></select></label><label>Decision reason<textarea value={rationale} onChange={e=>setRationale(e.target.value)} maxLength={4000}/></label><Confirm title="Confirm independent human decision" disabled={busy||!can('review:approve')||session.principalId===detail.requesterId||session.principalId===detail.producerId||!rationale.trim()||!evidence.length} confirm={()=>mutate('/api/review/decision',{proposalId:detail.id,reviewedProposalVersion:detail.version,evidenceIds:detail.evidenceIds,decision,rationale,operationKey:crypto.randomUUID()})}><p>{decision} · exact version {text(detail.version)}</p><p>{rationale}</p><p>The server rechecks independence, entitlement and the reviewed version. A stale decision writes nothing.</p></Confirm>{!can('review:approve')&&<p>Independent human approval entitlement is required.</p>}</>}<details><summary>Technical details</summary><Json value={detail}/></details></>:<p>Select a record to inspect its source and exact version.</p>}</aside></div>}
     {page==='governance'&&<section><h2>Evidence and access have different jobs</h2><p>Organization administration does not grant content access. Workspace grants are explicit. Semantic approval requires a separately entitled independent human.</p><p>Events and receipts are append-only. Corrections create immutable versions. No compliance certification is claimed.</p><h3>Current allowed actions</h3><ul>{session.actions.map(a=><li key={a}><code>{a}</code></li>)}</ul></section>}
     {page==='settings'&&<section><h2>Current workspace access</h2><p>No role switch or browser control can grant access. Access changes require the governed consent and independent-administrator workflow.</p><Json value={session}/><p>Work Board, runs and resource telemetry are unavailable; their deferred backends are not adopted.</p></section>}
-    {page==='graph'&&<MemoryMap key={`${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}`} invoke={invoke} canEvidence={can('evidence:read')} focus={focus}/>}
-    {['apps','settings','curator'].includes(page)&&<AppsPanel key={`apps-${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}/${appId??'all'}`} invoke={invoke} navigate={navigate} scope={session.scope} actorId={session.principalId} selected={appId} manage={page==='settings'} admin={can('workspace:grants:manage')}/>}
+    {verified&&page==='graph'&&<MemoryMap key={`${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}`} invoke={invoke} canEvidence={can('evidence:read')} focus={focus}/>}
+    {verified&&['apps','settings','curator'].includes(page)&&<AppsPanel key={`apps-${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}/${appId??'all'}`} invoke={invoke} navigate={navigate} scope={session.scope} actorId={session.principalId} selected={appId} manage={page==='settings'} admin={can('workspace:grants:manage')}/>}
     {page==='curator'&&can('proposal:write')&&<ProposalComposer key={`proposal-${generation.current}`} disabled={busy} mutate={mutate} scopeLabel={`${session.scope.groupId} / ${session.scope.workspaceId}`}/>}
     {page==='memories'&&detail&&can('proposal:write')&&<ProposalComposer key={`correction-${detail.id}-${detail.version}`} disabled={busy||detail.lifecycle!=='current'} memory={detail} mutate={mutate} scopeLabel={`${session.scope.groupId} / ${session.scope.workspaceId}`}/>}
     {page==='audit'&&<section><h2>Authorized operation observations</h2><p>At most100 recent scope-bound observations. This is not the entire audit history.</p>{records.length?<Json value={records}/>:<p>{model===null?'Observations not loaded.':'No observations returned.'}</p>}<button disabled={busy||!records.length} onClick={()=>{const id=generation.current;void invoke('/api/operations',{limit:100}).then(value=>{if(id!==generation.current){return;}const snapshot=dashboardRows('audit',value),url=URL.createObjectURL(new Blob([JSON.stringify({scope:session.scope,observations:snapshot},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='allura-observations.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}).catch(error=>{if(id===generation.current){failure(error);}});}}>Export visible observations</button></section>}
-    {page==='audit'&&can('audit:read')&&<ProjectionPanel key={`projection-${session.scope.workspaceId}-${generation.current}`} invoke={invoke} admin={can('workspace:grants:manage')}/>}
+    {verified&&page==='audit'&&can('audit:read')&&<ProjectionPanel key={`projection-${session.scope.workspaceId}-${generation.current}`} invoke={invoke} admin={can('workspace:grants:manage')}/>}
     {page==='embeddings'&&<section><h2>Observed search readiness</h2>{model?<Json value={model}/>:<p>Health unknown until a successful authorized probe.</p>}<Confirm title="Run one bounded indexing job" label="Review indexing action" disabled={busy||!can('proposal:write')} confirm={()=>mutate('/api/index/drain',{})}><p>Run at most one queued job. An empty result is not proof that all content is searchable.</p></Confirm></section>}
-    {page==='devices'&&<section><h2>Your scoped devices</h2><p>Enrollment and rotation use the Linux secure-store SDK. This browser never receives a device secret. Last seen and connection state are not observed by this service.</p>{records.length?records.map(row=><article key={text(row.deviceId)}><Json value={row}/><Confirm title="Revoke this device" label="Review revocation" disabled={busy||row.revoked===true} confirm={()=>mutate('/api/devices/command',{kind:'revoke',deviceId:row.deviceId,operationKey:crypto.randomUUID()})}><p>Revoke <code>{text(row.deviceId)}</code>. Existing device credentials will be denied.</p></Confirm></article>):<p>No devices returned for this owner.</p>}</section>}
+    {page==='devices'&&<section><h2>Your scoped devices</h2><p>Enrollment and rotation use the Linux secure-store SDK. This browser never receives a device secret. Last seen and connection state are not observed by this service.</p>{records.length?records.map(row=><article key={text(row.deviceId)}><Json value={row}/><Confirm title="Revoke this device" label="Review revocation" disabled={busy||row.revoked===true} confirm={()=>mutate('/api/devices/command',{kind:'revoke',deviceId:row.deviceId,operationKey:crypto.randomUUID()})}><p>Revoke <code>{text(row.deviceId)}</code>. Existing device credentials will be denied.</p></Confirm></article>):model&&!Array.isArray(model)&&Array.isArray(model.devices)&&model.truncated===false&&!model.degraded&&(!model.outcome||model.outcome==='succeeded')&&<p>No devices returned for this owner.</p>}</section>}
     {page==='devices'&&can('workspace:grants:manage')&&<DeviceApproval key={`${session.scope.workspaceId}-${generation.current}`} invoke={invoke} mutate={mutate} disabled={busy} scopeLabel={`${session.scope.groupId} / ${session.scope.workspaceId}`}/>}
     {retry&&<button disabled={busy} onClick={()=>void mutate(retry.path,retry.payload)}>{retry.path==='/api/review/decision'?'Retry exact decision':'Retry exact operation'}</button>}{receipt&&<section aria-label="Decision outcome"><h2>Server receipt</h2><Json value={receipt}/></section>}
    </>}

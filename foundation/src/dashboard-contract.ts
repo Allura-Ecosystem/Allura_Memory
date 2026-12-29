@@ -1,4 +1,20 @@
 import {type Action} from './authority.ts';
+// A stale browser can't act as a different signed-in person. This assertion
+// only narrows a server-authenticated request. It never supplies an identity.
+export const DASHBOARD_EXPECTED_PRINCIPAL='X-Allura-Expected-Principal';
+const commands=new Set([
+ '/api/access','/api/apps/configure','/api/devices/command','/api/index/drain','/api/memory/delete',
+ '/api/projection/authorize','/api/projection/process','/api/projection/revoke',
+ '/api/review/submit','/api/review/correction','/api/review/restoration','/api/review/decision',
+]);
+const getRoutes=new Set(['/api/access/identity','/api/apps','/api/dashboard/context','/api/health','/api/evidence','/api/projection/configuration']);
+const postReads=new Set(['/api/apps/view','/api/dashboard/proposals','/api/memory/list','/api/memory/get','/api/memory/search','/api/memory/graph','/api/memory/history','/api/review/proposal','/api/review/evidence','/api/operations']);
+export function dashboardRoute(path:string):'command'|'read'|'get'|undefined{
+ return commands.has(path)?'command':postReads.has(path)?'read':getRoutes.has(path)?'get':undefined;
+}
+export function validPrincipalId(value:unknown):value is string{
+ return typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+}
 // Navigation hints only: the server resolves current human authority on every request.
 export const DASHBOARD_ROUTES=Object.freeze([
  {page:'overview',path:'/dashboard',label:'Home',action:'memory:read'},
