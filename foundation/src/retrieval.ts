@@ -16,7 +16,7 @@ export async function auditRead(tx:TransactionSQL,scope:Scope,operation:'get'|'l
   await tx`INSERT INTO allura.read_audit(group_id,workspace_id,actor_id,operation,item_count,history) VALUES(${scope.groupId},${scope.workspaceId}::uuid,current_setting('allura.principal')::uuid,${operation},${count},${history})`;
   await tx`SELECT allura.observe_retrieval(${scope.groupId},${scope.workspaceId}::uuid,${outcome},${reason})`;
 }
-export function createRetrievalService(sql:SQL,cursorKey:Uint8Array){
+export function createListCursor(cursorKey:Uint8Array){
   if(cursorKey.byteLength<32){throw new Error('cursor key must have at least32 bytes');}const key=Buffer.from(cursorKey);
   const encode=(binding:string,lastId:string)=>{const payload=Buffer.from(JSON.stringify({v:1,binding,lastId,expires:Date.now()+900000})).toString('base64url');return `${payload}.${createHmac('sha256',key).update(payload).digest('base64url')}`;};
   const decode=(token:string,binding:string,scope:Scope):string=>{
@@ -28,6 +28,10 @@ export function createRetrievalService(sql:SQL,cursorKey:Uint8Array){
       if(value.v!==1||value.binding!==binding||!Number.isSafeInteger(value.expires)||value.expires<Date.now()||value.expires>Date.now()+900000||!idValid(scope,value.lastId)){throw new Error();}return value.lastId;
     }catch{throw new DecisionError('invalid');}
   };
+  return {encode,decode};
+}
+export function createRetrievalService(sql:SQL,cursorKey:Uint8Array){
+  const {encode,decode}=createListCursor(cursorKey);
   return {
     get:async(identity:Identity,scope:Scope,id:string,history=false):Promise<MemoryItem>=>{
       if(!idValid(scope,id)||typeof history!=='boolean'){throw new DecisionError('invalid');}

@@ -3,6 +3,7 @@ import {actions,allowedRoleAction,AuthorityError} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
 import {type Route} from './gateway.ts';
 import {DecisionError} from './decisions.ts';
+import {createListCursor} from './retrieval.ts';
 import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute} from './dashboard-contract.ts';
 
 // Admission runs after authentication and grant resolution, before reading the
@@ -20,7 +21,10 @@ export function bindDashboardPrincipal(route:Route):Route{
   await route.admission?.(context);
  }};
 }
-export function createDashboardRoutes(sql:SQL):Route[]{return [
+export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
+ // Core supplies its cursor key. The embedded app preview requests one page only.
+ const pages=cursorKey?createListCursor(cursorKey):null;
+ return [
  // A member can request access before a content grant exists. Reveal only
  // this member's own ID so confirmation can be bound to that same principal.
  {path:'/api/access/identity',method:'GET',identity:'human',action:'tenant:member',handle:async c=>({principalId:c.authority.principalId})},
@@ -30,10 +34,21 @@ export function createDashboardRoutes(sql:SQL):Route[]{return [
   return {scope:c.scope,principalId:row.principalId,kind:'human',role:row.role,actions:actions.filter(action=>allowedRoleAction(row.role,row.reviewApprove,'human',action)),observedAt:(clock.now as Date).toISOString()};
  })},
  {path:'/api/dashboard/proposals',method:'POST',identity:'human',action:'review:read',handle:async c=>{
-  const body=c.body!,limit=body.limit??20;if(Object.keys(body).some(k=>k!=='limit')||typeof limit!=='number'||!Number.isSafeInteger(limit)||limit<1||limit>20){throw new DecisionError('invalid');}
+  const body=c.body!,limit=body.limit??20,cursor=body.cursor;
+  if(Object.keys(body).some(k=>k!=='limit'&&k!=='cursor')||typeof limit!=='number'||!Number.isSafeInteger(limit)||limit<1||limit>20||
+     (cursor!==undefined&&(!pages||typeof cursor!=='string'))){throw new DecisionError('invalid');}
   return scopedTransaction(sql,c.identity,c.scope,'review:read',async tx=>{
-   const rows=await tx`SELECT s.id,s.current_version AS version,s.state,v.requester_id AS "requesterId",v.producer_id AS "producerId",left(v.summary,256) AS summary,length(v.summary)>256 AS "summaryTruncated" FROM allura.proposal_state s JOIN allura.proposal_versions v ON v.group_id=s.group_id AND v.workspace_id=s.workspace_id AND v.proposal_id=s.id AND v.version=s.current_version WHERE s.group_id=${c.scope.groupId} AND s.workspace_id=${c.scope.workspaceId}::uuid AND s.state IN('pending','needs_evidence') ORDER BY s.id LIMIT ${limit+1}`;
-   return {items:rows.slice(0,limit),hasMore:rows.length>limit};
+   const binding=JSON.stringify(['dashboard-proposals-v1',c.scope.groupId,c.scope.workspaceId,c.authority.principalId,limit]);
+   const after=cursor===undefined?null:pages!.decode(cursor,binding,c.scope);
+   const rows=await tx`SELECT s.id,s.current_version AS version,s.state,v.requester_id AS "requesterId",v.producer_id AS "producerId",
+     left(v.summary,256) AS summary,length(v.summary)>256 AS "summaryTruncated"
+     FROM allura.proposal_state s JOIN allura.proposal_versions v ON v.group_id=s.group_id AND v.workspace_id=s.workspace_id
+       AND v.proposal_id=s.id AND v.version=s.current_version
+     WHERE s.group_id=${c.scope.groupId} AND s.workspace_id=${c.scope.workspaceId}::uuid AND s.state IN('pending','needs_evidence')
+       AND (${after}::uuid IS NULL OR s.id>${after}::uuid)
+     ORDER BY s.id LIMIT ${limit+1}`;
+   const items=rows.slice(0,limit),hasMore=rows.length>limit;
+   return {items,hasMore,...(pages&&hasMore?{nextCursor:pages.encode(binding,items.at(-1).id)}:{})};
   });
  }},
 ];}

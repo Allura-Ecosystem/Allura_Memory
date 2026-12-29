@@ -4,6 +4,9 @@ import {readDashboardContext,dashboardRows,dashboardNotice,knowledgeQuery} from 
 test('dashboard presentation binds current context and rejects malformed scope or response shapes',()=>{
  const scope={groupId:'allura-view',workspaceId:randomUUID()},value={scope,kind:'human' as const,principalId:randomUUID(),role:'curator',actions:['memory:read','review:read'],observedAt:new Date().toISOString()};
  expect(readDashboardContext(value,scope)).toEqual(value);for(const bad of [{...value,scope:{...scope,workspaceId:randomUUID()}},{...value,kind:'machine'},{...value,role:'root'},{...value,actions:'memory:read'},{...value,principalId:'1.5'},{...value,observedAt:'yesterday'}]){expect(()=>readDashboardContext(bad,scope)).toThrow('dashboard_unknown');}
+ expect(dashboardRows('curator',{items:[{id:'review'}],hasMore:true,nextCursor:'continuation'})).toEqual([{id:'review'}]);
+ for(const nextCursor of ['',false,{},'x'.repeat(2001)]){expect(()=>dashboardRows('curator',{items:[],hasMore:true,nextCursor})).toThrow('dashboard_unknown');}
+ expect(()=>dashboardRows('curator',{items:[],hasMore:false,nextCursor:'stale'})).toThrow('dashboard_unknown');
  expect(dashboardRows('memories',{items:[],hasMore:false,nextCursor:null})).toEqual([]);expect(dashboardRows('curator',{items:[],hasMore:false})).toEqual([]);expect(dashboardRows('devices',{devices:[],truncated:false})).toEqual([]);expect(dashboardRows('audit',[])).toEqual([]);
  for(const bad of [{},null,{items:'private'},{items:[null],hasMore:false},{items:Array.from({length:21},()=>({id:'hidden'})),hasMore:false}]){expect(()=>dashboardRows('memories',bad)).toThrow('dashboard_unknown');}expect(()=>dashboardRows('devices',{devices:[]})).toThrow('dashboard_unknown');
 });

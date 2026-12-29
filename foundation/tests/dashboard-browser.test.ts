@@ -21,6 +21,13 @@ test('browser discards late inspector work and keeps evidence requests and rejec
     guardedId=(await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Review under one identity',assertionKind:'observation',evidenceIds:[eventId]})).id;
     return true;
    },
+   fillQueue:async()=>{
+    // The pending, guarded proposal plus these nineteen fill a single page.
+    for(let i=1;i<=19;i++){
+     await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Review item '+i,assertionKind:'observation',evidenceIds:[event]});
+    }
+    return event;
+   },
    untouched:async()=>{
     expect((await f.owner`SELECT state FROM allura.proposal_state WHERE group_id=${f.scope.groupId} AND id=${guardedId}`)[0].state).toBe('pending');
     expect(await f.owner`SELECT id FROM allura.decision_receipts WHERE group_id=${f.scope.groupId} AND proposal_id=${guardedId}`).toHaveLength(0);
@@ -74,6 +81,38 @@ test('browser discards late inspector work and keeps evidence requests and rejec
    await confirm.click();expect((await denied).status()).toBe(403);
    await expect(page.getByRole('alert')).toContainText('Access denied');
    await expect(retry).toHaveCount(0);expect(await action('untouched')).toBe(true);
+
+   // Lose one successful response. Reconcile across pages without resubmission.
+   const source=String(await action('fillQueue'));
+   await signIn(data.tokens.author);await page.goto(data.origin+'/dashboard/curator');
+   await page.getByLabel('Tenant namespace').fill(data.scope.groupId);await page.getByLabel('Workspace UUID').fill(data.scope.workspaceId);
+   await page.getByRole('button',{name:'Open workspace',exact:true}).click();
+   const queue=page.getByRole('region',{name:'Pending proposals'}),items=queue.locator('li button');
+   await expect(items).toHaveCount(20);
+   const title='Reconcile a lost proposal reply';
+   await page.getByLabel('Proposal summary',{exact:true}).fill(title);
+   await page.getByLabel('Proposal evidence UUIDs',{exact:true}).fill(source);
+   let submitted=0;
+   await page.route('**/api/review/submit?*',async route=>{
+    submitted++;const headers=await route.request().allHeaders();
+    const response=await route.fetch({headers:{...headers,Origin:data.origin,'Sec-Fetch-Site':'same-origin'}});
+    expect(response.status()).toBe(200);await route.abort('failed');
+   });
+   await page.getByRole('button',{name:'Review proposal',exact:true}).click();
+   await page.getByRole('button',{name:'Confirm decision',exact:true}).click();
+   await expect(page.getByLabel('Workspace status')).toContainText('Outcome unknown');
+   await expect(page.getByRole('button',{name:'Review proposal',exact:true})).toBeDisabled();
+   await page.getByRole('button',{name:'Refresh current view',exact:true}).click();
+   const next=queue.getByRole('button',{name:'Next page',exact:true});
+   await expect(next).toBeVisible();await expect(items).toHaveCount(20);
+   const names=await items.allTextContents();
+   await next.focus();await page.keyboard.press('Enter');
+   await expect(items).toHaveCount(1);await expect(next).toHaveCount(0);await expect(queue).toBeFocused();
+   const second=await items.allTextContents();
+   expect(new Set([...names,...second]).size).toBe(21);
+   expect([...names,...second].filter(name=>name===title)).toEqual([title]);
+   await items.first().click();await expect(page.getByRole('heading',{name:'Proposal details'})).toBeVisible();
+   expect(submitted).toBe(1);expect(await action('untouched')).toBe(true);
   });expect(checks).toBeGreaterThanOrEqual(13);
  }finally{await b.close();}
 },90000);

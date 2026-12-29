@@ -18,7 +18,12 @@ export function dashboardRows(page:string,value:unknown):DashboardRow[]{
   if(page==='devices'){list=v.devices;max=100;if(typeof v.truncated!=='boolean'){throw new DashboardError('unknown');}}
   else if(page==='memories'||page==='overview'||page==='curator'){
    if(Object.hasOwn(v,'results')&&page!=='curator'){list=v.results;if(typeof v.degraded!=='boolean'||!['succeeded','partial','failed'].includes(String(v.outcome))||!Array.isArray(v.paths)||typeof v.candidateTruncated!=='boolean'){throw new DashboardError('unknown');}}
-   else{list=v.items;if(typeof v.hasMore!=='boolean'){throw new DashboardError('unknown');}if(page!=='curator'&&(v.nextCursor!==null&&typeof v.nextCursor!=='string')){throw new DashboardError('unknown');}}
+   else{
+    list=v.items;if(typeof v.hasMore!=='boolean'){throw new DashboardError('unknown');}
+    if(page==='curator'){
+     if(v.nextCursor!==undefined&&(!v.hasMore||typeof v.nextCursor!=='string'||!v.nextCursor||v.nextCursor.length>2000)){throw new DashboardError('unknown');}
+    }else if(v.nextCursor!==null&&typeof v.nextCursor!=='string'){throw new DashboardError('unknown');}
+   }
   }else{return [];}
  }
  if(!Array.isArray(list)||list.length>max){throw new DashboardError('unknown');}return list.map(object);

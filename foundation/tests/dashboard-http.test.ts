@@ -46,7 +46,20 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   const a=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'x'.repeat(500),assertionKind:'observation',evidenceIds:[receipt.event_id]});await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Second real proposal',assertionKind:'observation',evidenceIds:[receipt.event_id]});
   const queue=await(await post('proposals',{limit:1})).json() as {items:Record<string,unknown>[];hasMore:boolean};expect(queue.items).toHaveLength(1);expect(queue.hasMore).toBe(true);
   const all=await(await post('proposals',{})).json() as {items:Record<string,unknown>[]};const item=all.items.find(v=>v.id===a.id)!;expect(item.version).toBe(a.version);expect(item.summaryTruncated).toBe(true);expect((item.summary as string).length).toBe(256);expect(item.state).toBe('pending');expect(item).not.toHaveProperty('evidenceIds');
+  const cursor=(queue as {nextCursor?:unknown}).nextCursor;
+  expect(typeof cursor).toBe('string');
+  const next=await post('proposals',{limit:1,cursor});expect(next.status).toBe(200);
+  expect(await next.json()).toEqual({items:all.items.slice(1),hasMore:false});
+  expect(queue.items).toEqual(all.items.slice(0,1));
+  for(const broken of ['',null,{},String(cursor)+'x','x'.repeat(2001)]){
+   expect((await post('proposals',{limit:1,cursor:broken})).status).toBe(400);
+  }
+  expect((await post('proposals',{limit:2,cursor})).status).toBe(400);
+  expect((await post('proposals',{limit:1,cursor},'reviewer')).status).toBe(400);
+  expect((await post('proposals',{limit:1,cursor},'viewer')).status).toBe(403);
+  expect((await fetch(url('proposals',f.foreignWorkspace),{method:'POST',headers:headers('curator'),body:JSON.stringify({limit:1,cursor})})).status).toBe(403);
   expect((await fetch(url('proposals',f.foreignWorkspace),{method:'POST',headers:headers('curator'),body:'{}'})).status).toBe(403);
   await f.owner`UPDATE allura.workspaces SET locked=true WHERE group_id=${f.scope.groupId} AND id=${f.scope.workspaceId}::uuid`;expect((await post('proposals',{})).status).toBe(403);
+  expect((await post('proposals',{limit:1,cursor})).status).toBe(403);
  }finally{await server.stop(true);await f.close();}
 },30000);
