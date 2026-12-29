@@ -1,4 +1,6 @@
 import {test,expect} from 'bun:test';
+import {type TransactionSQL} from 'bun';
+import {requireDatabaseTarget,requireStartupPassword} from '../src/core-startup.ts';
 import {generateKeyPairSync,randomBytes} from 'node:crypto';
 import {parseCoreConfig} from '../src/core-config.ts';
 const {publicKey,privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
@@ -34,4 +36,22 @@ test('OAuth configuration rejects ambiguous registration unsafe URLs and privile
 test('core configuration rejects missing secrets owner credentials remote databases and silent defaults',()=>{
  for(const env of [{},{...environment,ALLURA_CURSOR_KEY:'bad'},{...environment,ALLURA_DATABASE_URL:'postgres://postgres:synthetic-test-only@127.0.0.1:15432/allura_test'},{...environment,ALLURA_DATABASE_URL:'postgres://allura_app:synthetic-test-only@foreign.invalid/allura_test'},{...environment,ALLURA_DATABASE_URL:environment.ALLURA_DATABASE_URL+'?options=unsafe'}]){expect(()=>parseCoreConfig(config,env)).toThrow('core_configuration_invalid');}
  expect(()=>parseCoreConfig(null,environment)).toThrow('core_configuration_invalid');expect(()=>parseCoreConfig({...config,issuer:'https://foreign.invalid'},environment)).toThrow('core_configuration_invalid');
+});
+
+test('startup and initialization require the pinned connected server identity and distinct verifier credentials',async()=>{
+ const password=randomBytes(32).toString('hex'),owner=randomBytes(32).toString('hex'),app=randomBytes(32).toString('hex');
+ expect(requireStartupPassword(password,app,owner)).toBe(password);
+ for(const bad of [undefined,'',app,owner,'A'.repeat(64),'g'.repeat(64),'a'.repeat(63),password+'0',password+'\n']){
+  expect(()=>requireStartupPassword(bad,app,owner)).toThrow('startup_credentials_invalid');
+ }
+ for(const login of ['postgres','allura_app','allura_startup']){
+  const target=new URL(environment.ALLURA_DATABASE_URL);target.username=login;
+  const exact={version:'160015',name:'allura_test',role:login,login,started:'1234',address:'127.0.0.1',port:5432};
+  const probe=(row:unknown)=>requireDatabaseTarget((async()=>[row]) as unknown as TransactionSQL,target);
+  expect(await probe(exact)).toEqual(exact);
+  for(const invalid of [undefined,{...exact,version:'160014'},{...exact,version:'160016'},{...exact,version:'170000'},
+    {...exact,name:'foreign'},{...exact,role:'different'},{...exact,login:'different'},{...exact,address:null}]){
+   await expect(probe(invalid)).rejects.toThrow('startup_target_invalid');
+  }
+ }
 });

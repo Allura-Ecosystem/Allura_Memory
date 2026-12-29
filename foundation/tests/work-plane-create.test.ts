@@ -1,4 +1,5 @@
 import {test,expect} from 'bun:test';
+import { originalSources } from './original-sources.ts';
 import { randomUUID,randomBytes,generateKeyPairSync,sign,createHash } from 'node:crypto';
 import {authenticateHuman,authenticateMachine} from '../src/authentication.ts';
 import {SQL} from 'bun';
@@ -66,7 +67,7 @@ type Snapshot={row:string}[][];
 function recordSnapshotPhase(...samples:{phase:string;ms:number;tables?:{table:string;rows:number;bytes:number}[]}[]){console.log(JSON.stringify({workSnapshotPhases:{suite:'create',samples}}));}
 async function snapshot(f:Fixture):Promise<Snapshot>{
  const started=performance.now();
- const rows=await f.owner.unsafe<{table_index:number;row:string}[]>(snapshotTables.map((table,index)=>`SELECT ${index} AS table_index,to_jsonb(t)::text AS row FROM allura.${table} t`).join(' UNION ALL ')+' ORDER BY table_index,row');
+ const rows=await f.owner.unsafe<{table_index:number;row:string}[]>(snapshotTables.map((table,index)=>`SELECT ${index} AS table_index,to_jsonb(t)::text COLLATE "C" AS row FROM allura.${table} t`).join(' UNION ALL ')+' ORDER BY table_index,row');
  const fetched=performance.now(),result:Snapshot=snapshotTables.map(()=>[]);
  for(const {table_index,row} of rows){result[table_index]!.push({row});}
  const tables=result.map((rows,index)=>({table:snapshotTables[index]!,rows:rows.length,bytes:rows.reduce((n,{row})=>n+Buffer.byteLength(row),0)}));
@@ -265,7 +266,7 @@ test('work create additive schema preserves accepted transition history and exac
  const root=new URL('../../',import.meta.url).pathname,exported=await mkdtemp(join(tmpdir(),'allura-create-history-')),hashes:Record<string,string>={},admin=new SQL(target,{max:1}),database='create_history_'+randomUUID().replaceAll('-','');let f:Fixture|undefined,created=false;
  try{
   const archive=Bun.spawnSync(['git','archive',pin,'foundation'],{cwd:root});expect(archive.exitCode).toBe(0);expect(Bun.spawnSync(['tar','-x','-C',exported],{stdin:archive.stdout}).exitCode).toBe(0);
-  const files=Bun.spawnSync(['git','ls-tree','-r','--name-only',pin,'foundation'],{cwd:root});expect(files.exitCode).toBe(0);for(const path of files.stdout.toString().trim().split('\n')){const old=Bun.spawnSync(['git','show',`${pin}:${path}`],{cwd:root});expect(old.exitCode).toBe(0);const bytes=Buffer.from(await Bun.file(join(exported,path)).arrayBuffer());expect(bytes.equals(old.stdout)).toBe(true);hashes[path]=createHash('sha256').update(bytes).digest('hex');}
+  const files=Bun.spawnSync(['git','ls-tree','-r','--name-only',pin,'foundation'],{cwd:root});expect(files.exitCode).toBe(0);for await (const { path, original: old } of originalSources(root, pin, files.stdout.toString().trim().split('\n'))) {expect(old.exitCode).toBe(0);const bytes=Buffer.from(await Bun.file(join(exported,path)).arrayBuffer());expect(bytes.equals(old.stdout)).toBe(true);hashes[path]=createHash('sha256').update(bytes).digest('hex');}
   recordSnapshotPhase({phase:'historical-export',ms:performance.now()-historyStarted});
   await symlink(join(root,'foundation/node_modules'),join(exported,'foundation/node_modules'));await admin.unsafe(`CREATE DATABASE ${database}`);created=true;const url=new URL(target);url.pathname='/'+database;
   const legacy=await import(join(exported,'foundation/tests/lifecycle-fixture.ts')) as typeof import('./lifecycle-fixture.ts'),work=await import(join(exported,'foundation/src/work-plane.ts')) as typeof import('../src/work-plane.ts');f=await legacy.fixture('allura-create-history-'+randomUUID(),url.toString());const fx=f;

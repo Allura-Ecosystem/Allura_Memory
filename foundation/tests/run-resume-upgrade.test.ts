@@ -1,4 +1,5 @@
 import { test, expect } from 'bun:test';
+import { originalSources } from './original-sources.ts';
 import { SQL } from 'bun';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, symlink, rm } from 'node:fs/promises';
@@ -20,8 +21,8 @@ test('run revision four upgrade preserves genuine revision three decisions and r
     const archive = Bun.spawnSync(['git','archive',pin,'foundation'], { cwd: root }); expect(archive.exitCode).toBe(0);
     expect(Bun.spawnSync(['tar','-x','-C',exported], { stdin: archive.stdout }).exitCode).toBe(0);
     const files = Bun.spawnSync(['git','ls-tree','-r','--name-only',pin,'foundation'], { cwd: root }); expect(files.exitCode).toBe(0);
-    for (const path of files.stdout.toString().trim().split('\n')) {
-      const original = Bun.spawnSync(['git','show',`${pin}:${path}`], { cwd: root }); expect(original.exitCode).toBe(0);
+    for await (const { path, original } of originalSources(root, pin, files.stdout.toString().trim().split('\n'))) {
+      expect(original.exitCode).toBe(0);
       const bytes = Buffer.from(await Bun.file(join(exported,path)).arrayBuffer()); expect(bytes.equals(original.stdout)).toBe(true);
       hashes[path] = createHash('sha256').update(bytes).digest('hex');
     }

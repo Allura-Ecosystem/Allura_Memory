@@ -7,14 +7,16 @@ import {tmpdir} from 'node:os';
 import {createHash} from 'node:crypto';
 import {verifyCoreRelease,type CoreRelease} from '../src/core-release.ts';
 
-const required=['src/core-server.ts','src/core-init.ts','src/core-config.ts','src/core-api.ts','src/core-release.ts','src/embedding.ts','src/persistence.ts','src/dashboard-server.ts','dashboard/app.js','dashboard/app.css','dashboard/allura-lettermark.png','bun.lock','package.json'];
+const migrationRoot=fileURLToPath(new URL('../migrations/',import.meta.url));
+const migrations=(await readdir(migrationRoot)).sort().map(file=>'migrations/'+file);
+const required=[...migrations,'src/core-startup.ts','src/core-server.ts','src/core-init.ts','src/core-config.ts','src/core-api.ts','src/oauth-http.ts','src/core-release.ts','src/embedding.ts','src/persistence.ts','src/dashboard-server.ts','dashboard/app.js','dashboard/app.css','dashboard/allura-lettermark.png','bun.lock','package.json'];
 const digest=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 async function fixture(count:number,body:(root:string,release:CoreRelease)=>Promise<void>){
  const root=await mkdtemp(join(tmpdir(),'allura-release-integrity-'));
  try{
   const paths=[...required];for(let i=paths.length;i<count;i++){paths.push(`src/fixture-${String.fromCharCode(97+Math.floor(i/26),97+i%26)}.ts`);}
   const release:CoreRelease={contract:'allura-core-release-v1',version:'0.1.0-dev.1',sourceHead:'a'.repeat(40),sourceDirty:true,sourcePackageSha256:'b'.repeat(64),packScriptSha256:'c'.repeat(64),inputs:{}};
-  for(const file of paths){await mkdir(dirname(join(root,file)),{recursive:true});await writeFile(join(root,file),file);release.inputs[file]=digest(file);}
+  for(const file of paths){await mkdir(dirname(join(root,file)),{recursive:true});const bytes=file.startsWith('migrations/')?await readFile(new URL('../'+file,import.meta.url)):file;await writeFile(join(root,file),bytes);release.inputs[file]=digest(bytes);}
   await manifest(root,release);await body(root,release);
  }finally{await rm(root,{recursive:true,force:true});}
 }
@@ -149,4 +151,25 @@ test('core release rejects unlisted missing and nonfile dashboard assets',async(
 
 test('core release accepts valid 129 input filesystem package',async()=>{
  await fixture(129,async(root,release)=>{expect(Object.keys(release.inputs)).toHaveLength(129);expect(await verifyCoreRelease(root)).toEqual(release);});
+});
+
+test('core release binds the exact 35 migration files and startup verifier to shipped bytes',async()=>{
+ expect(migrations).toHaveLength(35);
+ expect(migrations[32]).toBe('migrations/033-work-plane-http-run8.sql');
+ await fixture(128,async(root,release)=>{
+  expect(await verifyCoreRelease(root)).toEqual(release);
+  const extra='migrations/036-unknown.sql';
+  await writeFile(join(root,extra),'extra');await denied(root);
+  release.inputs[extra]=digest('extra');await manifest(root,release);await denied(root);
+  delete release.inputs[extra];await rm(join(root,extra));
+  for(const file of ['src/core-startup.ts',migrations[0]!,migrations[32]!,migrations[34]!]){
+   const original=await readFile(join(root,file)),saved=release.inputs[file]!;
+   delete release.inputs[file];await manifest(root,release);await denied(root);
+   await rm(join(root,file));await denied(root);
+   await writeFile(join(root,file),'changed');release.inputs[file]=saved;await manifest(root,release);await denied(root);
+   if(file.startsWith('migrations/')){release.inputs[file]=digest('changed');await manifest(root,release);await denied(root);}
+   await writeFile(join(root,file),original);release.inputs[file]=saved;await manifest(root,release);
+  }
+  expect(await verifyCoreRelease(root)).toEqual(release);
+ });
 });

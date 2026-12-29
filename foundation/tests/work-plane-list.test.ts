@@ -1,4 +1,5 @@
 import {test,expect} from 'bun:test';
+import { originalSources } from './original-sources.ts';
 import {randomUUID,createHmac,createHash,randomBytes,generateKeyPairSync,sign} from 'node:crypto';
 import {SQL} from 'bun';
 import {mkdtemp,symlink,rm} from 'node:fs/promises';
@@ -39,7 +40,7 @@ type Snapshot={row:string}[][];
 function recordSnapshotPhase(...samples:{phase:string;ms:number;tables?:{table:string;rows:number;bytes:number}[]}[]){console.log(JSON.stringify({workSnapshotPhases:{suite:'list',samples}}));}
 async function snapshot(f:Fixture):Promise<Snapshot>{
  const started=performance.now();
- const rows=await f.owner.unsafe<{table_index:number;row:string}[]>(snapshotTables.map((table,index)=>`SELECT ${index} AS table_index,to_jsonb(t)::text AS row FROM allura.${table} t`).join(' UNION ALL ')+' ORDER BY table_index,row');
+ const rows=await f.owner.unsafe<{table_index:number;row:string}[]>(snapshotTables.map((table,index)=>`SELECT ${index} AS table_index,to_jsonb(t)::text COLLATE "C" AS row FROM allura.${table} t`).join(' UNION ALL ')+' ORDER BY table_index,row');
  const fetched=performance.now(),result:Snapshot=snapshotTables.map(()=>[]);
  for(const {table_index,row} of rows){result[table_index]!.push({row});}
  const tables=result.map((rows,index)=>({table:snapshotTables[index]!,rows:rows.length,bytes:rows.reduce((n,{row})=>n+Buffer.byteLength(row),0)}));
@@ -256,7 +257,7 @@ test('work list additive migration preserves accepted history and the exact revi
  try{
   const archive=Bun.spawnSync(['git','archive',pin,'foundation'],{cwd:root});expect(archive.exitCode).toBe(0);expect(Bun.spawnSync(['tar','-x','-C',exported],{stdin:archive.stdout}).exitCode).toBe(0);
   const files=Bun.spawnSync(['git','ls-tree','-r','--name-only',pin,'foundation'],{cwd:root});expect(files.exitCode).toBe(0);
-  for(const path of files.stdout.toString().trim().split('\n')){const original=Bun.spawnSync(['git','show',`${pin}:${path}`],{cwd:root});expect(original.exitCode).toBe(0);const bytes=Buffer.from(await Bun.file(join(exported,path)).arrayBuffer());expect(bytes.equals(original.stdout)).toBe(true);hashes[path]=createHash('sha256').update(bytes).digest('hex');}
+  for await (const { path, original } of originalSources(root, pin, files.stdout.toString().trim().split('\n'))) {expect(original.exitCode).toBe(0);const bytes=Buffer.from(await Bun.file(join(exported,path)).arrayBuffer());expect(bytes.equals(original.stdout)).toBe(true);hashes[path]=createHash('sha256').update(bytes).digest('hex');}
   await symlink(join(root,'foundation/node_modules'),join(exported,'foundation/node_modules'));
   await admin.unsafe(`CREATE DATABASE ${database}`);created=true;const url=new URL(target);url.pathname='/'+database;
   const oldFixture=await import(join(exported,'foundation/tests/lifecycle-fixture.ts')) as typeof import('./lifecycle-fixture.ts');
@@ -267,7 +268,7 @@ test('work list additive migration preserves accepted history and the exact revi
   expect(Bun.spawnSync(['mkdir','-p',targetExport]).exitCode).toBe(0);
   const targetArchive=Bun.spawnSync(['git','archive',targetPin,'foundation'],{cwd:root});expect(targetArchive.exitCode).toBe(0);expect(Bun.spawnSync(['tar','-x','-C',targetExport],{stdin:targetArchive.stdout}).exitCode).toBe(0);
   const targetFiles=Bun.spawnSync(['git','ls-tree','-r','--name-only',targetPin,'foundation'],{cwd:root});expect(targetFiles.exitCode).toBe(0);
-  for(const path of targetFiles.stdout.toString().trim().split('\n')){const original=Bun.spawnSync(['git','show',`${targetPin}:${path}`],{cwd:root});expect(original.exitCode).toBe(0);const bytes=Buffer.from(await Bun.file(join(targetExport,path)).arrayBuffer());expect(bytes.equals(original.stdout)).toBe(true);hashes['historical034/'+path]=createHash('sha256').update(bytes).digest('hex');}
+  for await (const { path, original } of originalSources(root, targetPin, targetFiles.stdout.toString().trim().split('\n'))) {expect(original.exitCode).toBe(0);const bytes=Buffer.from(await Bun.file(join(targetExport,path)).arrayBuffer());expect(bytes.equals(original.stdout)).toBe(true);hashes['historical034/'+path]=createHash('sha256').update(bytes).digest('hex');}
   await symlink(join(root,'foundation/node_modules'),join(targetExport,'foundation/node_modules'));
   const currentRuns=await import(join(targetExport,'foundation/src/runs.ts')) as typeof import('../src/runs.ts');
   const historicalContract=await import(join(targetExport,'foundation/src/run-contract.ts')) as typeof import('../src/run-contract.ts'),historicalPersistence=await import(join(targetExport,'foundation/src/persistence.ts')) as typeof import('../src/persistence.ts'),historicalAuth=await import(join(targetExport,'foundation/src/authentication.ts')) as typeof import('../src/authentication.ts'),historicalCore=await import(join(targetExport,'foundation/src/core-api.ts')) as typeof import('../src/core-api.ts');

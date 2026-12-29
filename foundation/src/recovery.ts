@@ -7,6 +7,7 @@ import {fileURLToPath} from 'node:url';
 import {createHash,randomUUID} from 'node:crypto';
 import {EMBEDDING} from './embedding.ts';
 import {verifyCoreRelease} from './core-release.ts';
+import {readMigrations} from './persistence.ts';
 import {recoveryConnection,startRecoveryDump,startRecoveryRestore,type RecoveryTarget} from './recovery-target.ts';
 import {collectRecoveryDiagnostic,RecoveryProcessError,type RecoveryDiagnostic} from './recovery-diagnostics.ts';
 const root=fileURLToPath(new URL('..',import.meta.url)),MAX=256*1024*1024;
@@ -15,7 +16,7 @@ type Manifest={format:'allura-recovery-v1';id:string;sourceTarget:string;created
 const hash=(v:Uint8Array|string)=>createHash('sha256').update(v).digest('hex');
 const sha=(v:unknown,n=64)=>typeof v==='string'&&v.length===n&&/^[0-9a-f]+$/.test(v);
 const keys=(v:unknown,names:string[])=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===names.length&&Object.keys(v).every(k=>names.includes(k));
-async function migrations():Promise<Migration[]>{const files=(await readdir(join(root,'migrations'))).filter(n=>/^(?:\d{3}-[a-z-]+\.sql|033-work-plane-http-run8\.sql)$/.test(n)).sort();return Promise.all(files.map(async(name,i)=>({version:i+1,digest:hash(await readFile(join(root,'migrations',name)))})));}
+async function migrations():Promise<Migration[]>{return (await readMigrations(root)).map(({version,digest})=>({version,digest}));}
 async function provenance():Promise<Manifest['source']>{
  const inputs:Record<string,string>={};for(const file of ['package.json','bun.lock',...(await readdir(join(root,'src'))).filter(n=>n.endsWith('.ts')).map(n=>'src/'+n)]){inputs[file]=hash(await readFile(join(root,file)));}
  if(await Bun.file(join(root,'release.json')).exists()){
@@ -67,7 +68,7 @@ async function restoreVerified(target:RecoveryTarget,manifestPath:string):Promis
    const [state]=await sql`SELECT (SELECT count(*)::integer FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema') AS objects,(SELECT count(*)::integer FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('public','information_schema')) AS schemas,(SELECT count(*)::integer FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema') AS functions,(SELECT count(*)::integer FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema') AS types,(SELECT count(*)::integer FROM pg_extension WHERE extname<>'plpgsql') AS extensions,(SELECT count(*)::integer FROM pg_roles WHERE rolname !~ '^pg_' AND rolname<>'postgres') AS roles`;
    if(Object.values(state).some(value=>value!==0)){throw new Error('recovery_target_not_empty');}
    const [role]=await sql`SELECT rolsuper,rolbypassrls,rolcanlogin FROM pg_roles WHERE rolname='allura_app'`;if(role){throw new Error('recovery_target_not_empty');}
-   await sql.unsafe('CREATE ROLE allura_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS');
+   await sql.unsafe('CREATE ROLE allura_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; CREATE ROLE allura_startup NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS');
    const started=performance.now(),process=startRecoveryRestore(target,snapshot);const [,diagnostic,exit]=await Promise.all([drain(process.stdout),collectRecoveryDiagnostic(process.stderr),process.exited]);if(exit!==0||diagnostic.readFailed){throw new RecoveryProcessError('restore',exit,process.signalCode,Math.round(performance.now()-started),diagnostic);}
    const restored=await sql`SELECT version,digest FROM allura.schema_migrations ORDER BY version`;if(JSON.stringify(restored.map((r:Migration)=>({version:r.version,digest:r.digest})))!==JSON.stringify(manifest.migrations)){throw new Error('recovery_schema');}
   }finally{await sql.close();}

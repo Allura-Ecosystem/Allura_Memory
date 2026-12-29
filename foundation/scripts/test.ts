@@ -14,6 +14,7 @@ const suites = [{requiredFile:'./tests/core-release-integrity.test.ts',minAssert
  'core release rejects absolute traversal backslash nested forbidden and nonfile input paths',
  'core release rejects unlisted missing and nonfile dashboard assets',
  'core release accepts valid 129 input filesystem package',
+ 'core release binds the exact 35 migration files and startup verifier to shipped bytes',
 ]},{requiredFile:'./tests/run-contract.test.ts',minAssertions:72,requiredCases:[
  'run revision seven admission preserves historical parser revisions',
  'run contract rejects authority policy and executable input overrides',
@@ -147,6 +148,7 @@ const suites = [{requiredFile:'./tests/core-release-integrity.test.ts',minAssert
   "work capability is disabled by default and only exact v1 enables human configuration",
  'core configuration binds loopback restricted login explicit origin and public RSA keys',
   'core configuration rejects missing secrets owner credentials remote databases and silent defaults',
+  'startup and initialization require the pinned connected server identity and distinct verifier credentials',
  ] }, {requiredFile:'./tests/machine-only.test.ts',minAssertions:60,requiredCases:[
  'explicit machine-only configuration needs no human credentials and permits only canonical numeric loopback origins',
  'machine-only transport matches its declared local origin and rejects explicit null mode',

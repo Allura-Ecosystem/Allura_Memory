@@ -2,6 +2,7 @@ import {test,expect} from 'bun:test';
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
+import {connect} from 'node:net';
 import {randomBytes,createHash} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -10,22 +11,58 @@ import {type OAuthTokens} from '@modelcontextprotocol/sdk/shared/auth.js';
 import {type FetchLike} from '@modelcontextprotocol/sdk/shared/transport.js';
 import {packCore} from '../scripts/pack-core.ts';
 import {fixture} from './lifecycle-fixture.ts';
+import {preparePackedCore,provisionFixtureVerifier} from './packed-core-fixture.ts';
+import {verifyCoreRelease} from '../src/core-release.ts';
+
+function probePort(port:number):Promise<string>{
+ return new Promise(resolve=>{
+  const socket=connect({host:'127.0.0.1',port});
+  socket.once('connect',()=>{socket.destroy();resolve('open');});
+  socket.once('error',(error:NodeJS.ErrnoException)=>resolve(error.code??'unknown'));
+  socket.setTimeout(500,()=>{socket.destroy();resolve('timeout');});
+ });
+}
 
 test('OAuth isolated core SDK discovers issuer exchanges tokens and closes its separate listener',async()=>{
  const f=await fixture(`allura-oauth-${randomBytes(8).toString('hex')}`),directory=await mkdtemp(join(tmpdir(),'allura-oauth-core-'));
- let child:ReturnType<typeof Bun.spawn>|undefined;
- const reservation=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null,{status:404})});const port=reservation.port!;await reservation.stop(true);
+ let child:ReturnType<typeof Bun.spawn>|undefined,provisioned=false;
+ const reserve=()=>Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null,{status:404})});
+ const reservation=reserve(),coreReservation=reserve(),port=reservation.port!,corePort=coreReservation.port!;
+ await Promise.all([reservation.stop(true),coreReservation.stop(true)]);
  const oauth={port,issuer:`http://127.0.0.1:${port}`,resource:'https://core.invalid/mcp',consentOrigin:'https://core.invalid',client:{clientId:'synthetic-desktop',name:'Synthetic desktop',redirectUris:['http://127.0.0.1:18444/callback'],actions:['memory:read','memory:capture','memory:delete']}};
  try{
   const artifact=await packCore();expect(Bun.spawnSync(['tar','-xzf',artifact.tarball,'-C',directory],{stdout:'pipe',stderr:'pipe'}).exitCode).toBe(0);
   const node=Bun.spawnSync(['node','-p','process.execPath'],{stdout:'pipe',stderr:'pipe'});expect(node.exitCode).toBe(0);
-  const env={PATH:[dirname(node.stdout.toString().trim()),dirname(process.execPath),process.env.PATH].join(':'),HOME:directory,TMPDIR:tmpdir(),BUN_INSTALL_CACHE_DIR:join(tmpdir(),'allura-core-dependency-cache'),ALLURA_DATABASE_URL:f.appUrl,ALLURA_CURSOR_KEY:randomBytes(32).toString('base64url')};
-  for(const command of ['install:frozen','prepare:model']){const p=Bun.spawn([process.execPath,'run',command],{cwd:directory,env,stdout:'pipe',stderr:'pipe',timeout:180000});await Promise.all([new Response(p.stdout).text(),new Response(p.stderr).text()]);expect(await p.exited).toBe(0);}
-  await writeFile(join(directory,'config.json'),JSON.stringify({origin:'https://core.invalid',issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,port:0,keys:[{kid:'key',pem:f.humanConfig.keys.get('key')!.export({type:'spki',format:'pem'}).toString()}],oauth}));
-  child=Bun.spawn([process.execPath,'src/core-server.ts','config.json'],{cwd:directory,env,stdout:'pipe',stderr:'pipe'});
-  const reader=(child.stdout as ReadableStream<Uint8Array>).getReader();let text='';const timeout=setTimeout(()=>child?.kill(),35000);
-  try{while(!text.includes('\n')){const next=await reader.read();if(next.done){break;}text+=new TextDecoder().decode(next.value);if(text.length>4096){throw new Error('readiness overflow');}}}finally{clearTimeout(timeout);reader.releaseLock();}
-  expect(JSON.parse(text.split('\n')[0]!)).toMatchObject({event:'listening',host:'127.0.0.1'});
+  const env:Record<string,string>={PATH:[dirname(node.stdout.toString().trim()),dirname(process.execPath),process.env.PATH].join(':'),HOME:directory,TMPDIR:tmpdir(),BUN_INSTALL_CACHE_DIR:join(tmpdir(),'allura-core-dependency-cache')};
+  await preparePackedCore(directory,env,await verifyCoreRelease(directory));
+  env.ALLURA_DATABASE_URL=f.appUrl;env.ALLURA_CURSOR_KEY=randomBytes(32).toString('base64url');
+  env.ALLURA_STARTUP_PASSWORD=await provisionFixtureVerifier(f.owner);provisioned=true;
+  await writeFile(join(directory,'config.json'),JSON.stringify({origin:'https://core.invalid',issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,port:corePort,keys:[{kid:'key',pem:f.humanConfig.keys.get('key')!.export({type:'spki',format:'pem'}).toString()}],oauth}));
+  let text='';const timeout=setTimeout(()=>child?.kill(),35000);
+  try{
+   child=await f.owner.begin(async gate=>{
+    await gate.unsafe('LOCK TABLE allura.schema_migrations IN ACCESS EXCLUSIVE MODE');
+    const running=Bun.spawn([process.execPath,'src/core-server.ts','config.json'],{cwd:directory,env,stdout:'pipe',stderr:'pipe'});
+    child=running;
+    const deadline=performance.now()+30000;
+    while(performance.now()<deadline && running.exitCode===null){
+     const [waiting]=await gate`SELECT pid FROM pg_locks WHERE locktype='relation'
+       AND relation='allura.schema_migrations'::regclass AND NOT granted
+       AND pg_backend_pid()=ANY(pg_blocking_pids(pid))`;
+     if(waiting){
+      expect((await gate`SELECT usename FROM pg_stat_activity WHERE pid=${waiting.pid}`)[0]?.usename).toBe('allura_startup');
+      expect(await Promise.all([probePort(corePort),probePort(port)])).toEqual(['ECONNREFUSED','ECONNREFUSED']);
+      return running;
+     }
+     await Bun.sleep(10);
+    }
+    throw new Error('verifier did not wait on the ledger lock');
+   });
+   const reader=(child.stdout as ReadableStream<Uint8Array>).getReader();
+   try{while(!text.includes('\n')){const next=await reader.read();if(next.done){break;}text+=new TextDecoder().decode(next.value);if(text.length>4096){throw new Error('readiness overflow');}}}finally{reader.releaseLock();}
+  }finally{clearTimeout(timeout);}
+  expect(JSON.parse(text.split('\n')[0]!)).toMatchObject({event:'listening',host:'127.0.0.1',port:corePort});
+  expect((await fetch(`http://127.0.0.1:${corePort}/health/live`)).status).toBe(200);
   const response=await fetch(`${oauth.issuer}/.well-known/oauth-authorization-server`).catch(()=>null);
   expect(response?.status).toBe(200);
   const metadata=await response!.json() as Record<string,unknown>;
@@ -98,5 +135,7 @@ test('OAuth isolated core SDK discovers issuer exchanges tokens and closes its s
   try{while(!disabledText.includes('\n')){const next=await disabledReader.read();if(next.done){break;}disabledText+=new TextDecoder().decode(next.value);if(disabledText.length>4096){throw new Error('readiness overflow');}}}finally{clearTimeout(disabledDeadline);disabledReader.releaseLock();}
   const ready=JSON.parse(disabledText.split('\n')[0]!);expect(ready.event).toBe('listening');expect(await fetch(oauth.issuer).then(()=>true,()=>false)).toBe(false);expect((await fetch(`http://127.0.0.1:${ready.port}/api/oauth/consent`,{headers})).status).toBe(404);
   child.kill('SIGTERM');expect(await child.exited).toBe(0);child=undefined;
- }finally{if(child){child.kill('SIGTERM');await child.exited;}await f.close();await rm(directory,{recursive:true,force:true});}
+ }finally{if(child){child.kill('SIGTERM');await child.exited;}try{
+   if(provisioned){await f.owner.unsafe('REVOKE SELECT (version,digest) ON allura.schema_migrations FROM allura_startup; REVOKE USAGE ON SCHEMA allura FROM allura_startup; DROP ROLE allura_startup');}
+  }finally{await f.close();await rm(directory,{recursive:true,force:true});}}
 },240000);
