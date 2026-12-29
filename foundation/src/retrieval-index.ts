@@ -32,8 +32,9 @@ export function semanticVectorWindow(sql:SQL,vector:number[]){
       DESC NULLS LAST,e.id LIMIT ${nativeWindow+1}`;
 }
 
-export async function rankedVectors(sql:SQL,scope:Scope,history:boolean,query:string,provider:Embedder,limit:number,
-  events:readonly {id:string;content:string;embedding:number[]}[],signal?:AbortSignal){
+export async function rankedVectors<E extends {id:string;content:string;embedding:number[]}>(
+  sql:SQL,scope:Scope,history:boolean,query:string,provider:Embedder,limit:number,events:readonly E[],signal?:AbortSignal
+){
   let pending:Promise<VectorCandidate[]>|undefined;
   try{
     return await boundedIndexWork(async workSignal=>{
@@ -54,8 +55,18 @@ export async function rankedVectors(sql:SQL,scope:Scope,history:boolean,query:st
       finally{workSignal.removeEventListener('abort',cancel);pending=undefined;}
       workSignal.throwIfAborted();
       const semantics=selected.slice(0,nativeWindow);
-      const hits=await nativeSearch([...semantics,...events],vector,limit,query,workSignal);
-      return {semantics,hits,missing:selected[0]?.missing??false,truncated:selected.length>nativeWindow};
+      // Source IDs can coincide between semantic and event
+      // tables. Keep scores and literal exceptions bound to the indexed row.
+      const indexed=new Map<string,{kind:'semantic';row:VectorCandidate}|{kind:'evidence';row:E}>();
+      for(const row of semantics){if(row.embedding!==null){indexed.set('semantic:'+row.id,{kind:'semantic',row});}}
+      for(const row of events){indexed.set('evidence:'+row.id,{kind:'evidence',row});}
+      const vectors=Array.from(indexed,([id,{row}])=>({id,content:row.content,embedding:row.embedding}));
+      const native=vectors.length?await nativeSearch(vectors,vector,limit,query,workSignal):[];
+      const hits=native.map(hit=>{
+        const source=indexed.get(hit.id)!;
+        return {...source,id:source.row.id,score:hit.score};
+      });
+      return {semantics,hits,used:vectors.length>0,missing:selected[0]?.missing??false,truncated:selected.length>nativeWindow};
     },signal);
   }finally{
     // A deadline can win the race with SQL cancellation. Settle any outstanding
@@ -73,7 +84,7 @@ export async function nativeSearch(rows:readonly {id:string;embedding:number[]|n
     if(!entries.length){return [];}
     await db.insertBatch(entries);
     signal?.throwIfAborted();
-    const literal=literalQuery.trim().toLowerCase(),exact=new Set(literal?rows.filter(row=>row.content?.toLowerCase().includes(literal)).map(row=>row.id):[]);
+    const literal=literalQuery.trim().toLowerCase(),exact=new Set(literal?rows.filter(row=>row.embedding!==null&&row.content?.toLowerCase().includes(literal)).map(row=>row.id):[]);
     return (await db.search({vector:Float32Array.from(query),k:Math.min(entries.length,limit)})).map(row=>({id:row.id,score:Math.max(0,Math.min(1,1-row.score))})).filter(row=>row.score>=VECTOR_RETRIEVAL_POLICY.minimumSimilarity||exact.has(row.id));
   }finally{await rm(directory,{recursive:true,force:true});}
 }
@@ -89,7 +100,7 @@ export async function searchIndex(sql:SQL,identity:Identity,scope:Scope,input:In
       try{
         const ranked=await tx.savepoint(save=>rankedVectors(save,scope,input.history??false,input.query,provider,Math.max(input.limit,20),[],signal));
         for(const row of ranked.semantics){byId.set(row.id,row);}
-        vectors=ranked.hits;result.used.push('vector');result.candidateTruncated=ranked.truncated;
+        vectors=ranked.hits;if(ranked.used){result.used.push('vector');}result.candidateTruncated=ranked.truncated;
         if(ranked.missing){result.degraded=true;result.reason='index_incomplete';}
       }catch(error){
         if(error instanceof AuthorityError||(error instanceof Error&&error.message==='forbidden')){throw new AuthorityError('forbidden');}

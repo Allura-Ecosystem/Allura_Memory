@@ -9,7 +9,8 @@ import {EMBEDDING,loadLocalEmbedder,type Embedder} from '../src/embedding.ts';
 import {searchFederated} from '../src/retrieval-federation.ts';
 import {createRetrievalGateway} from '../src/retrieval-api.ts';
 import {deleteMemory} from '../src/lifecycle.ts';
-import {appendEvent} from '../src/persistence.ts';
+import {appendEvent,scopedTransaction} from '../src/persistence.ts';
+import {nativeSearch} from '../src/retrieval-index.ts';
 let f:Awaited<ReturnType<typeof fixture>>,provider:Embedder,event:string,memory:string;
 beforeAll(async()=>{
  f=await fixture('allura-federation');provider=await loadLocalEmbedder();
@@ -37,6 +38,29 @@ test('live indexed evidence preserves cosine score and explicit unknown confiden
  expect((await searchFederated(f.app,f.identities.machine,f.scope,{query:'fresh needle',status:'all',min_score:0},provider)).results).toEqual([]);
  let calls=0;const counted:Embedder={identity:EMBEDDING,embed:async text=>{calls++;return provider.embed(text);}};
  for(const limit of [0,101,NaN,Infinity,null]){await expect(searchFederated(f.app,f.identities.machine,f.scope,{query:'fresh needle',status:'all',limit} as never,counted)).rejects.toThrow('invalid');}expect(calls).toBe(0);
+
+ // A UUID is unique within its own source table. A literal match in a missing
+ // semantic vector cannot lift unrelated evidence above the cosine floor.
+ const p=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'aquarium',assertionKind:'observation',evidenceIds:[event]});
+ const shared:string=JSON.parse(await decideProposal(f.app,f.identities.reviewer,f.scope,{proposalId:p.id,reviewedProposalVersion:1,decision:'approve',rationale:'Same UUID fixture',evidenceIds:[event],operationKey:randomUUID()})).semantic_version_id;
+ await scopedTransaction(f.app,f.identities.machine,f.scope,'memory:capture',async tx=>{
+  await tx`INSERT INTO allura.events(group_id,workspace_id,id,actor_id,kind,payload) VALUES(
+    ${f.scope.groupId},${f.scope.workspaceId}::uuid,${shared}::uuid,current_setting('allura.principal')::uuid,'capture','{"content":"unrelated"}')`;
+ });
+ const semantic=[1,...Array<number>(383).fill(0)],evidence=[0.25,Math.sqrt(0.9375),...Array<number>(382).fill(0)];
+ const model:Embedder={identity:EMBEDDING,embed:async text=>text==='unrelated'||text==='volcano'?evidence:semantic};
+ expect(await nativeSearch([{id:shared,content:'aquarium',embedding:null},{id:shared,content:'unrelated',embedding:evidence}],semantic,5,'aquarium')).toEqual([]);
+ for(const kind of ['event','semantic'] as const){
+  expect((await captureIndex(f.app,f.identities.machine,f.scope,kind,shared,model)).state).toBe('succeeded');
+ }
+ for(const [query,kind,content,approval] of [['fish tank','semantic','aquarium','approved'],['volcano','evidence','unrelated','unapproved']] as const){
+  const found=await searchFederated(f.app,f.identities.machine,f.scope,{query,status:'all'},model);
+  expect(found.degraded).toBe(false);
+  const same=found.results.filter(row=>row.id===shared);
+  expect(same).toHaveLength(1);
+  expect(same[0]).toMatchObject({kind,content,approval,scoreKind:'cosine_similarity'});
+  expect(same[0]!.score).toBeGreaterThan(0.99);
+ }
 });
 test('federation reports real path failures without presenting raw fallback as native readiness',async()=>{
  const broken:Embedder={identity:EMBEDDING,embed:async()=>{throw new Error('private model failure');}};
