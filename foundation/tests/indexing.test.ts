@@ -6,7 +6,7 @@ import {submitProposal} from '../src/proposals.ts';
 import {decideProposal} from '../src/decisions.ts';
 import {EMBEDDING,loadLocalEmbedder,validateVector,type Embedder} from '../src/embedding.ts';
 import {captureIndex,drainIndexBatch} from '../src/indexing.ts';
-import {searchIndex} from '../src/retrieval-index.ts';
+import {searchIndex,semanticVectorWindow,nativeSearch} from '../src/retrieval-index.ts';
 import {scopedTransaction,appendEvent} from '../src/persistence.ts';
 import {deleteMemory} from '../src/lifecycle.ts';
 let f:Awaited<ReturnType<typeof fixture>>,embedder:Embedder,event:string,memory:string;
@@ -23,6 +23,25 @@ test('real pinned offline model produces normalized vectors and native semantic 
   expect((await captureIndex(f.app,f.identities.machine,f.scope,'semantic',memory,embedder)).state).toBe('succeeded');
   const results=await searchIndex(f.app,f.identities.viewer,f.scope,{query:'pet feline',mode:'vector',limit:5},embedder);
   expect(results.used).toEqual(['vector']);expect(results.results[0]?.id).toBe(memory);expect(results.results[0]!.score).toBeGreaterThan(0);expect(results.degraded).toBe(false);
+
+  // A projected ranking fixture, independent of model quality. The only four
+  // matches straddle the old newest-256 cut and include the very oldest row.
+  const query=[1,...Array<number>(383).fill(0)];
+  const selected=await f.owner<{id:string;embedding:number[];missing:boolean}[]>`
+    WITH scores AS (
+      SELECT n,CASE n WHEN 1000 THEN 1.0 WHEN 257 THEN 0.95 WHEN 256 THEN 0.90 WHEN 255 THEN 0.85 ELSE 0 END AS score
+      FROM generate_series(1,1000) AS positions(n)
+    ), eligible AS (
+      SELECT n::text AS id,now()-n*interval '1 second' AS created_at,
+        CASE WHEN n<>999 THEN ARRAY[score::real,sqrt(1-score*score)::real]||array_fill(0::real,ARRAY[382]) END AS embedding
+      FROM scores ORDER BY created_at DESC
+    ) ${semanticVectorWindow(f.owner,query)}`;
+  const expected=['1000','257','256','255'];
+  expect(selected).toHaveLength(257);
+  expect(selected[0]?.missing).toBe(true);
+  expect(selected.slice(0,4).map(row=>row.id)).toEqual(expected);
+  const nearest=await nativeSearch(selected.slice(0,256),query,5);
+  expect(nearest.map(hit=>hit.id)).toEqual(expected);
 });
 
 test('index current scope and raw source entitlement deny before provider work',async()=>{
