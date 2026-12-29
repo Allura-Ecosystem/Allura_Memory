@@ -140,7 +140,20 @@ test('real browser reviews signed scoped evidence and preserves stale denial and
    await page.getByRole('link',{name:'Company Knowledge',exact:true}).click();await page.getByLabel('Search company knowledge').fill('Handbook');const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/memory/search');await page.getByRole('button',{name:'Search',exact:true}).click();expect((await response).status()).toBe(200);await page.getByRole('button',{name:'Handbook onboarding rule',exact:true}).click();await expect(page.getByRole('heading',{name:'Memory details'})).toBeVisible();
    const focused=await page.getByRole('complementary',{name:'Record inspector'}).locator('dd code').innerText();
    await fs.mkdir(data.screenshots,{recursive:true});await page.screenshot({path:path.join(data.screenshots,'memories-desktop.png'),fullPage:true});await page.setViewportSize({width:390,height:844});await page.screenshot({path:path.join(data.screenshots,'memories-phone.png'),fullPage:true});expect(await page.evaluate(()=>{const w=globalThis as unknown as {document:{documentElement:{scrollWidth:number}};innerWidth:number};return w.document.documentElement.scrollWidth<=w.innerWidth;})).toBe(true);
-   await action('demote');await page.getByRole('button',{name:'Refresh current view',exact:true}).click();await expect(page.getByText('Current role: viewer',{exact:true})).toBeVisible();await page.getByText('Menu',{exact:true}).click();await page.getByRole('link',{name:'Security & Trust',exact:true}).click();await expect(page.getByRole('heading',{name:'Security & Trust',exact:true})).toBeVisible();
+   const priorHistory=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/memory/search');
+   await page.getByLabel('Include immutable history').check();expect((await priorHistory).status()).toBe(200);
+   await expect(page.getByRole('button',{name:'Refresh current view',exact:true})).toBeEnabled();
+   await page.getByLabel('Search company knowledge').fill('Prior role private query');
+   const staleRequests:string[]=[];
+   page.on('request',r=>{if(new URL(r.url()).pathname.startsWith('/api/memory/')){staleRequests.push(r.url());}});
+   await action('demote');await page.getByRole('button',{name:'Refresh current view',exact:true}).click();await expect(page.getByText('Current role: viewer',{exact:true})).toBeVisible();
+   await expect(page.getByLabel('Workspace status')).toContainText('Previous content cleared');
+   await expect(page.getByLabel('Search company knowledge')).toHaveValue('');
+   await expect(page.getByLabel('Include immutable history')).not.toBeChecked();
+   await expect(page.getByText('Handbook onboarding rule',{exact:true})).toHaveCount(0);
+   expect(new URL(page.url()).pathname).toBe('/dashboard');expect(new URL(page.url()).search).toBe('');
+   expect(staleRequests).toEqual([]);
+   await page.getByText('Menu',{exact:true}).click();await page.getByRole('link',{name:'Security & Trust',exact:true}).click();await expect(page.getByRole('heading',{name:'Security & Trust',exact:true})).toBeVisible();
    await expect(page.getByRole('status',{name:'Workspace status',exact:true})).toHaveText('Fetched from the authorized service. Not a live stream.');await action('revoke');await page.getByRole('button',{name:'Refresh current view',exact:true}).click();await expect(page.getByRole('alert')).toContainText('Access denied');expect(await page.getByText('Handbook onboarding rule',{exact:true}).count()).toBe(0);
    await page.goto(data.origin+'/dashboard/graph?focus=1.5');await expect(page.getByRole('alert')).toContainText('Invalid navigation');await page.getByRole('link',{name:'Return Home',exact:true}).click();await expect(page.getByRole('heading',{name:'Home',exact:true})).toBeVisible();expect(errors).toEqual([]);
 
@@ -247,7 +260,9 @@ test('real operator drafts correction and exports only freshly authorized audit 
    await page.getByRole('button',{name:'Refresh current view',exact:true}).click();await page.getByRole('button',{name:'Operator submitted knowledge',exact:true}).click();await page.getByLabel('Decision reason').fill('Must not approve own proposal');await expect(page.getByRole('button',{name:'Review decision',exact:true})).toBeDisabled();
    await action('approve');await page.getByRole('link',{name:'Company Knowledge',exact:true}).click();await page.getByRole('button',{name:'Operator submitted knowledge',exact:true}).click();await page.getByLabel('Correction text',{exact:true}).fill('Operator corrected knowledge');await page.getByLabel('Correction evidence UUIDs',{exact:true}).fill(data.eventId);await page.getByLabel('Correction reason',{exact:true}).fill('More precise interpretation');await page.getByRole('button',{name:'Review correction',exact:true}).click();await page.getByRole('button',{name:'Confirm decision',exact:true}).click();await expect(page.getByText('Server receipt',{exact:true})).toBeVisible();expect(await action('correction')).toBe(true);
    await page.getByRole('link',{name:'Audit & Operations',exact:true}).click();const downloadPromise=page.waitForEvent('download');await page.getByRole('button',{name:'Export visible observations',exact:true}).click();const download=await downloadPromise,exportPath=path.join(data.dir,'observations.json');await download.saveAs(exportPath);const result=JSON.parse(await fs.readFile(exportPath,'utf8'));expect(result.scope).toEqual(data.scope);expect(result.observations.length).toBeGreaterThan(0);
-   let downloads=0;page.on('download',()=>{downloads++;});await action('demote');await page.getByRole('button',{name:'Export visible observations',exact:true}).click();await expect(page.getByRole('alert')).toContainText('Access denied');expect(downloads).toBe(0);
+   let exportsAfterChange=0;
+   page.on('request',r=>{if(new URL(r.url()).pathname==='/api/operations'){exportsAfterChange++;}});
+   let downloads=0;page.on('download',()=>{downloads++;});await action('demote');await page.getByRole('button',{name:'Export visible observations',exact:true}).click();await expect(page.getByRole('alert')).toContainText('Access denied');expect(downloads).toBe(0);expect(exportsAfterChange).toBe(0);
   });expect(checks).toBeGreaterThanOrEqual(10);
  }finally{await b.close();}
 },90000);

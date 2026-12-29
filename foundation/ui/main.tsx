@@ -12,8 +12,8 @@ import {MemoryMap} from './memory-map.tsx';
 import {ProjectionPanel} from './projection-panel.tsx';
 import {AppsPanel} from './apps-panel.tsx';
 import {DashboardTransport,DashboardError,parseDashboardPair} from '../src/dashboard-transport.ts';
-import {DASHBOARD_ROUTES,dashboardRoute,parseDashboardLocation} from '../src/dashboard-contract.ts';
-import {readDashboardContext,dashboardRows,dashboardNotice,knowledgeQuery,type DashboardSession} from '../src/dashboard-view.ts';
+import {DASHBOARD_ROUTES,parseDashboardLocation} from '../src/dashboard-contract.ts';
+import {readDashboardContext,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,type DashboardSession} from '../src/dashboard-view.ts';
 import '@fontsource/ibm-plex-sans/latin-400.css';
 import '@fontsource/ibm-plex-sans/latin-600.css';
 import '@fontsource/ibm-plex-mono/latin-400.css';
@@ -36,6 +36,7 @@ function App(){
  // Only an explicit Open workspace submission can supply an access scope.
  const [submittedScope,setSubmittedScope]=useState<Session['scope']|null>(null);
  const [accessEpoch,setAccessEpoch]=useState(0),opening=useRef<string|null>(null);
+ const skipHomeLoad=useRef<DashboardTransport|null>(null);
  const client=useRef<DashboardTransport|null>(null),generation=useRef(0),menu=useRef<HTMLDetailsElement>(null);let page='overview',focus:string|undefined,appId:string|undefined,invalid=false;
  try{const parsed=parseDashboardLocation(location.path,location.search);page=parsed.page;focus=parsed.focus;appId=parsed.app;}catch{invalid=true;}
  const currentRoute=DASHBOARD_ROUTES.find(r=>r.page===page)!;
@@ -49,7 +50,7 @@ function App(){
   }
  }
  function resetWorkspace({keepLink=false,keepAccessOutcome=false,keepSubmittedScope=false}={}){
-  const previous=client.current;client.current=null;previous?.close();opening.current=null;
+  const previous=client.current;client.current=null;skipHomeLoad.current=null;previous?.close();opening.current=null;
   clear();setSession(null);setQuery('');setHistory(false);setDecision('approve');
   if(!keepAccessOutcome){setAccessEpoch(n=>n+1);}
   if(!keepSubmittedScope){setSubmittedScope(null);}
@@ -78,31 +79,66 @@ function App(){
  const failure=(error:unknown)=>{const code=error instanceof DashboardError?error.code:'unknown';setNotice(({denied:'Access denied. Sign in again or ask for an explicit workspace grant.',conflict:'Conflict. This version changed. Reload before a new decision.',unknown:'Outcome unknown. No success or rollback is inferred.',stale:'The previous view was discarded.',invalid:'Invalid request. Check the supplied values.',unavailable:'Unavailable. Try again explicitly later.',not_found:'Not found in this authorized scope.'} as Record<string,string>)[code]??'Outcome unknown.');};
  // A callback from an unmounted panel must never use its successor's transport.
  const active=client.current;
- const invoke=async(path:string,body?:Row)=>{
-  if(!session||!active||active!==client.current){throw new DashboardError('stale');}
-  if(dashboardRoute(path)==='command'){
-   // Don't transmit an old form or exact retry after a sign-in change. The
-   // server also checks our original principal if the cookie changes in flight.
-   const id=generation.current;
-   const current=readDashboardContext(await active.request('/api/dashboard/context'),session.scope);
-   if(id!==generation.current||active!==client.current||changedSignIn(current)){throw new DashboardError('stale');}
-  }
-  return active.request(path,body,path==='/api/dashboard/context'?undefined:session.principalId);
- };
- function changedSignIn(current:Session){
-  if(!session||current.principalId===session.principalId){return false;}
-  resetWorkspace();setNotice('Sign-in changed. Open the workspace again.');return true;
+ function createTransport(scope:Session['scope']){
+  const transport=new DashboardTransport(window.location.origin,scope,reason=>{
+   if(client.current!==transport){return;}
+   resetWorkspace({keepSubmittedScope:reason==='denied'});
+   if(reason==='denied'){failure(new DashboardError('denied'));}
+  });
+  return transport;
  }
- async function load(target=page,cursor?:string){
+ function changedAccess(current:Session,manual=false){
+  if(!session||sameDashboardAccess(session,current)){return false;}
+  if(current.principalId!==session.principalId){
+   resetWorkspace();setNotice('Sign-in changed. Open the workspace again.');return true;
+  }
+  // Only an explicit refresh may display reduced access in a new Home view.
+  // Unmount the entire previous view before installing a new transport. Do
+  // not follow its link, load records, or reuse a cursor, history or draft.
+  if(manual&&current.actions.every(action=>session.actions.includes(action))){
+   flushSync(()=>{
+    resetWorkspace({keepLink:true});
+    window.history.replaceState(null,'','/dashboard');
+    setLocation({path:'/dashboard',search:''});
+   });
+   const fresh=createTransport(current.scope);
+   client.current=fresh;skipHomeLoad.current=fresh;opening.current=crypto.randomUUID();
+   window.history.replaceState({opening:opening.current},'','/dashboard');
+   setSession(current);setSubmittedScope(current.scope);setVerified(true);
+   setNotice('Permissions changed. Previous content cleared. Refresh Home to load current records.');
+  }else{
+   resetWorkspace();setNotice('Access denied. Permissions changed. Open the workspace again.');
+  }
+  return true;
+ }
+ // Recheck the whole access snapshot before sending a protected request.
+ // The original principal remains pinned at server admission and disclosure.
+ async function authorize(manual=false){
+  if(!session||!active||active!==client.current){throw new DashboardError('stale');}
+  const id=generation.current;
+  let current:Session;
+  try{current=readDashboardContext(await active.request('/api/dashboard/context'),session.scope);}
+  catch(error){
+   if(id===generation.current&&client.current===active){lostSession();}
+   throw error;
+  }
+  if(id!==generation.current||client.current!==active||changedAccess(current,manual)){throw new DashboardError('stale');}
+  const request=(path:string,body?:Row)=>{
+   if(id!==generation.current||client.current!==active){throw new DashboardError('stale');}
+   return active.request(path,body,current.principalId);
+  };
+  return {current,request};
+ }
+ const invoke=async(path:string,body?:Row)=>(await authorize()).request(path,body);
+ async function load(target=page,cursor?:string,manual=false){
   if(!active||active!==client.current||!session){return false;}clear();const id=generation.current;setBusy(true);setNotice('Loading…');
-  try{const current=readDashboardContext(await invoke('/api/dashboard/context'),session.scope);if(id!==generation.current){return false;}
-   if(changedSignIn(current)){return false;}
+  try{const {current,request}=await authorize(manual);if(id!==generation.current){return false;}
    setSession(current);setVerified(true);let result:unknown;
-   if(target==='overview'||target==='memories'){result=query.trim()?await invoke('/api/memory/search',knowledgeQuery(query,history)):await invoke('/api/memory/list',{limit:20,history,...(cursor?{cursor}:{})});}
-   else if(target==='curator'){result=await invoke('/api/dashboard/proposals',{limit:20,...(cursor?{cursor}:{})});}
-   else if(target==='audit'){result=await invoke('/api/operations',{limit:100});}
-   else if(target==='embeddings'){result=await invoke('/api/health');}
-   else if(target==='devices'){result=await invoke('/api/devices/command',{kind:'list'});}
+   if(target==='overview'||target==='memories'){result=query.trim()?await request('/api/memory/search',knowledgeQuery(query,history)):await request('/api/memory/list',{limit:20,history,...(cursor?{cursor}:{})});}
+   else if(target==='curator'){result=await request('/api/dashboard/proposals',{limit:20,...(cursor?{cursor}:{})});}
+   else if(target==='audit'){result=await request('/api/operations',{limit:100});}
+   else if(target==='embeddings'){result=await request('/api/health');}
+   else if(target==='devices'){result=await request('/api/devices/command',{kind:'list'});}
    else{result=null;}
    if(id!==generation.current){return false;}const fetchedRows=result===null?[]:dashboardRows(target,result);setRecords(fetchedRows);setModel(result===null?null:Array.isArray(result)?rows(result):object(result));setNotice(dashboardNotice(result));return true;
   }catch(error){if(id===generation.current){failure(error);}return false;}finally{if(id===generation.current){setBusy(false);}}
@@ -116,16 +152,12 @@ function App(){
   resetWorkspace({keepLink:client.current?sameScope:direct});
   const id=generation.current;setBusy(true);setNotice('Checking current access…');
   try{
-   const transport=new DashboardTransport(window.location.origin,{groupId:group,workspaceId:workspace},reason=>{
-    if(client.current!==transport){return;}
-    resetWorkspace({keepSubmittedScope:reason==='denied'});
-    if(reason==='denied'){failure(new DashboardError('denied'));}
-   });
+   const transport=createTransport({groupId:group,workspaceId:workspace});
    client.current=transport;setSubmittedScope({groupId:group,workspaceId:workspace});
    const value=await transport.request('/api/dashboard/context');
    if(client.current!==transport){return;}
    const current=readDashboardContext(value,{groupId:group,workspaceId:workspace});
-   if(changedSignIn(current)){return;}
+   if(changedAccess(current)){return;}
    opening.current=crypto.randomUUID();
    window.history.replaceState({opening:opening.current},'',window.location.href);
    setSession(current);setNotice('Current access verified.');
@@ -160,7 +192,7 @@ function App(){
    return watchSession(session,()=>{if(client.current===active){lostSession();}});
   }
  },[session,active]);
- useEffect(()=>{if(session&&!invalid){void load().then(current=>{if(current&&focus&&['memories','curator'].includes(page)){void inspect({id:focus});}});}if(menu.current){menu.current.open=false;}},[location,session?.principalId,session?.scope.groupId,session?.scope.workspaceId,history]);
+ useEffect(()=>{if(session&&active&&skipHomeLoad.current===active){skipHomeLoad.current=null;}else if(session&&!invalid){void load().then(current=>{if(current&&focus&&['memories','curator'].includes(page)){void inspect({id:focus});}});}if(menu.current){menu.current.open=false;}},[location,session?.principalId,session?.scope.groupId,session?.scope.workspaceId,history]);
  const navigate=(path:string)=>{clear();window.history.pushState({opening:opening.current},'',path);setLocation({path:window.location.pathname,search:window.location.search});document.getElementById('content')?.focus();};
  async function inspect(row:Row){
   setDetail(null);setEvidence([]);setReceipt(null);setRetry(null);setRationale('');const id=++generation.current;setBusy(true);
@@ -182,8 +214,8 @@ function App(){
   {session&&<p className="scope-read"><strong>Active scope</strong> <code>{session.scope.groupId} / {session.scope.workspaceId}</code><br/><span>Identity: <code>{session.principalId}</code> · checked {session.observedAt}</span></p>}
   {invalid?<section role="alert"><h2>Invalid navigation</h2><p>No record was selected. Fractional, malformed or ambiguous identifiers are rejected.</p><a href="/dashboard" onClick={e=>{e.preventDefault();navigate('/dashboard');}}>Return Home</a></section>:<Boundary key={page}>
    <p role={notice.startsWith('Access denied')?'alert':'status'} aria-label="Workspace status" aria-live="polite" aria-atomic="true">{notice}</p>
-   {page==='settings'&&(session?verified:!busy)&&<AccessPanel key={accessEpoch} scope={submittedScope} principalId={session?.principalId} onLost={()=>{if(!client.current){lostSession();}}} onChanged={()=>resetWorkspace({keepAccessOutcome:true,keepSubmittedScope:true})}/>}
-   {session&&<><div className="toolbar"><button disabled={busy} onClick={()=>void load()}>Refresh current view</button>{busy&&<span>Loading…</span>}</div>
+   {page==='settings'&&(session?verified:!busy)&&<AccessPanel key={accessEpoch} scope={submittedScope} principalId={session?.principalId} authorize={authorize} onLost={()=>{if(!client.current){lostSession();}}} onChanged={()=>resetWorkspace({keepAccessOutcome:true,keepSubmittedScope:true})}/>}
+   {session&&<><div className="toolbar"><button disabled={busy} onClick={()=>void load(page,undefined,true)}>Refresh current view</button>{busy&&<span>Loading…</span>}</div>
     {(page==='overview'||page==='memories')&&<><form className="toolbar" onSubmit={e=>{e.preventDefault();void load();}}><label>Search company knowledge<input value={query} onChange={e=>setQuery(e.target.value)} maxLength={2000}/></label><button disabled={busy}>Search</button><label className="check"><input type="checkbox" checked={history} onChange={e=>setHistory(e.target.checked)}/>Include immutable history</label></form><p>Capture evidence with an enrolled device or agent. Saving evidence does not approve knowledge.</p></>}
     {['overview','memories','curator'].includes(page)&&<div className="split"><section tabIndex={-1} aria-busy={busy} aria-label={page==='curator'?'Pending proposals':'Memory results'}>
      {page==='curator'&&<p>Proposals are listed by record ID. New proposals can appear on any page. Refresh starts at the first page.</p>}

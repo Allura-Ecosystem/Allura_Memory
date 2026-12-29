@@ -14,7 +14,7 @@ async function accessIdentity(client:DashboardTransport){
  if(!result||!validPrincipalId(result.principalId)){throw new DashboardError('unknown');}
  return result.principalId;
 }
-export function AccessPanel({scope,principalId,onChanged,onLost}:{scope:Scope|null;principalId:string|undefined;onChanged:()=>void;onLost:()=>void}){
+export function AccessPanel({scope,principalId,authorize,onChanged,onLost}:{authorize:()=>Promise<unknown>;scope:Scope|null;principalId:string|undefined;onChanged:()=>void;onLost:()=>void}){
  const groupId=scope?.groupId??'',workspaceId=scope?.workspaceId??'';
  const [actor,setActor]=useState(principalId),[requestId,setRequestId]=useState<string|null>(null);
  const [op,setOp]=useState('request'),[values,setValues]=useState<Record<string,string>>({role:'viewer',decision:'approve',category:'other'}),[reviewApprove,setReviewApprove]=useState(false),[busy,setBusy]=useState(false),[message,setMessage]=useState('No access operation has run.'),[result,setResult]=useState<unknown>(null);const epoch=useRef(0),transport=useRef<DashboardTransport|null>(null);
@@ -40,6 +40,8 @@ export function AccessPanel({scope,principalId,onChanged,onLost}:{scope:Scope|nu
  async function execute(){const id=++epoch.current;setBusy(true);setResult(null);setMessage('Checking current server authority…');
   try{
    const client=new DashboardTransport(window.location.origin,{groupId,workspaceId},()=>{});transport.current=client;
+   if(principalId){await authorize();}
+   if(id!==epoch.current){return;}
    if(!actor||actor!==await accessIdentity(client)){throw new DashboardError('denied');}
    if(id!==epoch.current){return;}
    const response=await client.request('/api/access',body,actor) as DashboardRow;

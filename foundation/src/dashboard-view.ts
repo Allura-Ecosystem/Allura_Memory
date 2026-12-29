@@ -6,8 +6,13 @@ const object=(v:unknown):DashboardRow=>{if(!v||typeof v!=='object'||Array.isArra
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export function readDashboardContext(value:unknown,scope:Scope):DashboardSession{
  const v=object(value),s=object(v.scope);
- if(s.groupId!==scope.groupId||s.workspaceId!==scope.workspaceId||v.kind!=='human'||typeof v.principalId!=='string'||!uuid.test(v.principalId)||!['viewer','curator','workspace_admin'].includes(String(v.role))||!Array.isArray(v.actions)||v.actions.length>16||!v.actions.every(a=>typeof a==='string'&&/^[a-z]+(?::[a-z]+){1,2}$/.test(a))||!v.actions.includes('memory:read')||typeof v.observedAt!=='string'||!Number.isFinite(Date.parse(v.observedAt))){throw new DashboardError('unknown');}
+ if(s.groupId!==scope.groupId||s.workspaceId!==scope.workspaceId||v.kind!=='human'||typeof v.principalId!=='string'||!uuid.test(v.principalId)||typeof v.role!=='string'||!['viewer','curator','workspace_admin'].includes(v.role)||!Array.isArray(v.actions)||new Set(v.actions).size!==v.actions.length||v.actions.length>16||!v.actions.every(a=>typeof a==='string'&&/^[a-z]+(?::[a-z]+){1,2}$/.test(a))||!v.actions.includes('memory:read')||typeof v.observedAt!=='string'||!Number.isFinite(Date.parse(v.observedAt))){throw new DashboardError('unknown');}
  return structuredClone(v) as DashboardSession;
+}
+export function sameDashboardAccess(expected:DashboardSession,current:DashboardSession):boolean{
+ return current.scope.groupId===expected.scope.groupId&&current.scope.workspaceId===expected.scope.workspaceId&&
+  current.kind===expected.kind&&current.principalId===expected.principalId&&current.role===expected.role&&
+  current.actions.length===expected.actions.length&&expected.actions.every(action=>current.actions.includes(action));
 }
 export function knowledgeQuery(query:string,history:boolean):DashboardRow{
  const normalized=query.trim();if(!normalized||new TextEncoder().encode(normalized).length>2000||normalized.includes('\0')||typeof history!=='boolean'){throw new DashboardError('invalid');}return {query:normalized,status:'approved',limit:20,history};

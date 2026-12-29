@@ -1,6 +1,6 @@
 import {type Scope} from '../src/authority.ts';
 import {DashboardTransport} from '../src/dashboard-transport.ts';
-import {readDashboardContext,type DashboardSession} from '../src/dashboard-view.ts';
+import {readDashboardContext,sameDashboardAccess,type DashboardSession} from '../src/dashboard-view.ts';
 
 // A sign-out in another visible window may produce no local page event. Check
 // the current identity only, with no content, draft, or command replay. The
@@ -13,8 +13,7 @@ export function watchSession(expected:DashboardSession|{scope:Scope;principalId:
   if('role' in expected){
    const result=await client.request('/api/dashboard/context',undefined,principalId);
    const observed=readDashboardContext(result,scope);
-   return observed.principalId===principalId&&observed.role===expected.role&&
-    observed.actions.length===expected.actions.length&&expected.actions.every(action=>observed.actions.includes(action));
+   return sameDashboardAccess(expected,observed);
   }
   // A tenant member without workspace access can still have a private request.
   const member=await client.request('/api/access/identity',undefined,principalId);
