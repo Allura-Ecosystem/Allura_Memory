@@ -73,6 +73,16 @@ test('agent drain accepts only one scoped candidate with current machine authori
  expect(await multi.batch()).toEqual([{kind:'event',id:source,state:'succeeded'}]);
  expect(multi.calls.some(c=>c.sql.includes('plan_cache_mode'))).toBe(false);
  expect(multi.calls.find(c=>c.sql.includes('index_candidates'))!.values[2]).toBe(2);
+ const failed=fixture('device',EMBEDDING);
+ failed.state.afterEmbed=()=>{if(failed.state.embeds===2){throw new Error('synthetic provider failure');}};
+ await failed.send('{}',supervised,pin);
+ expect(failed.calls.filter(c=>c.sql.includes('finish_index')).map(c=>c.values[6])).toEqual([false]);
+ for(const run of [f,manual,device,multi,failed]){
+  const bound=run.calls.filter(c=>c.sql.includes("set_config('allura.principal'")).map(c=>c.values.slice(0,5));
+  const expected=[principalId,run.state.authority.kind,scope.groupId,scope.workspaceId,'proposal:write'];
+  expect(bound).toEqual([expected,expected,expected]);
+  expect(run.calls.filter(c=>c.sql.includes('lock_authority')).map(c=>c.values[0])).toEqual([principalId,principalId,principalId]);
+ }
 });
 test('agent drain requires both credential actions and current grants before candidate work',async()=>{
  for(const actions of [[],['memory:read'],['proposal:write']]){const f=fixture();f.state.credential={...f.state.credential,actions};expect((await f.send()).status).toBe(403);expect(f.calls.some(c=>c.sql.includes('index_candidates'))).toBe(false);expect(f.state.embeds).toBe(0);}

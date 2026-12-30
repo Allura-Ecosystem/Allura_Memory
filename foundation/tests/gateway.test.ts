@@ -145,13 +145,17 @@ test('gateway rejects mixed identity on human routes before authority body or ha
     if(text.includes('allura.read_bumblebee_source(')){return [{source:{source:{sourceId,endpointId:row.principalId,
       profile:'baseline',roots:[{kind:'user_package_root',digest:'1'.repeat(64)}],ecosystems:['npm'],catalogRevisionId:null}}}];}
     if(text.includes('allura.read_bumblebee_inventory(')){return [{inventory:{sourceId,current:null}}];}
+    if(text.includes('allura.index_candidates(')){return [{id:sourceId,kind:'event'}];}
+    if(text.includes('allura.claim_index(')){return [{claim:{state:'claimed',leaseId:sourceId,content:'Fixture'}}];}
+    if(text.includes('allura.finish_index(')){expect(values[6]).toBe(true);return [{state:'succeeded'}];}
     return [];
   };
   const db=Object.assign(async()=>{additional++;return [{authority:row}];},{
     begin:(callback:(connection:typeof commandTx)=>Promise<unknown>)=>callback(commandTx),
   }) as unknown as SQL;
+  const local={identity:EMBEDDING,embed:async()=>[1,...Array<number>(383).fill(0)]};
   const commands=createGateway({human:config,origin,store,machineLookup:async()=>null,
-    routes:[...createDeviceRoutes(db),...createAppModulesRoutes(db)].map(bindDashboardPrincipal)});
+    routes:[...createDeviceRoutes(db),...createAppModulesRoutes(db),...createOperationsRoutes(db,local)].map(bindDashboardPrincipal)});
   const send=async(path:string,body?:object)=>{
     const response=await commands(new Request(origin+path+query,{headers:{...headers,'X-Allura-Expected-Principal':row.principalId},
       ...(body?{method:'POST',body:JSON.stringify(body)}:{})}));
@@ -166,6 +170,8 @@ test('gateway rejects mixed identity on human routes before authority body or ha
   expect(await send('/api/apps/view',{appId:'bumblebee'})).toMatchObject({state:'available',data:{sourceId,current:null}});
   expect(additional).toBe(3);
   expect(actions).toEqual(['memory:read','workspace:grants:manage','workspace:grants:manage','memory:read','memory:read','evidence:read','memory:read']);
+  expect(await send('/api/index/drain',{})).toEqual({jobs:[{id:sourceId,kind:'event',state:'succeeded'}]});
+  expect(actions.slice(-3)).toEqual(['proposal:write','proposal:write','proposal:write']);
 });
 
 test('gateway bounds streamed body rejects malformed JSON and cross-site', async () => {

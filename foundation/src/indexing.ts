@@ -1,6 +1,6 @@
 import {type SQL,type TransactionSQL,type SavepointSQL} from 'bun';
 import {type Identity} from './authentication.ts';
-import {AuthorityError,resolveAuthority,type Scope,validScope} from './authority.ts';
+import {AuthorityError,resolveAuthority,type Authority,type Scope,validScope} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
 import {WorkBudgetError} from './work-budget.ts';
 import {DecisionError} from './decisions.ts';
@@ -35,14 +35,17 @@ export async function localDeviceCandidate(tx:TransactionSQL|SavepointSQL,scope:
     set_config('enable_hashjoin',${saved.hashes},true),set_config('enable_mergejoin',${saved.merges},true)`;
   return regular;
 }
-async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit:number,signal?:AbortSignal){
+// Keep the admitted actor across independently committed stages, including
+// direct calls whose first authorization occurs during discovery.
+async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit:number,signal?:AbortSignal,admitted?:Authority){
   signal?.throwIfAborted();
-  return scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
+  return scopedTransaction(sql,identity,scope,'proposal:write',async (tx,authority)=>{
+    const actor=admitted??authority;
     await verifyDeviceRead(tx,identity,scope);
     const oneLocalDevice=identity.kind==='device'&&limit===1&&provider.identity.indexVersion===EMBEDDING.indexVersion;
     const regular=oneLocalDevice?await localDeviceCandidate(tx,scope):await candidates(tx,scope,limit,provider.identity.indexVersion);
     const remaining=limit-regular.length;
-    if(remaining<=0||provider.identity.indexVersion!==EMBEDDING.indexVersion){return regular;}
+    if(remaining<=0||provider.identity.indexVersion!==EMBEDDING.indexVersion){return {actor,items:regular};}
     // Correction and restoration transactions create capture events without
     // index_intents. Only the submitter's immutable receipts may supply missing
     // work, and only for local MiniLM. Never broaden a remote provider's inputs.
@@ -67,13 +70,13 @@ async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,
       ORDER BY (s.receipt_text::jsonb->>'accepted_at')::timestamptz,s.event_id
       LIMIT ${remaining}` as {kind:'event';id:string}[];
     // claim_index remains the authority for eligibility and concurrent leases.
-    return [...regular,...supplemental];
-  });
+    return {actor,items:[...regular,...supplemental]};
+  },admitted);
 }
-export async function drainLocalDeviceJob(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,signal:AbortSignal){
+export async function drainLocalDeviceJob(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,signal:AbortSignal,admitted?:Authority){
   if(identity.kind!=='device'||identity.actions.some(action=>!['memory:read','proposal:write','memory:capture'].includes(action))||provider.identity.indexVersion!==EMBEDDING.indexVersion){throw new DecisionError('forbidden');}
   validateModel(provider);
-  const [source]=await discover(sql,identity,scope,provider,1,signal);
+  const {items:[source],actor}=await discover(sql,identity,scope,provider,1,signal,admitted);
   if(!source){return {jobs:[]};}
   // No lease, attempt, private input or transaction while the probe runs.
   // Capacity exhaustion and provider unavailability are separate outcomes.
@@ -85,38 +88,39 @@ export async function drainLocalDeviceJob(sql:SQL,identity:Identity,scope:Scope,
     return {outcome:'local_model_unavailable',claimed:false};
   }
   signal.throwIfAborted();
-  const {state,claimed}=await attemptIndex(sql,identity,scope,source.kind,source.id,provider,signal);
+  const {state,claimed}=await attemptIndex(sql,identity,scope,source.kind,source.id,provider,signal,actor);
   // Only the pre-lease branch of claim_index can prove another worker owns
   // this job. A post-claim error or an unrecognized state must still stop.
   if(!claimed&&state==='processing'){return {outcome:'lease_busy',claimed:false};}
   return {jobs:[{...source,state}]};
 }
-export async function drainIndexBatch(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit=8,signal?:AbortSignal):Promise<{kind:'event'|'semantic';id:string;state:string}[]>{
+export async function drainIndexBatch(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit=8,signal?:AbortSignal,admitted?:Authority):Promise<{kind:'event'|'semantic';id:string;state:string}[]>{
   if(!Number.isSafeInteger(limit)||limit<1||limit>8){throw new DecisionError('invalid');}validateModel(provider);
-  const candidates=await discover(sql,identity,scope,provider,limit,signal);
+  const {items,actor}=await discover(sql,identity,scope,provider,limit,signal,admitted);
   const results:{kind:'event'|'semantic';id:string;state:string}[]=[];
-  for(const source of candidates){signal?.throwIfAborted();results.push({...source,...await captureIndex(sql,identity,scope,source.kind,source.id,provider,signal)});}
+  for(const source of items){signal?.throwIfAborted();results.push({...source,...await captureIndex(sql,identity,scope,source.kind,source.id,provider,signal,actor)});}
   return results;
 }
-export async function captureIndex(sql:SQL,identity:Identity,scope:Scope,kind:'event'|'semantic',sourceId:string,provider:Embedder,signal?:AbortSignal):Promise<{state:string}>{
-  const {state}=await attemptIndex(sql,identity,scope,kind,sourceId,provider,signal);
+export async function captureIndex(sql:SQL,identity:Identity,scope:Scope,kind:'event'|'semantic',sourceId:string,provider:Embedder,signal?:AbortSignal,admitted?:Authority):Promise<{state:string}>{
+  const {state}=await attemptIndex(sql,identity,scope,kind,sourceId,provider,signal,admitted);
   return {state};
 }
-async function attemptIndex(sql:SQL,identity:Identity,scope:Scope,kind:'event'|'semantic',sourceId:string,provider:Embedder,signal?:AbortSignal):Promise<{state:string;claimed:boolean}>{
+async function attemptIndex(sql:SQL,identity:Identity,scope:Scope,kind:'event'|'semantic',sourceId:string,provider:Embedder,signal?:AbortSignal,admitted?:Authority):Promise<{state:string;claimed:boolean}>{
   if(!['event','semantic'].includes(kind)||!validScope({...scope,workspaceId:sourceId})){throw new DecisionError('invalid');}validateModel(provider);
   signal?.throwIfAborted();try{
-    const claim=await scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
+    const {claim,actor}=await scopedTransaction(sql,identity,scope,'proposal:write',async (tx,authority)=>{
       await verifyDeviceRead(tx,identity,scope);
       signal?.throwIfAborted();
-      const [row]=await tx`SELECT allura.claim_index(${scope.groupId},${scope.workspaceId}::uuid,${kind},${sourceId}::uuid,${provider.identity.indexVersion}) AS claim`;return row.claim as {state:string;leaseId?:string;content?:string};
-    });
+      const [row]=await tx`SELECT allura.claim_index(${scope.groupId},${scope.workspaceId}::uuid,${kind},${sourceId}::uuid,${provider.identity.indexVersion}) AS claim`;
+      return {actor:admitted??authority,claim:row.claim as {state:string;leaseId?:string;content?:string}};
+    },admitted);
     if(claim.state!=='claimed'){return {state:claim.state,claimed:false};}
     let vector:number[]=[];let success=false;
     try{vector=await boundedIndexWork(workSignal=>provider.embed(claim.content!,workSignal),signal);validateVector(vector);success=true;}catch{success=false;}
     return await scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
       await verifyDeviceRead(tx,identity,scope);
       const [row]=await tx`SELECT allura.finish_index(${scope.groupId},${scope.workspaceId}::uuid,${kind},${sourceId}::uuid,${claim.leaseId!}::uuid,${vector}::jsonb,${success},${provider.identity.indexVersion}) AS state`;return {state:row.state as string,claimed:true};
-    });
+    },actor);
   }catch(error){
     if(error instanceof AuthorityError||error instanceof DecisionError){throw error;}
     const message=error instanceof Error?error.message:'';
