@@ -17,6 +17,8 @@ async function fixture(){
  const tx=Object.assign(async(strings:TemplateStringsArray,...values:unknown[])=>{
   const sql=strings.join('?');calls.push({sql,values});
   if(sql.includes('resolve_authority')){return [{authority,credential}];}
+  if(sql.includes("has_table_privilege(current_user,'allura.memory_projection','SELECT')")){return [{permitted:true}];}
+  if(sql.includes("FROM pg_catalog.pg_settings WHERE name='statement_timeout'")){return [{prior:'5s'}];}
   if(sql.includes('claim_index')){return [{claim:{state:'claimed',leaseId:source,content:'synthetic only'}}];}
   if(sql.includes('finish_index')){return [{state:'succeeded'}];}
   if(sql.includes('additional_action')){return [{evidence:false}];}
@@ -38,11 +40,17 @@ test('index publishing and all retrieval paths bind the selected identity withou
    expect(fallback[0]!.values).toContain(model.indexVersion);
    expect(fallback[0]!.values.at(-1)).toBe(8);
   }
-  await searchIndex(f.sql,f.identity,scope,{query:'synthetic',mode:'vector',limit:1},provider);
-  await searchFederated(f.sql,f.identity,scope,{query:'synthetic',status:'all'},provider);
+  const indexed=await searchIndex(f.sql,f.identity,scope,{query:'synthetic',mode:'vector',limit:1},provider);
+  const federated=await searchFederated(f.sql,f.identity,scope,{query:'synthetic',status:'all'},provider);
+  expect(indexed.degraded).toBe(false);
+  expect(federated.outcome).toBe('succeeded');
+  const restores=f.calls.filter(c=>c.sql.includes("SELECT set_config('statement_timeout',?,true)"));
+  expect(restores.map(c=>c.values)).toEqual([['5s'],['5s'],['5s']]);
   const health=await scopedHealth(f.sql,f.identity,scope,provider);expect(health.model).toEqual(model);
   for(const name of ['claim_index','finish_index','index_candidates','retrieval_event_vectors','scoped_operational_health']){const call=f.calls.find(c=>c.sql.includes('allura.'+name+'('));expect(call).toBeDefined();expect(call!.values).toContain(model.indexVersion);}
-  for(const query of f.calls.filter(c=>c.sql.includes('JOIN allura.source_vectors'))){for(const value of [model.indexVersion,model.model,model.revision,model.dimensions]){expect(query.values).toContain(value);}}
+  const vectorReads=f.calls.filter(c=>c.sql.includes('JOIN allura.source_vectors')||c.sql.includes('FROM allura.source_vectors'));
+  expect(vectorReads).toHaveLength(2);
+  for(const query of vectorReads){for(const value of [model.indexVersion,model.model,model.revision,model.dimensions]){expect(query.values).toContain(value);}}
  }
 });
 test('aborted embedding work never publishes a successful vector after late settlement',async()=>{
