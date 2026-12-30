@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState} from 'react';
+import {useEffect,useId,useRef,useState} from 'react';
 import {Confirm} from './controls.tsx';
 import {type DashboardRow,type DashboardSession,type readDashboardSource} from '../src/dashboard-view.ts';
 import {evidenceReference} from '../src/dashboard-contract.ts';
@@ -11,6 +11,7 @@ export function ProposalComposer({disabled,mutate,memory,session,checkSource}:Pr
  const [content,setContent]=useState(''),[evidence,setEvidence]=useState(''),[reason,setReason]=useState(''),[kind,setKind]=useState('observation'),[submitted,setSubmitted]=useState(false);
  const [reference,setReference]=useState(''),[source,setSource]=useState<Source|null>(null),[checking,setChecking]=useState(false),[message,setMessage]=useState('');
  const epoch=useRef(0),scopeLabel=`${session.scope.groupId} / ${session.scope.workspaceId}`;
+ const evidenceLabel=useId();
  useEffect(()=>()=>{epoch.current++;},[]);
  const prefix=memory?'Correction':'Proposal',ids=evidence.trim().split(/[\s,]+/).filter(Boolean),validIds=ids.length>0&&ids.length<=(memory?31:32)&&new Set(ids).size===ids.length&&ids.every(id=>/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id));
  const valid=validIds&&content.trim().length>0&&new TextEncoder().encode(content).length<=12000&&(!memory||(reason.trim().length>0&&new TextEncoder().encode(reason).length<=4000));
@@ -67,7 +68,7 @@ export function ProposalComposer({disabled,mutate,memory,session,checkSource}:Pr
     {!canAdd&&<p>Check for duplicate or invalid entries and the evidence limit below.</p>}
    </section>}
   </section>
-  <label>{prefix} evidence UUIDs<textarea value={evidence} disabled={checking||submitted} onChange={e=>{setEvidence(e.target.value);setMessage('');}} maxLength={1216}/></label>
+  <label><span id={evidenceLabel}>{prefix} evidence UUIDs</span><textarea aria-labelledby={evidenceLabel} value={evidence} disabled={checking||submitted} onChange={e=>{setEvidence(e.target.value);setMessage('');}} maxLength={1216}/></label>
   <p>For manual entry, separate up to {memory?31:32} event UUIDs with commas or whitespace. A receipt ID cannot link evidence. The server checks current access on submission.</p>
   {memory?<label>Correction reason<textarea value={reason} disabled={submitted} onChange={e=>setReason(e.target.value)} maxLength={4000}/></label>:<label>Assertion kind<select value={kind} disabled={submitted} onChange={e=>setKind(e.target.value)}><option value="observation">Observation</option><option value="inference">Inference</option></select></label>}
   <Confirm title={memory?'Submit exact-base correction':'Submit pending proposal'} label={memory?'Review correction':'Review proposal'} disabled={disabled||submitted||checking||!valid} confirm={submit}
