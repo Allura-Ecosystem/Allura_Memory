@@ -22,8 +22,8 @@ import {submitProposal} from '../src/proposals.ts';
 import {decideProposal} from '../src/decisions.ts';
 let target:RecoveryTarget,directory:string,environment:Record<string,string>,f:Awaited<ReturnType<typeof fixture>>,child:ReturnType<typeof Bun.spawn>|undefined,endpoint:string,credential:string,scannerEvidenceId:string;
 async function run(args:string[],env=environment,timeout=180000){const p=Bun.spawn(args,{cwd:directory,env,stdout:'pipe',stderr:'pipe',timeout});const [stdout,stderr,exit]=await Promise.all([new Response(p.stdout).text(),new Response(p.stderr).text(),p.exited]);return {stdout,stderr,exit};}
-async function start(protocol='http:'){
- const p=Bun.spawn([process.execPath,'src/core-server.ts','config.json'],{cwd:directory,env:environment,stdout:'pipe',stderr:'pipe'});child=p;const reader=p.stdout.getReader();let text='';const timeout=setTimeout(()=>p.kill(),35000);
+async function start(protocol='http:',runtime=environment,file='config.json'){
+ const p=Bun.spawn([process.execPath,'src/core-server.ts',file],{cwd:directory,env:runtime,stdout:'pipe',stderr:'pipe'});child=p;const reader=p.stdout.getReader();let text='';const timeout=setTimeout(()=>p.kill(),35000);
  try{while(!text.includes('\n')){const next=await reader.read();if(next.done){throw new Error('Core did not report readiness');}text+=new TextDecoder().decode(next.value);if(text.length>4096){throw new Error('Core readiness overflow');}}const ready=JSON.parse(text.split('\n')[0]!);expect(ready.event).toBe('listening');expect(ready.host).toBe('127.0.0.1');endpoint=`${protocol}//127.0.0.1:${ready.port}/mcp`;return p;
  }finally{clearTimeout(timeout);reader.releaseLock();}
 }
@@ -156,12 +156,95 @@ test('packed DOC-J01 through DOC-J06 journey preserves review atomicity replay p
   expect((await agent.search({query:'cobalt'})).results).toEqual([]);
  }finally{await agent.close();await stop();await f.owner`UPDATE allura.workspace_grants SET review_approve=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.author}::uuid`;}
 },120000);
+async function verifyPrivateInstall(){
+ // This has its own isolated cluster. The separate init:empty fixture and its
+ // zero-principal assertions must remain untouched.
+ const fresh=await createRecoveryTarget();
+ let db:SQL|undefined;
+ try{
+  const root=await recoveryConnection(fresh),app=new URL(root);
+  const application=randomBytes(32).toString('hex'),startup=randomBytes(32).toString('hex');
+  const base={PATH:environment.PATH!,HOME:directory,TMPDIR:tmpdir()};
+  const init={...base,ALLURA_INIT_DATABASE_URL:root,ALLURA_INIT_APP_PASSWORD:application,ALLURA_INIT_STARTUP_PASSWORD:startup};
+  db=new SQL(root,{max:1});
+  const [target]=await db`SELECT d.datname AS database,d.oid::text AS "databaseOid",c.system_identifier::text AS "systemIdentifier"
+   FROM pg_database d CROSS JOIN pg_control_system() c WHERE d.datname=current_database()`;
+  const configPath=join(directory,'private-core.json'),planPath=join(directory,'first.json');
+  const cert=join(directory,'private-cert.pem'),key=join(directory,'private-key.pem');
+  expect(Bun.spawnSync(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1'],{stdout:'pipe',stderr:'pipe'}).exitCode).toBe(0);
+  await chmod(key,0o600);
+  const held=()=>Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null,{status:404})});
+  const core=held(),client=held();
+  const origin=`https://127.0.0.1:${client.port}`;
+  const profile=JSON.stringify({origin,port:core.port,issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,
+   keys:[{kid:'key',pem:f.humanConfig.keys.get('key')!.export({type:'spki',format:'pem'})}],tls:{certificateFile:cert,privateKeyFile:key}});
+  await core.stop(true);await client.stop(true);
+  await writeFile(configPath,profile,{mode:0o600});
+  const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
+  const plan={...target,configSha256:hash(profile),groupId:'allura-private-'+randomUUID(),workspaceId:randomUUID(),workspaceName:'Private installation',
+   owner:{subject:f.scope.groupId+':author',principalId:randomUUID(),role:'workspace_admin',reviewApprove:false},
+   reviewer:{subject:f.scope.groupId+':reviewer',principalId:randomUUID(),role:'curator',reviewApprove:true}};
+  const digest=hash(JSON.stringify(plan)),owner=f.jwt('author'),reviewer=f.jwt('reviewer');
+  const proofs=(sha:string)=>({owner:{assertion:owner,acceptedPlanSha256:sha},reviewer:{assertion:reviewer,acceptedPlanSha256:sha}});
+  async function install(values:Record<string,unknown>=plan,custom?:string){
+   const text=JSON.stringify(values);await writeFile(planPath,text,{mode:0o600});
+   const processChild=Bun.spawn([process.execPath,'src/core-init.ts','--private',configPath,planPath],{cwd:directory,env:init,stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:10000});
+   processChild.stdin.write(custom??JSON.stringify(proofs(hash(text))));processChild.stdin.end();
+   const [stdout,stderr,exit]=await Promise.all([new Response(processChild.stdout).text(),new Response(processChild.stderr).text(),processChild.exited]);
+   expect([owner,reviewer,application,startup,new URL(root).password,plan.owner.subject,plan.reviewer.subject].some(secret=>(stdout+stderr).includes(secret))).toBe(false);
+   if(exit!==0){expect(stdout).toBe('');expect(JSON.parse(stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});}
+   return {exit,stdout};
+  }
+  const valid=proofs(digest);
+  const trio={...plan,contributor:{subject:f.scope.groupId+':curator',principalId:randomUUID(),role:'curator',reviewApprove:false}};
+  const three=proofs(hash(JSON.stringify(trio)));
+  expect((await install(trio)).exit).toBe(1);
+  expect((await install(trio,JSON.stringify({...three,contributor:three.reviewer}))).exit).toBe(1);
+
+  for(const denied of [{...plan,databaseOid:'0'},{...plan,systemIdentifier:'0'},{...plan,configSha256:'0'.repeat(64)},
+   {...plan,reviewer:{...plan.reviewer,subject:plan.owner.subject}},{...plan,owner:{...plan.owner,reviewApprove:true}},
+   {...plan,reviewer:{...plan.reviewer,subject:f.scope.groupId+':viewer'}}]){
+   expect((await install(denied)).exit).toBe(1);
+  }
+  for(const denied of [{owner:valid.owner},{...valid,reviewer:valid.owner},{owner:valid.reviewer,reviewer:valid.owner},
+   {...valid,reviewer:{...valid.reviewer,acceptedPlanSha256:'0'.repeat(64)}}]){
+   expect((await install(plan,JSON.stringify(denied))).exit).toBe(1);
+  }
+  expect((await install(plan,'{"owner":{},'+JSON.stringify(valid).slice(1))).exit).toBe(1);
+  expect((await db`SELECT to_regnamespace('allura') IS NULL AND NOT EXISTS
+    (SELECT FROM pg_roles WHERE rolname IN ('allura_app','allura_startup')) AS untouched`)[0].untouched).toBe(true);
+  await db.unsafe('CREATE TABLE public.occupied(id integer)');
+  expect((await install()).exit).toBe(1);
+  await db.unsafe('DROP TABLE public.occupied');
+  const installed=await install();expect(installed.exit).toBe(0);
+  expect(JSON.parse(installed.stdout)).toEqual({event:'initialized',knowledge:'empty',authority:'private_pair',planSha256:digest,
+   groupId:plan.groupId,workspaceId:plan.workspaceId,ownerId:plan.owner.principalId,reviewerId:plan.reviewer.principalId});
+  expect((await install()).exit).toBe(1);
+  expect((await db`SELECT (SELECT count(*) FROM allura.principals)=2
+   AND (SELECT count(*) FROM allura.workspace_grants)=2 AND (SELECT count(*) FROM allura.schema_migrations)=35
+   AND NOT EXISTS(SELECT FROM allura.memberships WHERE org_admin OR workspace_create)
+   AND NOT EXISTS(SELECT FROM allura.events) AND NOT EXISTS(SELECT FROM allura.machine_credentials) AS isolated`)[0].isolated).toBe(true);
+  app.username='allura_app';app.password=application;
+  await start('https:',{...base,ALLURA_DATABASE_URL:app.href,ALLURA_STARTUP_PASSWORD:startup,ALLURA_CURSOR_KEY:randomBytes(32).toString('base64url')},configPath);
+  const tls={ca:await readFile(cert,'utf8'),rejectUnauthorized:true},query=new URLSearchParams({group_id:plan.groupId,workspace_id:plan.workspaceId});
+  const context=(token:string)=>fetch(new URL('/api/dashboard/context?'+query,endpoint),{tls,headers:{'Cf-Access-Jwt-Assertion':token}});
+  for(const [token,actor] of [[owner,plan.owner],[reviewer,plan.reviewer]] as const){
+   const response=await context(token);expect(response.status).toBe(200);
+   const identity=await response.json() as {principalId:string;role:string;actions:string[]};
+   expect(identity.principalId).toBe(actor.principalId);expect(identity.role).toBe(actor.role);
+   expect(identity.actions.includes('review:approve')).toBe(actor.reviewApprove);
+   expect(identity.actions.includes('workspace:grants:manage')).toBe(!actor.reviewApprove);
+  }
+  expect((await context(f.jwt('viewer'))).status).toBe(403);
+ }finally{await stop();await db?.close();await closeRecoveryTarget(fresh);}
+}
 test('clean packed core initializes without seed knowledge and survives real server and database restarts',async()=>{
  await start();const options=()=>({endpoint,groupId:f.scope.groupId,workspaceId:f.scope.workspaceId,token:async()=>credential,allowLoopback:true});const a=new AlluraClient(options());await a.connect();const receipt=await a.add({content:'Packaged orchid system observation',idempotency_key:'core-restart'});await a.close();
  const proposal=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Approved orchid system knowledge',assertionKind:'observation',evidenceIds:[String(receipt.event_id)]});const approved=JSON.parse(await decideProposal(f.app,f.identities.reviewer,f.scope,{proposalId:proposal.id,reviewedProposalVersion:1,decision:'approve',rationale:'Independent fixture decision',evidenceIds:[receipt.event_id],operationKey:'core-approve'}));
  await stop();await f.close();await restartRecoveryTarget(target);const ownerUrl=await recoveryConnection(target),appUrl=new URL(f.appUrl);appUrl.port=new URL(ownerUrl).port;environment.ALLURA_DATABASE_URL=appUrl.href;f.owner=new SQL(ownerUrl);f.app=new SQL(appUrl.href);await start();
  const b=new AlluraClient(options());try{await b.connect();expect(await b.get({kind:'receipt',id:String(receipt.receipt_id)})).toEqual(receipt);expect((await b.get({id:approved.semantic_version_id})).content).toBe('Approved orchid system knowledge');await f.owner`UPDATE allura.workspace_grants SET active=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.machine}::uuid`;await expect(b.list()).rejects.toThrow('forbidden');}finally{await b.close();}
  await stop();
+ await verifyPrivateInstall();
 },60000);
 // Hash every synthetic user-table row, the schema and grants without putting
 // any of the source values in an assertion failure or a test report.

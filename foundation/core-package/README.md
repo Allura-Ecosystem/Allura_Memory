@@ -28,6 +28,32 @@ Keep secrets out of source, arguments, public configuration and logs. Initializa
 
 Remove all initialization variables before starting the service. Inject `ALLURA_DATABASE_URL` for the restricted `allura_app` loopback connection, `ALLURA_STARTUP_PASSWORD` for the separate `allura_startup` login and `ALLURA_CURSOR_KEY` as 32 random bytes encoded in canonical base64url. Keep the cursor key stable across restarts and rotate it explicitly. Never supply the owner credential to the server. The verifier uses the application URL's host, port and database. There is no separate verifier endpoint or owner fallback.
 
+### One-time private workspace creation
+
+Choose `init:private` **instead of** `init:empty` only for a separately approved, verified new cluster with an unused data volume. Both commands share the empty-target checks, advisory locks, 35 migrations and restricted role setup. The private command also refuses additional databases or non-system roles. It provisions the named humans in that same transaction and exposes no onboarding listener. It must never run on the existing service, a restored volume or an initialized database.
+
+1. Record the authorized host, fresh volume identity and exact package receipt. Keep PostgreSQL on loopback. Independently record the system identifier from `pg_control_system()`, connected database name and database OID from `pg_database` on this target. Verify the unchanged cluster and database identity immediately before use.
+2. Prepare the public human Core configuration below with TLS, a fixed nonzero port separate from PostgreSQL, the approved HTTPS origin, issuer, audience and trusted signing keys. This initial profile uses local MiniLM and excludes optional integrations. Create a private plan with exactly the fields shown below. Both files must be regular canonical absolute paths, without symlinks or group or other write permission, at most 65,536 bytes each. Use UTF-8 JSON with ordinary JSON.stringify spellings and unique keys. Pin the SHA256 of the exact configuration bytes in lowercase hexadecimal.
+3. Verify each named participant's independent consent to the exact plan, including their subject, principal UUID, workspace name, scope and role. Maintain that consent record privately. A signed session verifies a login. It cannot establish consent to a role plan by itself. The owner can administer this workspace and cannot approve memory. The reviewer can approve memory and cannot administer the workspace. If an agent owner must be independent of both, add a third `contributor` object with a different approved subject and principal UUID, `role` set to `curator` and `reviewApprove` set to `false`. No one receives organization administration or workspace creation rights.
+4. On the isolated host, use the three initialization variables above. The trusted host login adapter invokes `bun src/core-init.ts --private /run/allura/core.json /run/allura/first.json` with a fresh, bounded anonymous stdin pipe. Send one JSON object with an entry for each plan role. Each entry has only `assertion`, the current signed proof obtained by that user's approved login process, and `acceptedPlanSha256`, the lowercase SHA256 of the exact accepted plan bytes. Close the pipe. Never put proofs in arguments, files, environment variables, a terminal, receipts or logs. The packed script alias is `init:private`.
+5. Check the returned `initialized` receipt, plan digest, scope and all principal IDs. Require `private_pair` or `private_trio` as planned. The operation creates no knowledge or device secret. Verify actual grants, ledger, schema and empty records independently before starting Core with the matching configuration and restricted credentials. Verify the two sign-ins and the optional contributor through the authenticated dashboard. After an uncertain exit, preserve the target and reconcile identity, ledger and grants before any further action. Reinitialization is forbidden.
+
+The following plan illustrates field types. Replace placeholders with the separately authorized values. Use a private owner-readable file for account subjects.
+
+```json
+{
+  "systemIdentifier": "<decimal string>",
+  "database": "<approved database>",
+  "databaseOid": "<decimal string>",
+  "configSha256": "<64 lowercase hexadecimal characters>",
+  "groupId": "<approved tenant namespace>",
+  "workspaceId": "<workspace UUID>",
+  "workspaceName": "<approved name>",
+  "owner": {"subject":"<owner subject>","principalId":"<owner UUID>","role":"workspace_admin","reviewApprove":false},
+  "reviewer": {"subject":"<reviewer subject>","principalId":"<reviewer UUID>","role":"curator","reviewApprove":true}
+}
+```
+
 ### Checking an existing database
 
 Startup requires PostgreSQL 16.15 and both restricted logins. The verifier needs `USAGE` on schema `allura` and column-level `SELECT (version,digest)` on `allura.schema_migrations`. Give it no membership, inheritance, ownership, grant options, role or database creation, replication, superuser or row-security bypass powers. On every non-system schema, including `public`, deny the verifier `CREATE` and `USAGE WITH GRANT OPTION`. A `CREATE` grant alone blocks startup even without `USAGE`. In schemas the verifier can use, keep all other tables, views, sequences and routines inaccessible, including through grants to `PUBLIC`. Leave `allura_app` without ledger access and retain its existing execute permissions for the indexing, retrieval and health functions.

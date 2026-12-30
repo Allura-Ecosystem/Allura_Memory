@@ -5,6 +5,27 @@ import {type HumanConfig} from './authentication.ts';
 export type EmbeddingConfig=Readonly<{provider:'openai';model:'text-embedding-3-small';dimensions:384}>;
 export type OAuthConfig=Readonly<{host:'127.0.0.1';port:number;issuer:string;resource:string;consentOrigin:string;client:Readonly<{clientId:string;name:string;redirectUris:readonly string[];actions:readonly string[]}>}>;
 export type CoreConfig={workCapability?:'work-plane-compatibility-v1';oauth?:OAuthConfig;host:'127.0.0.1';port:number;origin:string;mode:'human'|'machine-only';human:HumanConfig|undefined;databaseUrl:string;cursorKey:Uint8Array;embedding?:EmbeddingConfig;scanner?:BumblebeeScannerOptions;tls?:Readonly<{certificateFile:string;privateKeyFile:string}>};
+function parseHumanIdentity(input:Record<string,unknown>,origin:URL):HumanConfig{
+   if(origin.protocol!=='https:'||typeof input.issuer!=='string'||typeof input.audience!=='string'||!input.audience.trim()||input.audience.length>1024||!/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(input.issuer)||new URL(input.issuer).origin!==input.issuer){throw new Error();}
+   if(!Array.isArray(input.keys)||input.keys.length<1||input.keys.length>8){throw new Error();}const keys=new Map<string,ReturnType<typeof createPublicKey>>();
+   for(const entry of input.keys){if(!entry||typeof entry!=='object'||Object.keys(entry).length!==2||typeof entry.kid!=='string'||entry.kid.length<1||entry.kid.length>128||keys.has(entry.kid)||typeof entry.pem!=='string'||entry.pem.length>8192||!entry.pem.startsWith('-----BEGIN PUBLIC KEY-----')||!entry.pem.trimEnd().endsWith('-----END PUBLIC KEY-----')){throw new Error();}const key=createPublicKey(entry.pem);if(key.type!=='public'||key.asymmetricKeyType!=='rsa'||(key.asymmetricKeyDetails?.modulusLength??0)<2048){throw new Error();}keys.set(entry.kid,key);}
+   return {issuer:input.issuer,audience:input.audience,keys};
+  }
+function parseTlsPaths(input:Record<string,unknown>):NonNullable<CoreConfig['tls']>{
+ const t=input.tls as Record<string,unknown>;if(!t||typeof t!=='object'||Array.isArray(t)||Object.keys(t).length!==2||Object.keys(t).some(k=>!['certificateFile','privateKeyFile'].includes(k))){throw new Error();}for(const v of Object.values(t)){if(typeof v!=='string'||v.length>4096||v.includes('\0')||!isAbsolute(v)||normalize(v)!==v){throw new Error();}}
+ return {certificateFile:t.certificateFile as string,privateKeyFile:t.privateKeyFile as string};}
+// Bootstrap and passthrough processes need the public human/TLS contract
+// without receiving a database login, cursor key or integration credentials.
+export function privateCoreProfile(raw:unknown){
+ if(!raw||typeof raw!=='object'||Array.isArray(raw)){throw new Error();}
+ const input=raw as Record<string,unknown>;
+ if(Object.keys(input).some(key=>!['mode','origin','issuer','audience','keys','port','tls'].includes(key))||
+    (Object.hasOwn(input,'mode')&&input.mode!=='human')||typeof input.origin!=='string'||
+    typeof input.port!=='number'||!Number.isSafeInteger(input.port)||input.port<1||input.port>65535||input.port===5432){throw new Error();}
+ const origin=new URL(input.origin);
+ if(origin.origin!==input.origin||origin.username||origin.password){throw new Error();}
+ return {origin:input.origin,human:parseHumanIdentity(input,origin),port:input.port,tls:parseTlsPaths(input)};
+}
 export function parseCoreConfig(raw:unknown,environment:Readonly<Record<string,string|undefined>>):CoreConfig{
  try{
   if(!raw||typeof raw!=='object'||Array.isArray(raw)){throw new Error();}const input=raw as Record<string,unknown>;
@@ -15,16 +36,11 @@ export function parseCoreConfig(raw:unknown,environment:Readonly<Record<string,s
   const origin=new URL(input.origin);if(origin.origin!==input.origin||origin.username||origin.password){throw new Error();}
   let human:HumanConfig|undefined;
   if(machineOnly){if(!['http:','https:'].includes(origin.protocol)||origin.hostname!=='127.0.0.1'||Number(origin.port||(origin.protocol==='https:'?'443':'80'))!==input.port){throw new Error();}}
-  else{
-   if(origin.protocol!=='https:'||typeof input.issuer!=='string'||typeof input.audience!=='string'||!input.audience.trim()||input.audience.length>1024||!/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(input.issuer)||new URL(input.issuer).origin!==input.issuer){throw new Error();}
-   if(!Array.isArray(input.keys)||input.keys.length<1||input.keys.length>8){throw new Error();}const keys=new Map<string,ReturnType<typeof createPublicKey>>();
-   for(const entry of input.keys){if(!entry||typeof entry!=='object'||Object.keys(entry).length!==2||typeof entry.kid!=='string'||entry.kid.length<1||entry.kid.length>128||keys.has(entry.kid)||typeof entry.pem!=='string'||entry.pem.length>8192||!entry.pem.startsWith('-----BEGIN PUBLIC KEY-----')||!entry.pem.trimEnd().endsWith('-----END PUBLIC KEY-----')){throw new Error();}const key=createPublicKey(entry.pem);if(key.type!=='public'||key.asymmetricKeyType!=='rsa'||(key.asymmetricKeyDetails?.modulusLength??0)<2048){throw new Error();}keys.set(entry.kid,key);}
-   human={issuer:input.issuer,audience:input.audience,keys};
-  }
+  else{human=parseHumanIdentity(input,origin);}
   const supplied=environment.ALLURA_DATABASE_URL;if(!supplied){throw new Error();}const database=new URL(supplied);if(!['postgres:','postgresql:'].includes(database.protocol)||!['127.0.0.1','[::1]'].includes(database.hostname)||database.username!=='allura_app'||!database.password||database.search||database.hash||!/^\/[a-z][a-z0-9_]{0,62}$/.test(database.pathname)){throw new Error();}
   const encoded=environment.ALLURA_CURSOR_KEY;if(!encoded){throw new Error();}const cursorKey=Buffer.from(encoded,'base64url');if(cursorKey.byteLength!==32||cursorKey.toString('base64url')!==encoded){throw new Error();}
   let tls:CoreConfig['tls'],scanner:CoreConfig['scanner'];
-  if(Object.hasOwn(input,'tls')){const t=input.tls as Record<string,unknown>;if(!t||typeof t!=='object'||Array.isArray(t)||Object.keys(t).length!==2||Object.keys(t).some(k=>!['certificateFile','privateKeyFile'].includes(k))){throw new Error();}for(const v of Object.values(t)){if(typeof v!=='string'||v.length>4096||v.includes('\0')||!isAbsolute(v)||normalize(v)!==v){throw new Error();}}tls={certificateFile:t.certificateFile as string,privateKeyFile:t.privateKeyFile as string};}
+  if(Object.hasOwn(input,'tls')){tls=parseTlsPaths(input);}
   if(machineOnly&&((origin.protocol==='https:')!==!!tls)){throw new Error();}
   if(Object.hasOwn(input,'scanner')){const s=input.scanner as Record<string,unknown>;if(!tls||!s||typeof s!=='object'||Array.isArray(s)||Object.keys(s).length!==2||Object.keys(s).some(k=>!['leaseKeyRevision','redactionKeyRevision'].includes(k))||Object.values(s).some(v=>typeof v!=='string'||!/^[-a-zA-Z0-9._:]{1,64}$/.test(v))){throw new Error();}
    const key=(name:string)=>{const text=environment[name];if(!text){throw new Error();}const bytes=Buffer.from(text,'base64url');if(bytes.length!==32||bytes.toString('base64url')!==text||timingSafeEqual(bytes,cursorKey)){throw new Error();}return bytes;},leaseKey=key('ALLURA_BUMBLEBEE_LEASE_KEY'),redactionKey=key('ALLURA_BUMBLEBEE_REDACTION_KEY');if(timingSafeEqual(leaseKey,redactionKey)){throw new Error();}scanner={leaseKey,redactionKey,keyRevision:s.leaseKeyRevision as string,redactionKeyRevision:s.redactionKeyRevision as string};

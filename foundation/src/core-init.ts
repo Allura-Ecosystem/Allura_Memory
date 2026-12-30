@@ -24,8 +24,10 @@ async function main() {
   }, 30000);
   let owner: SQL | undefined;
   try {
-    if (process.argv.length !== 2 || Bun.version !== '1.3.14') { throw new Error(); }
-    await verifyCoreRelease(fileURLToPath(new URL('..', import.meta.url)));
+    const paired = process.argv.length === 5 && process.argv[2] === '--private';
+    if ((!paired && process.argv.length !== 2) || Bun.version !== '1.3.14') { throw new Error(); }
+    const release = await verifyCoreRelease(fileURLToPath(new URL('..', import.meta.url)));
+    if (paired && !['src/private-plan.ts','src/core-private-init.ts','src/authentication.ts','src/authority.ts'].every(file=>Object.hasOwn(release.inputs,file))) { throw new Error(); }
     const {requireDatabaseTarget, requireStartupPassword} = await import('./core-startup.ts');
     const supplied = process.env.ALLURA_INIT_DATABASE_URL, password = process.env.ALLURA_INIT_APP_PASSWORD;
     if (!supplied || !password || !/^[a-f0-9]{64}$/.test(password)) { throw new Error(); }
@@ -36,6 +38,7 @@ async function main() {
       throw new Error();
     }
     const startup = requireStartupPassword(process.env.ALLURA_INIT_STARTUP_PASSWORD, password, decodeURIComponent(url.password));
+    const install = paired ? await (await import('./core-private-init.ts')).preparePrivateInstall(process.argv[3]!,process.argv[4]!) : undefined;
     owner = new SQL(url.href, {max: 1, connectionTimeout: 5});
     // Occupancy must reflect commits made while either advisory lock was pending.
     await owner.begin('ISOLATION LEVEL READ COMMITTED', async tx => {
@@ -53,6 +56,7 @@ async function main() {
         OR EXISTS(SELECT FROM pg_extension WHERE extname<>'plpgsql')
         OR EXISTS(SELECT FROM pg_roles WHERE rolname IN ('allura_app','allura_startup')) AS occupied`;
       if (existing?.occupied !== false) { throw new Error(); }
+      await install?.verifyTarget(tx);
       // Role names are cluster-wide. Reserve both before migration 001 can
       // reuse any concurrently created account in a different database.
       await tx.unsafe(`CREATE ROLE allura_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
@@ -60,10 +64,12 @@ async function main() {
       if (await applyMigrations(tx) !== 'applied') { throw new Error(); }
       await tx.unsafe(`GRANT USAGE ON SCHEMA allura TO allura_startup;
         GRANT SELECT (version,digest) ON allura.schema_migrations TO allura_startup`);
+      await install?.provision(tx);
       await tx.unsafe(`ALTER ROLE allura_startup LOGIN PASSWORD '${scramVerifier(startup)}'`);
       await tx.unsafe(`ALTER ROLE allura_app LOGIN PASSWORD '${scramVerifier(password)}'`);
+      install?.current();
     });
-    console.log(JSON.stringify({event:'initialized',knowledge:'empty',principals:'empty',authority:'none_provisioned'}));
+    console.log(JSON.stringify(install?.receipt ?? {event:'initialized',knowledge:'empty',principals:'empty',authority:'none_provisioned'}));
   } catch {
     console.error(JSON.stringify({outcome:'unavailable',reason:'core_initialization_failed'}));
     process.exitCode=1;

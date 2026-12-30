@@ -2,7 +2,8 @@ import {test,expect} from 'bun:test';
 import {type TransactionSQL} from 'bun';
 import {requireDatabaseTarget,requireStartupPassword} from '../src/core-startup.ts';
 import {generateKeyPairSync,randomBytes} from 'node:crypto';
-import {parseCoreConfig} from '../src/core-config.ts';
+import {privateJson} from '../src/private-plan.ts';
+import {parseCoreConfig,privateCoreProfile} from '../src/core-config.ts';
 const {publicKey,privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
 const config={origin:'https://core.invalid',issuer:'https://core.cloudflareaccess.com',audience:'fixture',port:0,keys:[{kid:'fixture',pem:publicKey.export({type:'spki',format:'pem'}).toString()}]};
 const environment={ALLURA_DATABASE_URL:'postgres://allura_app:synthetic-test-only@127.0.0.1:15432/allura_test',ALLURA_CURSOR_KEY:randomBytes(32).toString('base64url')};
@@ -14,6 +15,15 @@ test('work capability is disabled by default and only exact v1 enables human con
 });
 test('core configuration binds loopback restricted login explicit origin and public RSA keys',()=>{
  const scanner={leaseKeyRevision:'lease-1',redactionKeyRevision:'redaction-1'},tls={certificateFile:'/fixture/cert.pem',privateKeyFile:'/fixture/key.pem'},env={...environment,ALLURA_BUMBLEBEE_LEASE_KEY:randomBytes(32).toString('base64url'),ALLURA_BUMBLEBEE_REDACTION_KEY:randomBytes(32).toString('base64url')};const enabled=parseCoreConfig({...config,scanner,tls},env);expect(enabled.scanner?.keyRevision).toBe('lease-1');expect(enabled.scanner?.redactionKeyRevision).toBe('redaction-1');expect(enabled.scanner?.leaseKey.length).toBe(32);expect(enabled.tls).toEqual(tls);expect(parseCoreConfig(config,environment).scanner).toBeUndefined();
+ const profile={...config,tls,port:6488};
+ expect(privateCoreProfile(profile)).toMatchObject({port:6488,origin:config.origin,tls});
+ for(const denied of [config,{...profile,port:5432},{...profile,port:0},{...profile,mode:'machine-only'},
+  {...profile,origin:'http://core.invalid'},{...profile,scanner},{...profile,issuer:'https://other.invalid'}]){
+  expect(()=>privateCoreProfile(denied)).toThrow();
+ }
+ expect(privateJson(Buffer.from('{ "pair" : true }'))).toEqual({pair:true});
+ expect(()=>privateJson(Buffer.from('{"pair":true,"pair":true}'))).toThrow();
+ expect(()=>privateJson(Buffer.from('{"pair":true,"pa\\u0069r":false}'))).toThrow();
  for(const raw of [{...config,scanner},{...config,scanner:{...scanner,allowLoopbackFixture:true},tls},{...config,scanner:{...scanner,leaseKeyRevision:''},tls},{...config,tls:{...tls,privateKeyFile:'relative.pem'}},{...config,tls:{...tls,privateKeyFile:'/fixture/../key.pem'}},{...config,tls:{...tls,trustProxy:true}}]){expect(()=>parseCoreConfig(raw,env)).toThrow('core_configuration_invalid');}
  for(const bad of [environment,{...env,ALLURA_BUMBLEBEE_LEASE_KEY:env.ALLURA_CURSOR_KEY},{...env,ALLURA_BUMBLEBEE_REDACTION_KEY:env.ALLURA_CURSOR_KEY},{...env,ALLURA_BUMBLEBEE_REDACTION_KEY:env.ALLURA_BUMBLEBEE_LEASE_KEY},{...env,ALLURA_BUMBLEBEE_LEASE_KEY:'bad'}]){expect(()=>parseCoreConfig({...config,scanner,tls},bad)).toThrow('core_configuration_invalid');}
  const parsed=parseCoreConfig(config,environment);expect(parsed.host).toBe('127.0.0.1');expect(parsed.port).toBe(0);expect(parsed.human!.keys.get('fixture')?.type).toBe('public');expect(parsed.cursorKey.byteLength).toBe(32);
