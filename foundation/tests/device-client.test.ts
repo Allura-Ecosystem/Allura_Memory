@@ -7,6 +7,9 @@ import {type DeviceOperation} from '../src/device-broker.ts';
 import {fixture} from './lifecycle-fixture.ts';
 import {platformFixture} from './device-platform-fixture.ts';
 import {capture} from '../src/capture.ts';
+import {authenticateMachine} from '../src/authentication.ts';
+import {DatabaseStore,scopedTransaction} from '../src/persistence.ts';
+import {supervisedCandidate} from '../src/indexing.ts';
 import {submitProposal} from '../src/proposals.ts';
 import {decideProposal} from '../src/decisions.ts';
 import {createCoreGateway} from '../src/core-api.ts';
@@ -111,6 +114,22 @@ test('persistent device reconciles lost responses using actual secure store HTTP
   expect(await runWorker()).toEqual({exit:0,result:{outcome:'idle'}});
   const writer=await service.connect();
   const first=await writer.add({content:'Scoped local worker capture',idempotency_key:randomUUID()});await writer.close();
+  const workerState=JSON.parse((await workerStore.read())!);
+  const worker=await authenticateMachine(workerState.token,digest=>new DatabaseStore(f.app).lookupMachine(digest));
+  await scopedTransaction(f.app,worker,f.scope,'proposal:write',async tx=>{
+   await tx`SELECT set_config('plan_cache_mode','force_generic_plan',true),set_config('enable_hashjoin','on',true),set_config('enable_mergejoin','on',true)`;
+   const settings=async()=>(await tx`SELECT current_setting('plan_cache_mode') AS plans,current_setting('enable_hashjoin') AS hashes,
+    current_setting('enable_mergejoin') AS merges,current_setting('row_security') AS rls,current_user AS actor,
+    (SELECT setting::integer FROM pg_catalog.pg_settings WHERE name='statement_timeout') AS ms`)[0];
+   const before=await settings();
+   expect(before).toEqual({plans:'force_generic_plan',hashes:'on',merges:'on',rls:'on',actor:'allura_app',ms:5000});
+   const reference=await tx`SELECT * FROM allura.index_candidates(${f.scope.groupId},${f.scope.workspaceId}::uuid,1,${local.identity.indexVersion})`;
+   expect(Array.from(reference)).toEqual([{kind:'event',id:first.event_id}]);
+   expect(Array.from(await supervisedCandidate(tx,f.scope))).toEqual(Array.from(reference));
+   expect(await settings()).toEqual(before);
+   await expect(tx.savepoint(save=>supervisedCandidate(save,{...f.scope,workspaceId:randomUUID()}))).rejects.toThrow('forbidden');
+   expect(await settings()).toEqual(before);
+  });
   probe=async()=>{throw new Error('synthetic_model_unavailable');};
   expect(await runWorker()).toEqual({exit:1,result:{outcome:'local_model_unavailable'}});
   expect(await jobs()).toHaveLength(0);

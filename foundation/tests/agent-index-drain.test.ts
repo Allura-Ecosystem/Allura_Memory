@@ -19,6 +19,7 @@ function fixture(kind:'device'|'service'='service',model:Embedder['identity']=OP
   const text=strings.join('?');calls.push({sql:text,values});
   if(text.includes('resolve_authority')){return [{authority:state.authority,credential:state.credential}];}
   if(text.includes('lookup_machine')){return [{credential:values[0]===digest?state.credential:null}];}
+  if(text.includes("current_setting('plan_cache_mode')")){return [{plans:'force_generic_plan',hashes:'off',merges:'on'}];}
   if(text.includes('index_candidates')){return state.candidates.slice(0,Number(values[2]));}
   if(text.includes('correction_receipts')){return [];}
   if(text.includes('claim_index')){return [{claim:{state:state.claimState,leaseId:source,content:'synthetic drain fixture'}}];}
@@ -39,12 +40,21 @@ test('agent drain accepts only one scoped candidate with current machine authori
  expect(f.calls.filter(c=>c.sql.includes('claim_index'))).toHaveLength(1);expect(f.calls.filter(c=>c.sql.includes('finish_index'))).toHaveLength(1);
  const binding=f.calls.find(c=>c.sql.includes("set_config('allura.principal'"));expect(binding!.values.slice(0,5)).toEqual([principalId,'service',scope.groupId,scope.workspaceId,'proposal:write']);
  expect(f.calls.some(c=>/approve|grant |unsafe|INSERT|UPDATE|DELETE/i.test(c.sql))).toBe(false);
+ expect(f.calls.some(c=>c.sql.includes('plan_cache_mode'))).toBe(false);
  const device=fixture('device',EMBEDDING);
  device.state.candidates.push({kind:'semantic',id:'44444444-4444-4444-8444-444444444444'});
  const drained=await device.send('{}',supervised,pin);
  expect(drained.status).toBe(200);
  expect(await drained.json()).toEqual({jobs:[{kind:'event',id:source,state:'succeeded'}]});
  expect(device.state.inputs).toEqual(['Allura local indexing readiness probe','synthetic drain fixture']);
+ const sequence=device.calls.filter(c=>/plan_cache_mode|index_candidates/.test(c.sql));
+ expect(sequence).toHaveLength(4);
+ expect(sequence[0]!.sql).toContain("current_setting('plan_cache_mode')");
+ expect(sequence[1]!.sql).toContain("set_config('plan_cache_mode','force_custom_plan',true)");
+ for(const join of ['hashjoin','mergejoin']){expect(sequence[1]!.sql).toContain("set_config('enable_"+join+"','off',true)");}
+ expect(sequence[2]!.values).toEqual([scope.groupId,scope.workspaceId,1,EMBEDDING.indexVersion]);
+ expect(sequence[3]!.values).toEqual(['force_generic_plan','off','on']);
+ expect(device.calls.indexOf(sequence[3]!)).toBeLessThan(device.calls.findIndex(c=>c.sql.includes('claim_index')));
  expect(device.calls.filter(c=>c.sql.includes('claim_index'))).toHaveLength(1);
  expect(device.calls.filter(c=>c.sql.includes('finish_index'))).toHaveLength(1);
 });

@@ -1,4 +1,4 @@
-import {type SQL,type TransactionSQL} from 'bun';
+import {type SQL,type TransactionSQL,type SavepointSQL} from 'bun';
 import {type Identity} from './authentication.ts';
 import {AuthorityError,resolveAuthority,type Scope,validScope} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
@@ -14,11 +14,32 @@ export function validateModel(provider:Embedder):void{
 async function verifyDeviceRead(tx:TransactionSQL,identity:Identity,scope:Scope){
   if(identity.kind==='device'){await resolveAuthority(identity,scope,'memory:read',new DatabaseStore(tx));}
 }
-async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit:number,signal?:AbortSignal){
+type Candidate={kind:'event'|'semantic';id:string};
+async function candidates(tx:TransactionSQL|SavepointSQL,scope:Scope,limit:number,version:string){
+  return await tx`SELECT * FROM allura.index_candidates(${scope.groupId},${scope.workspaceId}::uuid,${limit},${version})` as Candidate[];
+}
+// Only supervised device discovery changes the plan. On mixed-author queues
+// a scan of every event can invoke nested authority resolution before the
+// join eliminates unrelated events. Use the existing security-definer and
+// one candidate. Do not retain a transaction, lease or result across calls.
+export async function supervisedCandidate(tx:TransactionSQL|SavepointSQL,scope:Scope){
+  const [saved]=await tx`SELECT current_setting('plan_cache_mode') AS plans,
+    current_setting('enable_hashjoin') AS hashes,current_setting('enable_mergejoin') AS merges`;
+  if(!saved||![saved.plans,saved.hashes,saved.merges].every(value=>typeof value==='string')){throw new Error('plan_unavailable');}
+  await tx`SELECT set_config('plan_cache_mode','force_custom_plan',true),
+    set_config('enable_hashjoin','off',true),set_config('enable_mergejoin','off',true)`;
+  const regular=await candidates(tx,scope,1,EMBEDDING.indexVersion);
+  // Restore before supplemental queries or authority rechecks. On failure
+  // let the enclosing scoped transaction roll back all three local settings.
+  await tx`SELECT set_config('plan_cache_mode',${saved.plans},true),
+    set_config('enable_hashjoin',${saved.hashes},true),set_config('enable_mergejoin',${saved.merges},true)`;
+  return regular;
+}
+async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit:number,signal?:AbortSignal,supervised=false){
   signal?.throwIfAborted();
   return scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
     await verifyDeviceRead(tx,identity,scope);
-    const regular=await tx`SELECT * FROM allura.index_candidates(${scope.groupId},${scope.workspaceId}::uuid,${limit},${provider.identity.indexVersion})` as {kind:'event'|'semantic';id:string}[];
+    const regular=supervised?await supervisedCandidate(tx,scope):await candidates(tx,scope,limit,provider.identity.indexVersion);
     const remaining=limit-regular.length;
     if(remaining<=0||provider.identity.indexVersion!==EMBEDDING.indexVersion){return regular;}
     // Correction and restoration transactions create capture events without
@@ -51,7 +72,7 @@ async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,
 export async function drainLocalDeviceJob(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,signal:AbortSignal){
   if(identity.kind!=='device'||identity.actions.some(action=>!['memory:read','proposal:write','memory:capture'].includes(action))||provider.identity.indexVersion!==EMBEDDING.indexVersion){throw new DecisionError('forbidden');}
   validateModel(provider);
-  const [source]=await discover(sql,identity,scope,provider,1,signal);
+  const [source]=await discover(sql,identity,scope,provider,1,signal,true);
   if(!source){return {jobs:[]};}
   // No lease, attempt, private input or transaction while the probe runs.
   // Capacity exhaustion and provider unavailability are separate outcomes.
