@@ -195,6 +195,18 @@ async function verifyPrivateInstall(){
    if(exit!==0){expect(stdout).toBe('');expect(JSON.parse(stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});}
    return {exit,stdout};
   }
+  await writeFile(planPath,JSON.stringify(plan),{mode:0o600});
+  await chmod(planPath,0o644);
+  try{expect((await install()).exit).toBe(1);}finally{await chmod(planPath,0o600);}
+  // Keep an empty named FIFO open at both ends. The installer must
+  // refuse the descriptor immediately, before attempting to read a proof.
+  const fifo=join(directory,'private-named-fifo');
+  expect((await run(['mkfifo','-m','600',fifo],base,3000)).exit).toBe(0);
+  try{
+   const denied=await run(['sh','-c','exec 0<>"$1"; shift; exec "$@"','-',fifo,process.execPath,'src/core-init.ts','--private',configPath,planPath],init,3000);
+   expect(denied.exit).toBe(1);expect(denied.stdout).toBe('');
+   expect(JSON.parse(denied.stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});
+  }finally{await rm(fifo);}
   const valid=proofs(digest);
   const trio={...plan,contributor:{subject:f.scope.groupId+':curator',principalId:randomUUID(),role:'curator',reviewApprove:false}};
   const three=proofs(hash(JSON.stringify(trio)));
@@ -216,6 +228,16 @@ async function verifyPrivateInstall(){
   await db.unsafe('CREATE TABLE public.occupied(id integer)');
   expect((await install()).exit).toBe(1);
   await db.unsafe('DROP TABLE public.occupied');
+  const database=target.database as string;
+  if(!/^[a-z][a-z0-9_]{0,62}$/.test(database)){throw new Error();}
+  for(const object of ['SCHEMA public','DATABASE "'+database+'"']){
+   await db.unsafe('GRANT CREATE ON '+object+' TO PUBLIC');
+   try{
+    expect((await install()).exit).toBe(1);
+    expect((await db`SELECT to_regnamespace('allura') IS NULL AND NOT EXISTS
+     (SELECT FROM pg_roles WHERE rolname IN ('allura_app','allura_startup')) AS untouched`)[0].untouched).toBe(true);
+   }finally{await db.unsafe('REVOKE CREATE ON '+object+' FROM PUBLIC');}
+  }
   const installed=await install();expect(installed.exit).toBe(0);
   expect(JSON.parse(installed.stdout)).toEqual({event:'initialized',knowledge:'empty',authority:'private_pair',planSha256:digest,
    groupId:plan.groupId,workspaceId:plan.workspaceId,ownerId:plan.owner.principalId,reviewerId:plan.reviewer.principalId});

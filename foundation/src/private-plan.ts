@@ -17,12 +17,13 @@ export function privateJson(bytes:Uint8Array):unknown{
  if(JSON.stringify(result)!==compact){throw new Error();}
  return result;
 }
-async function readPlan(path:string){
+async function readPlan(path:string,privateSubjects=false){
  if(!isAbsolute(path)||normalize(path)!==path||await realpath(path)!==path){throw new Error();}
  const file=await open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
  try{
   const info=await file.stat();
   if(!info.isFile()||info.size<2||info.size>65536||(info.mode&0o022)!==0){throw new Error();}
+  if(privateSubjects&&(info.uid!==process.geteuid?.()||info.nlink!==1||![0o400,0o600].includes(info.mode&0o7777))){throw new Error();}
   const bytes=Buffer.alloc(info.size+1);
   const {bytesRead}=await file.read(bytes,0,bytes.length,0);
   if(bytesRead!==info.size){throw new Error();}
@@ -30,8 +31,8 @@ async function readPlan(path:string){
   return {value:privateJson(content),sha256:createHash('sha256').update(content).digest('hex')};
  }finally{await file.close();}
 }
-export async function privatePlan(configPath:string,planPath:string){
- const config=await readPlan(configPath),plan=await readPlan(planPath);
+export async function privatePlan(configPath:string,planPath:string,privateSubjects=false){
+ const config=await readPlan(configPath),plan=await readPlan(planPath,privateSubjects);
  if(!plan.value||typeof plan.value!=='object'||!('configSha256' in plan.value)||plan.value.configSha256!==config.sha256){throw new Error();}
  return {profile:privateCoreProfile(config.value),plan:plan.value,sha256:plan.sha256};
 }

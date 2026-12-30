@@ -1,5 +1,6 @@
 import {type TransactionSQL} from 'bun';
-import {fstatSync} from 'node:fs';
+import {createReadStream,fstatSync,readlinkSync} from 'node:fs';
+import {createInterface} from 'node:readline';
 import {authenticateHuman,type HumanConfig} from './authentication.ts';
 import {resolveAuthority,validScope} from './authority.ts';
 import {DatabaseStore} from './persistence.ts';
@@ -16,10 +17,28 @@ function person(value:unknown,slot:Slot){
     role!==(slot==='owner'?'workspace_admin':'curator')||reviewApprove!==(slot==='reviewer')){throw new Error();}
  return {slot,subject,principalId,role,reviewApprove};
 }
+async function requireAnonymousInput(){
+ const input=fstatSync(0,{bigint:true});
+ if(process.platform!=='linux'){throw new Error();}
+ const link=readlinkSync('/proc/self/fd/0');
+ if(input.isFIFO()&&link==='pipe:['+input.ino+']'){return;}
+ if(!input.isSocket()||link!=='socket:['+input.ino+']'){throw new Error();}
+ // Bun.spawn uses an unnamed connected AF_UNIX stream for stdin. Refuse
+ // network sockets and filesystem/abstract named listeners or endpoints.
+ const table=createReadStream('/proc/self/net/unix');
+ const lines=createInterface({input:table});
+ try{
+  for await(const line of lines){
+   if(table.bytesRead>1048576){throw new Error();}
+   const fields=line.trim().split(/\s+/);
+   if(fields[6]===String(input.ino)&&fields.length===7&&fields[4]==='0001'&&fields[5]==='03'){return;}
+  }
+ }finally{lines.close();table.destroy();}
+ throw new Error();
+}
 async function approvals(config:HumanConfig,digest:string,people:ReturnType<typeof person>[]){
  // No assertion can be passed in a file, argument, environment or TTY.
- const input=fstatSync(0);
- if(!input.isFIFO()&&!input.isSocket()){throw new Error();}
+ await requireAnonymousInput();
  const parts:Buffer[]=[];let total=0;
  try{
   for await(const bytes of process.stdin){
@@ -45,7 +64,7 @@ async function approvals(config:HumanConfig,digest:string,people:ReturnType<type
 // Called exclusively from the one-shot installer. The same transaction must
 // have established an empty target before invoking the provisioning callback.
 export async function preparePrivateInstall(configPath:string,planPath:string){
- const {profile,plan,sha256}=await privatePlan(configPath,planPath);
+ const {profile,plan,sha256}=await privatePlan(configPath,planPath,true);
  const includeContributor=Object.hasOwn(plan,'contributor');
  const values=objectFields(plan,['configSha256','systemIdentifier','database','databaseOid','groupId','workspaceId','workspaceName','owner','reviewer',...(includeContributor?['contributor']:[])]);
  const {systemIdentifier,database,databaseOid,groupId,workspaceId,workspaceName}=values;
@@ -65,12 +84,28 @@ export async function preparePrivateInstall(configPath:string,planPath:string){
    const [target]=await tx`SELECT d.datname AS name,d.oid::text AS oid,c.system_identifier::text AS cluster,
       NOT EXISTS(SELECT FROM pg_roles WHERE rolname<>'postgres' AND rolname !~ '^pg_')
       AND NOT EXISTS(SELECT FROM pg_database WHERE datname NOT IN ('postgres','template0','template1',current_database()))
+      AND d.datdba='postgres'::regrole
+      AND NOT EXISTS(SELECT FROM pg_default_acl)
+      AND NOT EXISTS(SELECT FROM aclexplode(d.datacl) a WHERE a.grantee<>d.datdba
+        AND (a.privilege_type='CREATE' OR a.is_grantable))
+      AND NOT EXISTS(SELECT FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a
+        WHERE n.nspname='public' AND a.grantee<>n.nspowner AND (a.privilege_type='CREATE' OR a.is_grantable))
       AS isolated
      FROM pg_database d CROSS JOIN pg_control_system() c WHERE d.datname=current_database()`;
    if(!target||target.isolated!==true||target.name!==database||target.oid!==databaseOid||target.cluster!==systemIdentifier){throw new Error();}
   },
   async provision(tx:TransactionSQL){
    current();
+   // Check effective rights as well as the original ACLs before committing
+   // either login. A failed check rolls back all 35 migrations and roles.
+   const [privileges]=await tx`SELECT count(*)=2 AND bool_and(
+      has_database_privilege(r.oid,current_database(),'CONNECT')
+      AND NOT has_database_privilege(r.oid,current_database(),'CREATE')
+      AND has_schema_privilege(r.oid,'allura','USAGE')
+      AND NOT EXISTS(SELECT FROM pg_namespace n WHERE n.nspname !~ '^pg_' AND n.nspname<>'information_schema'
+        AND (has_schema_privilege(r.oid,n.oid,'CREATE') OR has_schema_privilege(r.oid,n.oid,'USAGE WITH GRANT OPTION'))))
+      AS restricted FROM pg_roles r WHERE r.rolname IN ('allura_app','allura_startup')`;
+   if(privileges?.restricted!==true){throw new Error();}
    await tx`INSERT INTO allura.tenants(group_id) VALUES (${groupId})`;
    for(const person of people){
     await tx`INSERT INTO allura.principals(id,kind) VALUES(${person.principalId}::uuid,'human')`;
