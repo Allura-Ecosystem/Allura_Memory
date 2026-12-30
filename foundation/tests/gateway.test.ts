@@ -3,6 +3,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { createGateway, SerializedJsonReply, GatewayReply } from '../src/gateway.ts';
 import { bindDashboardPrincipal, createDashboardRoutes } from '../src/dashboard-api.ts';
 import { createReviewRoutes } from '../src/review-api.ts';
+import { createAppModulesRoutes } from '../src/app-modules-api.ts';
 import type { SQL } from 'bun';
 import type { AuthorityRecord, AuthorityStore } from '../src/authority.ts';
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -198,6 +199,44 @@ test('gateway rechecks revocation before disclosure and redacts service errors',
       expect({path,at,status:rejected.status,reads,locks,work,commits}).toEqual({path,at,status:403,reads:at,locks:at>1?1:0,work:at===3?1:0,commits:0});
       expect(await rejected.json()).toEqual({outcome:'forbidden'});
     }
+  }
+  // App admission checks memory:read. Only the available embedded queue
+  // can use review:read, with the same actor from discovery to disclosure.
+  for(const phase of ['allowed','viewer','disabled','catalog','delegate','queue','recheck','remap','downgrade']){
+    const original={...row,role:phase==='viewer'?'viewer':'curator'},replacement={...original,principalId:second};
+    const app={id:'memory-review',version:'1.0.0',enabled:phase!=='disabled',revision:1,configuration:{}};
+    let transaction=0,delegations=0,queueReads=0;
+    const resolve=async()=>{
+      delegations++;
+      const changed=(phase==='delegate'&&delegations===1)||(phase==='remap'&&delegations===2);
+      return [{authority:changed?replacement:phase==='downgrade'&&delegations===2?{...original,role:'viewer'}:original}];
+    };
+    const tx=async(parts:TemplateStringsArray,...params:unknown[])=>{
+      const text=parts.join('?');
+      if(text.includes('allura.resolve_authority(')){
+        const changed=transaction===({catalog:1,queue:2,recheck:3} as Record<string,number>)[phase];
+        return [{authority:changed?replacement:original}];
+      }
+      if(text.includes('allura.read_app_modules(')){return [{apps:[app]}];}
+      if(text.includes('FROM allura.proposal_state')){
+        queueReads++;return [{id,summary:'Scoped review item'}];
+      }
+      if(text.includes("set_config('allura.action'")){expect(params).toContain(transaction===2?'review:read':'memory:read');}
+      return [];
+    };
+    const sql=Object.assign(resolve,{begin:async (callback:(connection:typeof tx)=>Promise<unknown>)=>{
+      transaction++;return callback(tx);
+    }}) as unknown as SQL;
+    const handler=createGateway({human:config,origin,store:{resolve:async()=>original},machineLookup:async()=>null,routes:createAppModulesRoutes(sql).map(bindDashboardPrincipal)});
+    const response=await handler(new Request(origin+'/api/apps/view'+query,{method:'POST',headers:{...headers,'X-Allura-Expected-Principal':original.principalId},body:JSON.stringify({appId:app.id})}));
+    if(phase==='allowed'){
+      expect(response.status).toBe(200);expect(await response.json()).toMatchObject({state:'available',data:{items:[{id,summary:'Scoped review item'}],hasMore:false}});
+    }else if(phase==='viewer'||phase==='disabled'){
+      expect(response.status).toBe(200);expect(await response.json()).toEqual({state:'unavailable',data:null});expect(delegations).toBe(0);
+    }else{
+      expect({phase,status:response.status}).toEqual({phase,status:403});expect(await response.json()).toEqual({outcome:'forbidden'});
+    }
+    expect(queueReads).toBe(['allowed','recheck','remap','downgrade'].includes(phase)?1:0);
   }
 });
 
