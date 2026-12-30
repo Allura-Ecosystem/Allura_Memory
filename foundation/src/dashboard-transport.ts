@@ -1,5 +1,5 @@
 import {type Scope} from './authority.ts';
-import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute,evidenceReference,validPrincipalId,viewOutcome,type DashboardState} from './dashboard-contract.ts';
+import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute,evidenceReference,validSubmissionCheck,validPrincipalId,viewOutcome,type DashboardState} from './dashboard-contract.ts';
 export class DashboardError extends Error{constructor(readonly code:DashboardState){super(`dashboard_${code}`);this.name='DashboardError';}}
 function checkedScope(scope:Scope):Scope{if(!scope||typeof scope.groupId!=='string'||!/^allura-[a-z0-9][a-z0-9-]{0,79}$/.test(scope.groupId)||typeof scope.workspaceId!=='string'||! /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(scope.workspaceId)){throw new DashboardError('invalid');}return Object.freeze({groupId:scope.groupId,workspaceId:scope.workspaceId});}
 // Accept only a pair of selectors, including the dashboard's Active scope format.
@@ -27,7 +27,7 @@ export class DashboardTransport{
  async request(path:string,body?:Record<string,unknown>,expectedPrincipal?:string):Promise<unknown>{
   if(this.#closed){throw new DashboardError('stale');}if(this.#denied){throw new DashboardError('denied');}
   const route=dashboardRoute(path);
-  if(((route==='command'||path==='/api/dashboard/source')&&!expectedPrincipal)||(expectedPrincipal!==undefined&&!validPrincipalId(expectedPrincipal))){throw new DashboardError('invalid');}
+  if(((route==='command'||path==='/api/dashboard/source'||path==='/api/dashboard/submission-check')&&!expectedPrincipal)||(expectedPrincipal!==undefined&&!validPrincipalId(expectedPrincipal))){throw new DashboardError('invalid');}
   const get=route==='get'||/^\/api\/projection\/delivery\?id=[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(path);if((!get&&!route)||(get&&body!==undefined)){throw new DashboardError('invalid');}
   let payload:string|undefined;try{if(!get){if(body!==undefined&&(!body||Array.isArray(body)||typeof body!=='object')){throw new Error();}payload=JSON.stringify(body??{});if(new TextEncoder().encode(payload).length>65536){throw new Error();}}}catch{throw new DashboardError('invalid');}
   if(path==='/api/dashboard/source'){
@@ -35,6 +35,10 @@ export class DashboardTransport{
    const data=JSON.parse(payload!);
    if(!data||Object.keys(data).length!==2||!evidenceReference(data.reference,this.#scope)||
       (data.access!=='workspace'&&data.access!=='limited')){throw new DashboardError('invalid');}
+  }
+  if(path==='/api/dashboard/submission-check'){
+   const data=JSON.parse(payload!);
+   if(!data||!validSubmissionCheck(data,this.#scope)){throw new DashboardError('invalid');}
   }
   if(this.#active.size>=8){throw new DashboardError('unavailable');}
   const epoch=this.#epoch,url=new URL(path,this.#origin);url.searchParams.set('group_id',this.#scope.groupId);url.searchParams.set('workspace_id',this.#scope.workspaceId);

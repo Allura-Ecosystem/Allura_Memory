@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
 import {randomUUID} from 'node:crypto';
-import {readDashboardContext,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,readDashboardSource,proposalSources,decisionBarrier,reviewOutcome} from '../src/dashboard-view.ts';
+import {readDashboardContext,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,readDashboardSource,proposalSources,decisionBarrier,reviewOutcome,readSubmissionCheck} from '../src/dashboard-view.ts';
 import {evidenceReference} from '../src/dashboard-contract.ts';
 test('dashboard presentation binds current context and rejects malformed scope or response shapes',()=>{
  const scope={groupId:'allura-view',workspaceId:randomUUID()},value={scope,kind:'human' as const,principalId:randomUUID(),role:'curator',actions:['memory:read','review:read'],observedAt:new Date().toISOString()};
@@ -23,6 +23,13 @@ test('dashboard presentation binds current context and rejects malformed scope o
  }
  expect(()=>readDashboardSource(preview,value,reference)).toThrow('dashboard_unknown');
  const reviewer={...proposer,actions:[...proposer.actions,'review:approve']};
+ const candidate={id:randomUUID(),version:1,currentVersion:2,state:'approved'};
+ const match={scope,principalId:proposer.principalId,matches:[candidate],hasMore:false};
+ expect(readSubmissionCheck(match,proposer).matches[0]?.currentVersion).toBe(2);
+ for(const change of [{scope:{...scope,groupId:'allura-other'}},{principalId:randomUUID()},{hasMore:true},{matches:[candidate,candidate]},
+  {matches:[{...candidate,version:2}]},{matches:[{...candidate,actor:randomUUID()}]}]){
+  expect(()=>readSubmissionCheck({...match,...change},proposer)).toThrow('dashboard_unknown');
+ }
  const proposal={id:randomUUID(),version:1,currentVersion:1,state:'pending',requesterId:randomUUID(),producerId:randomUUID(),
   summary:'Proposed policy',evidenceIds:[eventId],correction:null};
  const linked=[{id:eventId,actorId:randomUUID()}];

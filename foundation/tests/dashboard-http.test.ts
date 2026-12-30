@@ -7,6 +7,7 @@ import {createGateway} from '../src/gateway.ts';
 import {DatabaseStore} from '../src/persistence.ts';
 import {loadLocalEmbedder} from '../src/embedding.ts';
 import {submitProposal} from '../src/proposals.ts';
+import {decideProposal} from '../src/decisions.ts';
 import {capture} from '../src/capture.ts';
 import {createDashboardHandler} from '../src/dashboard-server.ts';
 import {buildDashboard} from '../scripts/build-dashboard.ts';
@@ -84,6 +85,27 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   expect((await post('proposals',{limit:2,cursor})).status).toBe(400);
   expect((await post('proposals',{limit:1,cursor},'reviewer')).status).toBe(400);
   expect((await post('proposals',{limit:1,cursor},'viewer')).status).toBe(403);
+  const draft={summary:'Reconcile the original initial response',assertionKind:'observation',evidenceIds:[receipt.event_id]};
+  const match=(who:keyof typeof f.identities,change:Record<string,unknown>={})=>fetch(url('submission-check'),{
+   method:'POST',headers:{...headers(who),'X-Allura-Expected-Principal':f.ids[who]},body:JSON.stringify({...f.scope,...draft,...change})
+  });
+  expect((await post('submission-check',{...f.scope,...draft},'author')).status).toBe(403);
+  expect((await match('viewer')).status).toBe(403);
+  expect((await match('author',{workspaceId:f.foreignWorkspace})).status).toBe(400);
+  expect((await match('author',{producerId:f.ids.curator})).status).toBe(400);
+  const mine=await submitProposal(f.app,f.identities.author,f.scope,draft);
+  const own={scope:f.scope,principalId:f.ids.author,matches:[{id:mine.id,version:1,currentVersion:1,state:'pending'}],hasMore:false};
+  expect(await (await match('author')).json()).toEqual(own);
+  expect(await (await match('curator')).json()).toEqual({...own,principalId:f.ids.curator,matches:[]});
+  for(const change of [{summary:draft.summary+' '},{assertionKind:'inference'},{evidenceIds:[padded.event_id]}]){
+   expect(await (await match('author',change)).json()).toEqual({...own,matches:[]});
+  }
+  await decideProposal(f.app,f.identities.reviewer,f.scope,{proposalId:mine.id,reviewedProposalVersion:1,decision:'reject',
+   rationale:'Independent review before reconciliation',evidenceIds:draft.evidenceIds,operationKey:randomUUID()});
+  expect(await (await match('author')).json()).toEqual({...own,matches:[{...own.matches[0],state:'rejected'}]});
+  for(let index=0;index<2;index++){await submitProposal(f.app,f.identities.author,f.scope,draft);}
+  const duplicate=await (await match('author')).json() as {hasMore:boolean;matches:unknown[]};
+  expect(duplicate.matches).toHaveLength(2);expect(duplicate.hasMore).toBe(true);
   // Insert the change at the disclosure boundary, after real SQL has returned.
   const read=createDashboardRoutes(f.app).find(r=>r.path==='/api/dashboard/source')!,store=new DatabaseStore(f.app);
   for(const transition of ['principal','grant']){
@@ -115,5 +137,6 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   await f.owner`UPDATE allura.workspaces SET locked=true WHERE group_id=${f.scope.groupId} AND id=${f.scope.workspaceId}::uuid`;expect((await post('proposals',{})).status).toBe(403);
   expect((await post('proposals',{limit:1,cursor})).status).toBe(403);
   expect((await source('author','workspace')).status).toBe(403);
+  expect((await match('author')).status).toBe(403);
  }finally{await server.stop(true);await f.close();}
 },30000);

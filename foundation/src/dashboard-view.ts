@@ -28,6 +28,25 @@ export function readDashboardSource(value:unknown,session:DashboardSession,refer
 function eventSet(value:unknown):value is string[]{
  return Array.isArray(value)&&value.length>0&&value.length<=32&&new Set(value).size===value.length&&value.every(validPrincipalId);
 }
+export function readSubmissionCheck(value:unknown,session:DashboardSession){
+ const row=object(value),scope=object(row.scope);
+ if(Object.keys(row).length!==4||Object.keys(scope).length!==2||scope.groupId!==session.scope.groupId||
+    scope.workspaceId!==session.scope.workspaceId||row.principalId!==session.principalId||
+    !session.actions.includes('review:read')||!session.actions.includes('proposal:write')||
+    !Array.isArray(row.matches)||row.matches.length>2||typeof row.hasMore!=='boolean'||(row.hasMore&&row.matches.length!==2)){
+  throw new DashboardError('unknown');
+ }
+ const matches=row.matches.map((value:unknown)=>{
+  const item=object(value);
+  if(Object.keys(item).length!==4||!validPrincipalId(item.id)||item.version!==1||!Number.isSafeInteger(item.currentVersion)||
+     Number(item.currentVersion)<1||typeof item.state!=='string'||!['pending','needs_evidence','approved','rejected'].includes(item.state)){
+   throw new DashboardError('unknown');
+  }
+  return {id:item.id,currentVersion:Number(item.currentVersion),state:item.state};
+ });
+ if(new Set(matches.map(item=>item.id)).size!==matches.length){throw new DashboardError('unknown');}
+ return {matches,hasMore:row.hasMore};
+}
 export function proposalSources(proposal:DashboardRow,requestedId:unknown):string[]{
  if(!validPrincipalId(requestedId)||proposal.id!==requestedId||!validPrincipalId(proposal.requesterId)||!validPrincipalId(proposal.producerId)||
     !Number.isSafeInteger(proposal.version)||Number(proposal.version)<1||!Number.isSafeInteger(proposal.currentVersion)||

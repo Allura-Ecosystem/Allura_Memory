@@ -13,6 +13,11 @@ test('dashboard transport never redirects retries or accepts secret-bearing fore
  for(const body of [{reference:foreign,access},{reference,access,token:'do not send'},{reference,access,toJSON:()=>({reference:foreign,access})}]){
   await expect(client.request('/api/dashboard/source',body,randomUUID())).rejects.toMatchObject({code:'invalid'});
  }
+ const original={...selected,summary:'Never send to a different scope',evidenceIds:[randomUUID()],assertionKind:'observation'};
+ await expect(client.request('/api/dashboard/submission-check',original)).rejects.toMatchObject({code:'invalid'});
+ for(const change of [{workspaceId:randomUUID()},{evidenceIds:[]},{operationKey:randomUUID()}]){
+  await expect(client.request('/api/dashboard/submission-check',{...original,...change},randomUUID())).rejects.toMatchObject({code:'invalid'});
+ }
  expect(reads).toBe(1);
  for(const endpoint of ['https://name:secret@example.invalid','https://example.invalid?secret=x','http://remote.invalid','https://example.invalid/path']){expect(()=>new DashboardTransport(endpoint,scope(),()=>{})).toThrow('dashboard_invalid');}
  expect(()=>new DashboardTransport(origin,{...scope(),groupId:'foreign'},()=>{})).toThrow('dashboard_invalid');expect(()=>new DashboardTransport(origin,scope(),()=>{},{timeoutMs:0})).toThrow('dashboard_invalid');client.close();

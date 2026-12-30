@@ -4,7 +4,7 @@ import {DatabaseStore,scopedTransaction} from './persistence.ts';
 import {type Route} from './gateway.ts';
 import {DecisionError} from './decisions.ts';
 import {createListCursor} from './retrieval.ts';
-import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute,evidenceReference} from './dashboard-contract.ts';
+import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute,evidenceReference,validSubmissionCheck} from './dashboard-contract.ts';
 
 // Admission runs after authentication and grant resolution, before reading the
 // request body. Fetch metadata can require a guard, never confer authority.
@@ -24,17 +24,8 @@ export function bindDashboardPrincipal(route:Route):Route{
 export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
  // Core supplies its cursor key. The embedded app preview requests one page only.
  const pages=cursorKey?createListCursor(cursorKey):null;
- return [
- // A member can request access before a content grant exists. Reveal only
- // this member's own ID so confirmation can be bound to that same principal.
- {path:'/api/access/identity',method:'GET',identity:'human',action:'tenant:member',handle:async c=>({principalId:c.authority.principalId})},
- {path:'/api/dashboard/context',method:'GET',identity:'human',action:'memory:read',handle:async c=>scopedTransaction(sql,c.identity,c.scope,'memory:read',async tx=>{
-  const row=await new DatabaseStore(tx).resolve(c.identity,c.scope);if(!row||row.kind!=='human'){throw new AuthorityError('forbidden');}
-  const [clock]=await tx`SELECT clock_timestamp() AS now`;
-  return {scope:c.scope,principalId:row.principalId,kind:'human',role:row.role,actions:actions.filter(action=>allowedRoleAction(row.role,row.reviewApprove,'human',action)),observedAt:(clock.now as Date).toISOString()};
- })},
- // Check one explicit capture, never enumerate events or return their raw metadata.
- {path:'/api/dashboard/source',method:'POST',identity:'human',action:'proposal:write',
+ const privateRead:Pick<Route,'method'|'identity'|'action'|'admission'|'disclosure'|'parseBody'>={
+  method:'POST',identity:'human',action:'proposal:write',
   admission:async c=>{
    if(c.request.headers.get(DASHBOARD_EXPECTED_PRINCIPAL)!==c.authority.principalId){throw new AuthorityError('forbidden');}
   },
@@ -47,11 +38,25 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
    }
   },
   parseBody:text=>{
-   if(text.length>256){throw new DecisionError('invalid');}
    const body=JSON.parse(text);
    // The dashboard uses compact JSON. Reject duplicate or aliased keys.
    if(JSON.stringify(body)!==text){throw new DecisionError('invalid');}
    return body;
+  },
+ };
+ return [
+ // A member can request access before a content grant exists. Reveal only
+ // this member's own ID so confirmation can be bound to that same principal.
+ {path:'/api/access/identity',method:'GET',identity:'human',action:'tenant:member',handle:async c=>({principalId:c.authority.principalId})},
+ {path:'/api/dashboard/context',method:'GET',identity:'human',action:'memory:read',handle:async c=>scopedTransaction(sql,c.identity,c.scope,'memory:read',async tx=>{
+  const row=await new DatabaseStore(tx).resolve(c.identity,c.scope);if(!row||row.kind!=='human'){throw new AuthorityError('forbidden');}
+  const [clock]=await tx`SELECT clock_timestamp() AS now`;
+  return {scope:c.scope,principalId:row.principalId,kind:'human',role:row.role,actions:actions.filter(action=>allowedRoleAction(row.role,row.reviewApprove,'human',action)),observedAt:(clock.now as Date).toISOString()};
+ })},
+ // Check one explicit capture, never enumerate events or return their raw metadata.
+ {...privateRead,path:'/api/dashboard/source',parseBody:text=>{
+   if(text.length>256){throw new DecisionError('invalid');}
+   return privateRead.parseBody!(text);
   },
   additionalActions:body=>body?.access==='workspace'?['memory:read','review:read','evidence:read']:['memory:read','review:read'],
   handle:async c=>{
@@ -76,6 +81,31 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
     return {reference,principalId,access,preview,truncated:preview!==source.content};
    });
   }},
+ // A lost initial response has no operation key. Search only this human's
+ // matching first versions, including proposals that left the pending queue.
+ {...privateRead,path:'/api/dashboard/submission-check',additionalActions:()=>['memory:read','review:read'],handle:async c=>{
+  const body=c.body!,{groupId,workspaceId}=c.scope,principalId=c.authority.principalId;
+  if(!validSubmissionCheck(body,c.scope)){throw new DecisionError('invalid');}
+  return scopedTransaction(sql,c.identity,c.scope,'review:read',async tx=>{
+   const [check]=await tx`SELECT current_setting('allura.principal') AS actor,
+     allura.additional_action(${groupId},${workspaceId}::uuid,'proposal:write') AS proposer,
+     allura.additional_action(${groupId},${workspaceId}::uuid,'memory:read') AS reader`;
+   if(check?.actor!==principalId||check.proposer!==true||check.reader!==true){throw new AuthorityError('forbidden');}
+   const found=await tx`SELECT v.proposal_id AS id,v.version,s.state,s.current_version AS "currentVersion"
+     FROM allura.proposal_versions v JOIN allura.proposal_state s
+       ON s.group_id=v.group_id AND s.workspace_id=v.workspace_id AND s.id=v.proposal_id
+     WHERE v.group_id=${groupId} AND v.workspace_id=${workspaceId}::uuid AND v.version=1
+       AND v.requester_id=${principalId}::uuid AND v.producer_id=${principalId}::uuid
+       AND v.summary=${body.summary} AND v.assertion_kind=${body.assertionKind} AND v.confidence_origin='unscored'
+       AND NOT EXISTS(SELECT FROM allura.correction_targets t WHERE t.group_id=v.group_id AND t.workspace_id=v.workspace_id
+         AND t.proposal_id=v.proposal_id AND t.proposal_version=v.version)
+       AND ARRAY(SELECT e.event_id FROM allura.proposal_evidence e WHERE e.group_id=v.group_id AND e.workspace_id=v.workspace_id
+         AND e.proposal_id=v.proposal_id AND e.version=v.version ORDER BY e.event_id)
+         = ARRAY(SELECT value::uuid FROM jsonb_array_elements_text(${body.evidenceIds}::jsonb) ORDER BY value::uuid)
+     ORDER BY v.proposal_id LIMIT 3`;
+   return {scope:c.scope,principalId,matches:found.slice(0,2),hasMore:found.length>2};
+  });
+ }},
  {path:'/api/dashboard/proposals',method:'POST',identity:'human',action:'review:read',handle:async c=>{
   const body=c.body!,limit=body.limit??20,cursor=body.cursor;
   if(Object.keys(body).some(k=>k!=='limit'&&k!=='cursor')||typeof limit!=='number'||!Number.isSafeInteger(limit)||limit<1||limit>20||

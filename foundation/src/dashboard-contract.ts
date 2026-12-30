@@ -8,7 +8,7 @@ const commands=new Set([
  '/api/review/submit','/api/review/correction','/api/review/restoration','/api/review/decision',
 ]);
 const getRoutes=new Set(['/api/access/identity','/api/apps','/api/dashboard/context','/api/health','/api/evidence','/api/projection/configuration']);
-const postReads=new Set(['/api/apps/view','/api/dashboard/proposals','/api/dashboard/source','/api/memory/list','/api/memory/get','/api/memory/search','/api/memory/graph','/api/memory/history','/api/review/proposal','/api/review/evidence','/api/operations']);
+const postReads=new Set(['/api/apps/view','/api/dashboard/proposals','/api/dashboard/source','/api/dashboard/submission-check','/api/memory/list','/api/memory/get','/api/memory/search','/api/memory/graph','/api/memory/history','/api/review/proposal','/api/review/evidence','/api/operations']);
 export function dashboardRoute(path:string):'command'|'read'|'get'|undefined{
  return commands.has(path)?'command':postReads.has(path)?'read':getRoutes.has(path)?'get':undefined;
 }
@@ -22,6 +22,13 @@ export function evidenceReference(raw:unknown,scope:Scope):string|null{
  const parts=raw.split(' ');
  return parts.length===4&&parts[0]==='allura-evidence-v1'&&parts[1]===scope.groupId&&parts[2]===scope.workspaceId&&
   validPrincipalId(parts[3])?parts[3]:null;
+}
+export function validSubmissionCheck(body:Record<string,unknown>,scope:Scope):boolean{
+ const {groupId,workspaceId,summary,assertionKind,evidenceIds}=body;
+ return Object.keys(body).length===5&&groupId===scope.groupId&&workspaceId===scope.workspaceId&&
+  (assertionKind==='observation'||assertionKind==='inference')&&typeof summary==='string'&&!!summary.trim()&&
+  new TextEncoder().encode(summary).length<=12000&&!/\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(summary)&&
+  Array.isArray(evidenceIds)&&evidenceIds.length>0&&evidenceIds.length<=32&&new Set(evidenceIds).size===evidenceIds.length&&evidenceIds.every(validPrincipalId);
 }
 // Navigation hints only: the server resolves current human authority on every request.
 export const DASHBOARD_ROUTES=Object.freeze([
