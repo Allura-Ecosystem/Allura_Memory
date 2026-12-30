@@ -2,6 +2,7 @@ import {type SQL} from 'bun';
 import {actions,allowedRoleAction,AuthorityError,resolveAuthority} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
 import {type Route} from './gateway.ts';
+import {type WorkspaceLabel} from './core-config.ts';
 import {DecisionError} from './decisions.ts';
 import {createListCursor} from './retrieval.ts';
 import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute,evidenceReference,validSubmissionCheck} from './dashboard-contract.ts';
@@ -21,7 +22,7 @@ export function bindDashboardPrincipal(route:Route):Route{
   await route.admission?.(context);
  }};
 }
-export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
+export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array,label?:WorkspaceLabel):Route[]{
  // Core supplies its cursor key. The embedded app preview requests one page only.
  const pages=cursorKey?createListCursor(cursorKey):null;
  const privateRead:Pick<Route,'method'|'identity'|'action'|'admission'|'disclosure'|'parseBody'>={
@@ -49,9 +50,16 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
  // this member's own ID so confirmation can be bound to that same principal.
  {path:'/api/access/identity',method:'GET',identity:'human',action:'tenant:member',handle:async c=>({principalId:c.authority.principalId})},
  {path:'/api/dashboard/context',method:'GET',identity:'human',action:'memory:read',handle:async c=>scopedTransaction(sql,c.identity,c.scope,'memory:read',async tx=>{
-  const row=await new DatabaseStore(tx).resolve(c.identity,c.scope);if(!row||row.kind!=='human'){throw new AuthorityError('forbidden');}
-  const [clock]=await tx`SELECT clock_timestamp() AS now`;
-  return {scope:c.scope,principalId:row.principalId,kind:'human',role:row.role,actions:actions.filter(action=>allowedRoleAction(row.role,row.reviewApprove,'human',action)),observedAt:(clock.now as Date).toISOString()};
+  const row=await new DatabaseStore(tx).resolve(c.identity,c.scope);
+  const [clock]=await tx`SELECT clock_timestamp() AS now,current_setting('allura.principal') AS actor`;
+  if(!row||row.kind!=='human'||row.principalId!==c.authority.principalId||row.principalId!==clock.actor){
+   throw new AuthorityError('forbidden');
+  }
+  // Presentation only, after workspace authorization. A tenant membership
+  // check cannot reveal the name or supply either selector.
+  const named=label&&label.groupId===c.scope.groupId&&label.workspaceId===c.scope.workspaceId;
+  return {scope:c.scope,...(named?{workspaceName:label.workspaceName}:{}),principalId:row.principalId,kind:'human',role:row.role,
+   actions:actions.filter(action=>allowedRoleAction(row.role,row.reviewApprove,'human',action)),observedAt:(clock.now as Date).toISOString()};
  })},
  // Check one explicit capture, never enumerate events or return their raw metadata.
  {...privateRead,path:'/api/dashboard/source',parseBody:text=>{

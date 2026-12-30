@@ -31,10 +31,31 @@ test('dashboard HTTP derives current presentation scope without granting organiz
  try{
   expect((await fetch(url('context'))).status).toBe(401);expect((await fetch(url('context'),{headers:headers('org')})).status).toBe(403);expect((await fetch(url('context',f.foreignWorkspace),{headers:headers('author')})).status).toBe(403);
   const response=await fetch(url('context'),{headers:headers('viewer')});expect(response.status).toBe(200);expect(response.headers.get('cache-control')).toBe('no-store');const context=await response.json() as Record<string,unknown>;expect(context.scope).toEqual(f.scope);expect(context.role).toBe('viewer');expect(context.actions).toEqual(['memory:read']);expect(JSON.stringify(context)).not.toContain(f.jwt('viewer'));expect(context.principalId).toBe(f.ids.viewer);
+  expect(context).not.toHaveProperty('workspaceName');
+  const named=(scope:typeof f.scope)=>createCoreGateway(f.app,f.humanConfig,origin,randomBytes(32),provider,undefined,undefined,
+    'human',undefined,undefined,{...scope,workspaceName:'Lifecycle fixture'});
+  const scoped=named(f.scope);
+  for(const who of ['viewer','reviewer','author'] as const){
+   const permitted=await scoped(new Request(url('context'),{headers:headers(who)}));
+   expect(permitted.status).toBe(200);
+   expect(await permitted.json()).toMatchObject({workspaceName:'Lifecycle fixture',scope:f.scope,principalId:f.ids[who]});
+  }
+  for(const other of [{...f.scope,groupId:'allura-other'},{...f.scope,workspaceId:f.foreignWorkspace}]){
+   const unlabelled=await named(other)(new Request(url('context'),{headers:headers('viewer')}));
+   expect(unlabelled.status).toBe(200);expect(await unlabelled.json()).not.toHaveProperty('workspaceName');
+  }
+  for(const who of [null,'org'] as const){
+   const denied=await scoped(new Request(url('context'),who?{headers:headers(who)}:{}));
+   expect(denied.status).toBe(who?403:401);expect(await denied.text()).not.toContain('Lifecycle fixture');
+  }
+  const member=await scoped(new Request(url('context').replace('/dashboard/context','/access/identity'),{headers:headers('org')}));
+  expect(member.status).toBe(200);expect(await member.json()).toEqual({principalId:f.ids.org});
   const review=await(await fetch(url('context'),{headers:headers('reviewer')})).json() as {actions:string[]};expect(review.actions).toContain('review:approve');expect(review.actions).not.toContain('workspace:grants:manage');
   await f.owner`UPDATE allura.workspace_grants SET role='viewer',review_approve=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.reviewer}::uuid`;
   expect((await(await fetch(url('context'),{headers:headers('reviewer')})).json() as {actions:string[]}).actions).toEqual(['memory:read']);
   await f.owner`UPDATE allura.memberships SET active=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.viewer}::uuid`;expect((await fetch(url('context'),{headers:headers('viewer')})).status).toBe(403);
+  const lost=await scoped(new Request(url('context'),{headers:headers('viewer')}));
+  expect(lost.status).toBe(403);expect(await lost.text()).not.toContain('Lifecycle fixture');
  }finally{await server.stop(true);await f.close();}
 },30000);
 test('dashboard queue uses actual RLS current proposals without weakening machine capture',async()=>{

@@ -234,12 +234,14 @@ async function verifyPrivateInstall(){
   const held=()=>Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null,{status:404})});
   const core=held(),client=held();
   const origin=`https://127.0.0.1:${client.port}`;
-  const profile=JSON.stringify({origin,port:core.port,issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,
+  const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
+  const groupId='allura-private-'+randomUUID(),workspaceId=randomUUID(),workspaceName='Private installation';
+  const label=JSON.stringify(['allura-private-workspace-v1',groupId,workspaceId,workspaceName]);
+  const profile=JSON.stringify({origin,port:core.port,issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,workspaceLabelSha256:hash(label),
    keys:[{kid:'key',pem:f.humanConfig.keys.get('key')!.export({type:'spki',format:'pem'})}],tls:{certificateFile:cert,privateKeyFile:key}});
   await core.stop(true);await client.stop(true);
   await writeFile(configPath,profile,{mode:0o600});
-  const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
-  const plan={...target,configSha256:hash(profile),groupId:'allura-private-'+randomUUID(),workspaceId:randomUUID(),workspaceName:'Private installation',
+  const plan={...target,configSha256:hash(profile),groupId,workspaceId,workspaceName,
    owner:{subject:f.scope.groupId+':author',principalId:randomUUID(),role:'workspace_admin',reviewApprove:false},
    reviewer:{subject:f.scope.groupId+':reviewer',principalId:randomUUID(),role:'curator',reviewApprove:true}};
   const digest=hash(JSON.stringify(plan)),owner=f.jwt('author'),reviewer=f.jwt('reviewer');
@@ -272,6 +274,7 @@ async function verifyPrivateInstall(){
   expect((await install(trio,JSON.stringify({...three,contributor:three.reviewer}))).exit).toBe(1);
 
   for(const denied of [{...plan,databaseOid:'0'},{...plan,systemIdentifier:'0'},{...plan,configSha256:'0'.repeat(64)},
+   {...plan,workspaceName:'Different name'},{...plan,workspaceId:randomUUID()},{...plan,groupId:'allura-other'},
    {...plan,reviewer:{...plan.reviewer,subject:plan.owner.subject}},{...plan,owner:{...plan.owner,reviewApprove:true}},
    {...plan,reviewer:{...plan.reviewer,subject:f.scope.groupId+':viewer'}}]){
    expect((await install(denied)).exit).toBe(1);
@@ -305,12 +308,14 @@ async function verifyPrivateInstall(){
    AND NOT EXISTS(SELECT FROM allura.memberships WHERE org_admin OR workspace_create)
    AND NOT EXISTS(SELECT FROM allura.events) AND NOT EXISTS(SELECT FROM allura.machine_credentials) AS isolated`)[0].isolated).toBe(true);
   app.username='allura_app';app.password=application;
-  await start('https:',{...base,ALLURA_DATABASE_URL:app.href,ALLURA_STARTUP_PASSWORD:startup,ALLURA_CURSOR_KEY:randomBytes(32).toString('base64url')},configPath);
+  await start('https:',{...base,ALLURA_DATABASE_URL:app.href,ALLURA_STARTUP_PASSWORD:startup,ALLURA_CURSOR_KEY:randomBytes(32).toString('base64url'),
+   ALLURA_WORKSPACE_LABEL_B64URL:Buffer.from(label).toString('base64url')},configPath);
   const tls={ca:await readFile(cert,'utf8'),rejectUnauthorized:true},query=new URLSearchParams({group_id:plan.groupId,workspace_id:plan.workspaceId});
   const context=(token:string)=>fetch(new URL('/api/dashboard/context?'+query,endpoint),{tls,headers:{'Cf-Access-Jwt-Assertion':token}});
   for(const [token,actor] of [[owner,plan.owner],[reviewer,plan.reviewer]] as const){
    const response=await context(token);expect(response.status).toBe(200);
-   const identity=await response.json() as {principalId:string;role:string;actions:string[]};
+   const identity=await response.json() as {principalId:string;role:string;actions:string[];workspaceName:string};
+   expect(identity.workspaceName).toBe(plan.workspaceName);
    expect(identity.principalId).toBe(actor.principalId);expect(identity.role).toBe(actor.role);
    expect(identity.actions.includes('review:approve')).toBe(actor.reviewApprove);
    expect(identity.actions.includes('workspace:grants:manage')).toBe(!actor.reviewApprove);

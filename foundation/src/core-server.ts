@@ -25,7 +25,7 @@ async function main(){
   const pinned=raw!==null&&typeof raw==='object'&&Object.hasOwn(raw,'workspaceLabelSha256');
   const config=parseCoreConfig(pinned?privateJson(bytes):raw,process.env),tls=config.tls?await loadCoreTls(config.tls):undefined;sql=new SQL(config.databaseUrl,{max:16,connectionTimeout:5,idleTimeout:30});
   const oauthProvider=config.oauth?new LocalOAuthProvider(sql,config.oauth):undefined;
-  const provider=await createEmbedder(config.embedding,process.env),handler=await createDashboardHandler(createCoreGateway(sql,config.human,config.origin,config.cursorKey,provider,undefined,config.scanner,config.mode,oauthProvider,config.workCapability),join(root,'dashboard'),config.mode);
+  const provider=await createEmbedder(config.embedding,process.env),handler=await createDashboardHandler(createCoreGateway(sql,config.human,config.origin,config.cursorKey,provider,undefined,config.scanner,config.mode,oauthProvider,config.workCapability,config.workspaceLabel),join(root,'dashboard'),config.mode);
   let ready=false;
   await withVerifiedStartup(sql,config.databaseUrl,process.env.ALLURA_STARTUP_PASSWORD,async app=>{
     const schema=await app`SELECT to_regclass('allura.events') IS NOT NULL
