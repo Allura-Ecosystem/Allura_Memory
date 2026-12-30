@@ -18,11 +18,11 @@ type Candidate={kind:'event'|'semantic';id:string};
 async function candidates(tx:TransactionSQL|SavepointSQL,scope:Scope,limit:number,version:string){
   return await tx`SELECT * FROM allura.index_candidates(${scope.groupId},${scope.workspaceId}::uuid,${limit},${version})` as Candidate[];
 }
-// Only supervised device discovery changes the plan. On mixed-author queues
+// Only single-job local device discovery changes the plan. On mixed-author queues
 // a scan of every event can invoke nested authority resolution before the
 // join eliminates unrelated events. Use the existing security-definer and
 // one candidate. Do not retain a transaction, lease or result across calls.
-export async function supervisedCandidate(tx:TransactionSQL|SavepointSQL,scope:Scope){
+export async function localDeviceCandidate(tx:TransactionSQL|SavepointSQL,scope:Scope){
   const [saved]=await tx`SELECT current_setting('plan_cache_mode') AS plans,
     current_setting('enable_hashjoin') AS hashes,current_setting('enable_mergejoin') AS merges`;
   if(!saved||![saved.plans,saved.hashes,saved.merges].every(value=>typeof value==='string')){throw new Error('plan_unavailable');}
@@ -35,11 +35,12 @@ export async function supervisedCandidate(tx:TransactionSQL|SavepointSQL,scope:S
     set_config('enable_hashjoin',${saved.hashes},true),set_config('enable_mergejoin',${saved.merges},true)`;
   return regular;
 }
-async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit:number,signal?:AbortSignal,supervised=false){
+async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,limit:number,signal?:AbortSignal){
   signal?.throwIfAborted();
   return scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
     await verifyDeviceRead(tx,identity,scope);
-    const regular=supervised?await supervisedCandidate(tx,scope):await candidates(tx,scope,limit,provider.identity.indexVersion);
+    const oneLocalDevice=identity.kind==='device'&&limit===1&&provider.identity.indexVersion===EMBEDDING.indexVersion;
+    const regular=oneLocalDevice?await localDeviceCandidate(tx,scope):await candidates(tx,scope,limit,provider.identity.indexVersion);
     const remaining=limit-regular.length;
     if(remaining<=0||provider.identity.indexVersion!==EMBEDDING.indexVersion){return regular;}
     // Correction and restoration transactions create capture events without
@@ -72,7 +73,7 @@ async function discover(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,
 export async function drainLocalDeviceJob(sql:SQL,identity:Identity,scope:Scope,provider:Embedder,signal:AbortSignal){
   if(identity.kind!=='device'||identity.actions.some(action=>!['memory:read','proposal:write','memory:capture'].includes(action))||provider.identity.indexVersion!==EMBEDDING.indexVersion){throw new DecisionError('forbidden');}
   validateModel(provider);
-  const [source]=await discover(sql,identity,scope,provider,1,signal,true);
+  const [source]=await discover(sql,identity,scope,provider,1,signal);
   if(!source){return {jobs:[]};}
   // No lease, attempt, private input or transaction while the probe runs.
   // Capacity exhaustion and provider unavailability are separate outcomes.

@@ -2,7 +2,8 @@ import {test,expect} from 'bun:test';
 import {type SQL} from 'bun';
 import {randomBytes,createHash} from 'node:crypto';
 import {type AuthorityRecord} from '../src/authority.ts';
-import {type MachineCredential} from '../src/authentication.ts';
+import {authenticateMachine,type MachineCredential} from '../src/authentication.ts';
+import {drainIndexBatch} from '../src/indexing.ts';
 import {createCoreGateway} from '../src/core-api.ts';
 import {EMBEDDING,OPENAI_EMBEDDING,boundedIndexWork,type Embedder} from '../src/embedding.ts';
 const scope={groupId:'allura-fixture',workspaceId:'11111111-1111-4111-8111-111111111111'},principalId='22222222-2222-4222-8222-222222222222',source='33333333-3333-4333-8333-333333333333';
@@ -31,7 +32,8 @@ function fixture(kind:'device'|'service'='service',model:Embedder['identity']=OP
  const provider:Embedder={identity:model,embed:async input=>{state.inputs.push(input);state.embeds++;state.afterEmbed();return [1,...Array<number>(383).fill(0)];}};
  const gateway=createCoreGateway(sql,undefined,'http://127.0.0.1:6488',randomBytes(32),provider,undefined,undefined,'machine-only');
  const send=(body='{}',path='/api/agent/index/drain',headers:Record<string,string>={},requested=scope,method='POST')=>gateway(new Request('http://127.0.0.1:6488'+path+'?'+new URLSearchParams({group_id:requested.groupId,workspace_id:requested.workspaceId}),{method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json',...headers},...(method==='POST'?{body}:{})}));
- return {state,calls,send};
+ const batch=async()=>drainIndexBatch(sql,await authenticateMachine(token,async()=>state.credential),scope,provider,2);
+ return {state,calls,send,batch};
 }
 test('agent drain accepts only one scoped candidate with current machine authority',async()=>{
  const f=fixture();f.state.candidates.push({kind:'event',id:'44444444-4444-4444-8444-444444444444'});
@@ -57,6 +59,20 @@ test('agent drain accepts only one scoped candidate with current machine authori
  expect(device.calls.indexOf(sequence[3]!)).toBeLessThan(device.calls.findIndex(c=>c.sql.includes('claim_index')));
  expect(device.calls.filter(c=>c.sql.includes('claim_index'))).toHaveLength(1);
  expect(device.calls.filter(c=>c.sql.includes('finish_index'))).toHaveLength(1);
+ const manual=fixture('device',EMBEDDING);
+ expect(await (await manual.send()).json()).toEqual({jobs:[{kind:'event',id:source,state:'succeeded'}]});
+ expect(manual.calls.filter(c=>/plan_cache_mode|index_candidates/.test(c.sql))).toEqual(sequence);
+ expect(manual.calls.filter(c=>c.sql.includes('claim_index'))).toHaveLength(1);
+ expect(manual.calls.filter(c=>c.sql.includes('finish_index'))).toHaveLength(1);
+ expect(manual.state.inputs).toEqual(['synthetic drain fixture']);
+ for(const other of [fixture('service',EMBEDDING),fixture('device',OPENAI_EMBEDDING)]){
+  expect((await other.send()).status).toBe(200);
+  expect(other.calls.some(c=>c.sql.includes('plan_cache_mode'))).toBe(false);
+ }
+ const multi=fixture('device',EMBEDDING);
+ expect(await multi.batch()).toEqual([{kind:'event',id:source,state:'succeeded'}]);
+ expect(multi.calls.some(c=>c.sql.includes('plan_cache_mode'))).toBe(false);
+ expect(multi.calls.find(c=>c.sql.includes('index_candidates'))!.values[2]).toBe(2);
 });
 test('agent drain requires both credential actions and current grants before candidate work',async()=>{
  for(const actions of [[],['memory:read'],['proposal:write']]){const f=fixture();f.state.credential={...f.state.credential,actions};expect((await f.send()).status).toBe(403);expect(f.calls.some(c=>c.sql.includes('index_candidates'))).toBe(false);expect(f.state.embeds).toBe(0);}
