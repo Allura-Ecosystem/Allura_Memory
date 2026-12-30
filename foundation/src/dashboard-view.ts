@@ -1,5 +1,5 @@
 import {DashboardError} from './dashboard-transport.ts';
-import {evidenceReference} from './dashboard-contract.ts';
+import {evidenceReference,validPrincipalId} from './dashboard-contract.ts';
 import {type Scope} from './authority.ts';
 export type DashboardRow=Record<string,unknown>;
 export type DashboardSession={scope:Scope;kind:'human';principalId:string;role:string;actions:string[];observedAt:string};
@@ -24,6 +24,73 @@ export function readDashboardSource(value:unknown,session:DashboardSession,refer
   throw new DashboardError('unknown');
  }
  return {eventId,preview:row.preview,truncated:row.truncated};
+}
+function eventSet(value:unknown):value is string[]{
+ return Array.isArray(value)&&value.length>0&&value.length<=32&&new Set(value).size===value.length&&value.every(validPrincipalId);
+}
+export function proposalSources(proposal:DashboardRow,requestedId:unknown):string[]{
+ if(!validPrincipalId(requestedId)||proposal.id!==requestedId||!validPrincipalId(proposal.requesterId)||!validPrincipalId(proposal.producerId)||
+    !Number.isSafeInteger(proposal.version)||Number(proposal.version)<1||!Number.isSafeInteger(proposal.currentVersion)||
+    !eventSet(proposal.evidenceIds)||typeof proposal.summary!=='string'){throw new DashboardError('unknown');}
+ return proposal.evidenceIds;
+}
+// Presentation only. The server independently checks the exact proposal and
+// current grants, including authorship and restoration-specific restrictions.
+export function decisionBarrier(session:DashboardSession,proposal:DashboardRow,evidence:DashboardRow[],decision:string):string|null{
+ const principal=session.principalId;
+ if(!['pending','needs_evidence'].includes(String(proposal.state))||proposal.version!==proposal.currentVersion){
+  return 'This version is no longer awaiting a decision. Refresh the queue.';
+ }
+ if(principal===proposal.requesterId||principal===proposal.producerId){
+  return 'You requested or produced this proposal. A different eligible reviewer must decide.';
+ }
+ const ids=proposal.evidenceIds;
+ if(!eventSet(ids)||ids.length!==evidence.length||evidence.some((item,index)=>item.id!==ids[index]||!validPrincipalId(item.actorId))){
+  return 'Verify all linked sources before deciding.';
+ }
+ if(evidence.some(item=>item.actorId===principal)){return 'You contributed evidence. A different eligible reviewer must decide.';}
+ if(!session.actions.includes('review:approve')||!session.actions.includes('review:read')){
+  return 'Independent human approval entitlement is required.';
+ }
+ if(decision==='approve'&&proposal.correction!==null){
+  if(!proposal.correction||typeof proposal.correction!=='object'){return 'Check the exact base before approval.';}
+  const base=proposal.correction as DashboardRow,restoring=base.restoration!==null;
+  const restoration=base.restoration as DashboardRow|null;
+  if(!validPrincipalId(base.baseMemoryId)||base.currentHeadId!==base.baseMemoryId||
+     (restoring?base.headLifecycle!=='deprecated'||!restoration||base.headRevision!==restoration.expectedHeadRevision:base.headLifecycle!=='current')){
+   return 'The base changed. Approval requires an up-to-date proposal.';
+  }
+ }
+ return null;
+}
+export function reviewOutcome(path:string,input:DashboardRow,result:DashboardRow,session:DashboardSession):string|null{
+ const sameEvents=(events:unknown)=>eventSet(events)&&eventSet(input.evidenceIds)&&
+  input.evidenceIds.length===events.length&&input.evidenceIds.every(id=>events.includes(id));
+ if(path==='/api/review/submit'){
+  if(!validPrincipalId(result.id)||result.version!==1||result.state!=='pending'||result.requesterId!==session.principalId||
+    result.producerId!==session.principalId||result.summary!==input.summary||result.assertionKind!==input.assertionKind||
+    !sameEvents(result.evidenceIds)){throw new DashboardError('unknown');}
+  return `Proposal ${result.id}, version 1, was submitted for independent review. This acknowledgement has no replay key. Check the proposal for its current state.`;
+ }
+ if(path!=='/api/review/correction'&&path!=='/api/review/decision'){return null;}
+ if(result.group_id!==session.scope.groupId||result.workspace_id!==session.scope.workspaceId||!validPrincipalId(result.proposal_id)||
+    typeof result.accepted_at!=='string'||!Number.isFinite(Date.parse(result.accepted_at))){throw new DashboardError('unknown');}
+ if(path==='/api/review/correction'){
+  if(result.version!=='correction-v1'||result.status!=='pending_review'||result.actor_id!==session.principalId||
+     result.base_memory_id!==input.baseMemoryId||result.expected_base_version!==input.expectedBaseVersion||result.proposal_version!==1||
+     !validPrincipalId(result.submission_receipt_id)||!validPrincipalId(result.evidence_event_id)){throw new DashboardError('unknown');}
+  return `Correction ${result.proposal_id}, version 1, was submitted for independent review. Submission did not replace base version ${String(result.expected_base_version)}. Check current knowledge separately.`;
+ }
+ const outcome=input.decision==='approve'?'approved':input.decision==='reject'?'rejected':'needs_evidence';
+ if(result.version!=='decision-v1'||result.outcome!==outcome||result.reviewer_id!==session.principalId||result.decision!==input.decision||
+    result.proposal_id!==input.proposalId||result.reviewed_proposal_version!==input.reviewedProposalVersion||result.rationale!==input.rationale||
+    !validPrincipalId(result.receipt_id)||!sameEvents(result.evidence_ids)||
+    (outcome==='approved'&&(!validPrincipalId(result.semantic_version_id)||!validPrincipalId(result.knowledge_id)))){
+  throw new DashboardError('unknown');
+ }
+ const next=outcome==='approved'?'Approved for this workspace. Check the current version in Company Knowledge.':
+  outcome==='rejected'?'Rejected. This decision published no knowledge.':'Evidence requested. The proposer must supply and verify the missing source.';
+ return `Proposal ${result.proposal_id}, version ${String(result.reviewed_proposal_version)}, reviewed at ${result.accepted_at}. ${next}`;
 }
 export function knowledgeQuery(query:string,history:boolean):DashboardRow{
  const normalized=query.trim();if(!normalized||new TextEncoder().encode(normalized).length>2000||normalized.includes('\0')||typeof history!=='boolean'){throw new DashboardError('invalid');}return {query:normalized,status:'approved',limit:20,history};

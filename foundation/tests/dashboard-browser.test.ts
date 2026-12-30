@@ -99,6 +99,9 @@ test('browser discards late inspector work and keeps evidence requests and rejec
     expect(response.status()).toBe(200);await route.abort('failed');
    });
    await page.getByRole('button',{name:'Review proposal',exact:true}).click();
+   await expect(page.getByRole('alertdialog')).toContainText('including ordinary curators');
+   await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
+   await page.getByRole('checkbox',{name:'I verified the full evidence and metadata for this review audience',exact:true}).check();
    await page.getByRole('button',{name:'Confirm decision',exact:true}).click();
    await expect(page.getByLabel('Workspace status')).toContainText('Outcome unknown');
    await expect(page.getByRole('button',{name:'Review proposal',exact:true})).toBeDisabled();
@@ -248,7 +251,7 @@ test('real browser reviews signed scoped evidence and preserves stale denial and
 test('real operator drafts correction and exports only freshly authorized audit observations',async()=>{
  const b=await operatorBrowser(),{f}=b;
  try{
-  const captured=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{content:'Operator source observation',idempotency_key:randomUUID()}));let approvedId='';let proposalId='';
+  const captured=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{content:'Operator source observation',metadata:{source:'private-metadata-marker'},idempotency_key:randomUUID()}));let approvedId='';let proposalId='';
   const checks=await b.run({...b.data,eventId:captured.event_id},{
    pending:async()=>{const [proposal]=await f.owner`SELECT id,state FROM allura.proposal_state WHERE group_id=${f.scope.groupId}`;expect(proposal.state).toBe('pending');proposalId=proposal.id;return true;},
    approve:async()=>{const value=JSON.parse(await decideProposal(f.app,f.identities.reviewer,f.scope,{proposalId,reviewedProposalVersion:1,decision:'approve',rationale:'Independent fixture review',evidenceIds:[captured.event_id],operationKey:randomUUID()}));approvedId=value.semantic_version_id;return true;},
@@ -259,28 +262,58 @@ test('real operator drafts correction and exports only freshly authorized audit 
    const reference=`allura-evidence-v1 ${data.scope.groupId} ${data.scope.workspaceId} ${data.eventId}`;
    const field=page.getByLabel('Evidence reference',{exact:true}),check=page.getByRole('button',{name:'Check evidence',exact:true});
    const selected=page.getByLabel('Proposal evidence UUIDs',{exact:true});
+   await page.getByLabel('Proposal evidence UUIDs',{exact:true}).fill(data.eventId);
+   await expect(selected).toHaveValue(data.eventId);await selected.fill('');
    let sourceReads=0;
    page.on('request',request=>{if(new URL(request.url()).pathname==='/api/dashboard/source'){sourceReads++;}});
    await field.fill(reference.replace(data.scope.groupId,'allura-foreign'));
    await expect(field).toHaveValue('');await expect(check).toBeDisabled();expect(sourceReads).toBe(0);
-   await field.fill(reference);
+   await field.focus();
+   await page.evaluate(`{
+    const clipboardData=new DataTransfer();
+    clipboardData.setData('text/plain',${JSON.stringify(reference)});
+    document.activeElement.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+   }`);
+   await expect(field).toHaveValue(reference);
    await page.route('**/api/dashboard/source?*',route=>route.fulfill({status:200,json:{
     reference,access:'workspace',principalId:data.eventId,preview:'Foreign preview',truncated:false
    }}),{times:1});
    await check.click();await expect(page.getByLabel('Evidence check')).toContainText('could not be verified');
    await expect(page.getByText('Foreign preview',{exact:true})).toHaveCount(0);await expect(selected).toHaveValue('');
    await check.click();await expect(page.getByText('Operator source observation',{exact:true})).toBeVisible();
-   await expect(selected).toHaveValue('');
+   await expect(selected).toHaveValue('');await expect(page.locator('body')).not.toContainText('private-metadata-marker');
    const use=page.getByRole('button',{name:'Use this event',exact:true});
    await use.focus();await page.keyboard.press('Enter');await expect(selected).toHaveValue(data.eventId);
    await expect(field).toHaveValue('');await expect(use).toHaveCount(0);expect(sourceReads).toBe(3);
-   await page.getByLabel('Proposal summary',{exact:true}).fill('Operator submitted knowledge');await page.getByLabel('Proposal evidence UUIDs',{exact:true}).fill(data.eventId);await page.getByRole('button',{name:'Review proposal',exact:true}).click();await page.getByRole('button',{name:'Confirm decision',exact:true}).click();await expect(page.getByText('Server receipt',{exact:true})).toBeVisible();expect(await action('pending')).toBe(true);
-   await page.getByRole('button',{name:'Refresh current view',exact:true}).click();await page.getByRole('button',{name:'Operator submitted knowledge',exact:true}).click();await page.getByLabel('Decision reason').fill('Must not approve own proposal');await expect(page.getByRole('button',{name:'Review decision',exact:true})).toBeDisabled();
-   await action('approve');await page.getByRole('link',{name:'Company Knowledge',exact:true}).click();await page.getByRole('button',{name:'Operator submitted knowledge',exact:true}).click();await page.getByLabel('Correction text',{exact:true}).fill('Operator corrected knowledge');await page.getByLabel('Correction evidence UUIDs',{exact:true}).fill(data.eventId);await page.getByLabel('Correction reason',{exact:true}).fill('More precise interpretation');await page.getByRole('button',{name:'Review correction',exact:true}).click();await page.getByRole('button',{name:'Confirm decision',exact:true}).click();await expect(page.getByText('Server receipt',{exact:true})).toBeVisible();expect(await action('correction')).toBe(true);
+   await page.getByLabel('Proposal summary',{exact:true}).fill('Operator submitted knowledge');await page.getByRole('button',{name:'Review proposal',exact:true}).click();
+   await expect(page.getByRole('alertdialog')).toContainText('including ordinary curators');
+   await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
+   await page.getByRole('checkbox',{name:'I verified the full evidence and metadata for this review audience',exact:true}).check();
+   await page.getByRole('button',{name:'Confirm decision',exact:true}).click();await expect(page.getByText('Server receipt',{exact:true})).toBeVisible();expect(await action('pending')).toBe(true);
+   await page.getByRole('button',{name:'Refresh current view',exact:true}).click();await page.getByRole('button',{name:'Operator submitted knowledge',exact:true}).click();await expect(page.getByLabel('Record inspector')).toContainText('You requested or produced this proposal');await expect(page.getByLabel('Record inspector')).toContainText('private-metadata-marker');await page.getByLabel('Decision reason').fill('Must not approve own proposal');await expect(page.getByRole('button',{name:'Review decision',exact:true})).toBeDisabled();
+   await action('approve');await page.getByRole('link',{name:'Company Knowledge',exact:true}).click();await page.getByRole('button',{name:'Operator submitted knowledge',exact:true}).click();await page.getByLabel('Correction text',{exact:true}).fill('Operator corrected knowledge');await page.getByLabel('Correction evidence UUIDs',{exact:true}).fill(data.eventId);await page.getByLabel('Correction reason',{exact:true}).fill('More precise interpretation');const baseId=String(await page.getByRole('complementary',{name:'Record inspector'}).locator('dd code').textContent());await page.getByRole('button',{name:'Review correction',exact:true}).click();
+   await expect(page.getByRole('alertdialog')).toContainText('including ordinary curators');
+   await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
+   await page.getByRole('checkbox',{name:'I verified the full evidence and metadata for this review audience',exact:true}).check();
+   await expect(page.getByRole('alertdialog')).toContainText('More precise interpretation');
+   await expect(page.getByRole('alertdialog')).toContainText('Proposal version 1');
+   await expect(page.getByRole('alertdialog')).toContainText('Base '+baseId+' · version 1');
+   await page.getByRole('button',{name:'Confirm decision',exact:true}).click();await expect(page.getByText('Server receipt',{exact:true})).toBeVisible();expect(await action('correction')).toBe(true);
    await page.getByRole('link',{name:'Audit & Operations',exact:true}).click();const downloadPromise=page.waitForEvent('download');await page.getByRole('button',{name:'Export visible observations',exact:true}).click();const download=await downloadPromise,exportPath=path.join(data.dir,'observations.json');await download.saveAs(exportPath);const result=JSON.parse(await fs.readFile(exportPath,'utf8'));expect(result.scope).toEqual(data.scope);expect(result.observations.length).toBeGreaterThan(0);
    let exportsAfterChange=0;
    page.on('request',r=>{if(new URL(r.url()).pathname==='/api/operations'){exportsAfterChange++;}});
    let downloads=0;page.on('download',()=>{downloads++;});await action('demote');await page.getByRole('button',{name:'Export visible observations',exact:true}).click();await expect(page.getByRole('alert')).toContainText('Access denied');expect(downloads).toBe(0);expect(exportsAfterChange).toBe(0);
+   await context.addCookies([{name:'CF_Authorization',value:data.tokens.reviewer,url:data.origin,httpOnly:true,secure:true,sameSite:'Strict'}]);
+   await page.goto(data.origin+'/dashboard/curator');await page.getByLabel('Tenant namespace').fill(data.scope.groupId);await page.getByLabel('Workspace UUID').fill(data.scope.workspaceId);
+   await page.getByRole('button',{name:'Open workspace',exact:true}).click();
+   await page.getByRole('button',{name:'Operator corrected knowledge',exact:true}).click();
+   await expect(page.getByLabel('Change under review')).toContainText('Operator submitted knowledge');
+   await page.getByLabel('Decision reason',{exact:true}).fill('Compare the old and proposed policy.');
+   await page.getByRole('button',{name:'Review decision',exact:true}).click();
+   const dialog=page.getByRole('alertdialog');
+   await expect(dialog).toContainText('proposal version 1');await expect(dialog).toContainText('Approved base version 1');
+   await expect(dialog).toContainText('More precise interpretation');await expect(dialog).toContainText('Operator corrected knowledge');
+   await dialog.getByRole('button',{name:'Cancel',exact:true}).click();expect(await action('correction')).toBe(true);
   });expect(checks).toBeGreaterThanOrEqual(10);
  }finally{await b.close();}
 },90000);

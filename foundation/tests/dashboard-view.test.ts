@@ -1,6 +1,6 @@
 import {test,expect} from 'bun:test';
 import {randomUUID} from 'node:crypto';
-import {readDashboardContext,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,readDashboardSource} from '../src/dashboard-view.ts';
+import {readDashboardContext,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,readDashboardSource,proposalSources,decisionBarrier,reviewOutcome} from '../src/dashboard-view.ts';
 import {evidenceReference} from '../src/dashboard-contract.ts';
 test('dashboard presentation binds current context and rejects malformed scope or response shapes',()=>{
  const scope={groupId:'allura-view',workspaceId:randomUUID()},value={scope,kind:'human' as const,principalId:randomUUID(),role:'curator',actions:['memory:read','review:read'],observedAt:new Date().toISOString()};
@@ -22,6 +22,27 @@ test('dashboard presentation binds current context and rejects malformed scope o
   expect(()=>readDashboardSource({...preview,...change},proposer,reference)).toThrow('dashboard_unknown');
  }
  expect(()=>readDashboardSource(preview,value,reference)).toThrow('dashboard_unknown');
+ const reviewer={...proposer,actions:[...proposer.actions,'review:approve']};
+ const proposal={id:randomUUID(),version:1,currentVersion:1,state:'pending',requesterId:randomUUID(),producerId:randomUUID(),
+  summary:'Proposed policy',evidenceIds:[eventId],correction:null};
+ const linked=[{id:eventId,actorId:randomUUID()}];
+ expect(proposalSources(proposal,proposal.id)).toEqual([eventId]);
+ expect(()=>proposalSources(proposal,randomUUID())).toThrow('dashboard_unknown');
+ expect(decisionBarrier(reviewer,proposal,linked,'approve')).toBeNull();
+ expect(decisionBarrier(proposer,proposal,linked,'approve')).toContain('entitlement');
+ expect(decisionBarrier(reviewer,proposal,[{id:eventId,actorId:reviewer.principalId}],'approve')).toContain('contributed evidence');
+ expect(decisionBarrier(reviewer,{...proposal,producerId:reviewer.principalId},linked,'reject')).toContain('different eligible reviewer');
+ expect(decisionBarrier(reviewer,{...proposal,currentVersion:2},linked,'approve')).toContain('no longer');
+ const base={baseMemoryId:randomUUID(),currentHeadId:randomUUID(),headLifecycle:'current',restoration:null};
+ expect(decisionBarrier(reviewer,{...proposal,correction:base},linked,'approve')).toContain('base changed');
+ const decision={proposalId:proposal.id,reviewedProposalVersion:1,decision:'approve',rationale:'Verified',evidenceIds:[eventId]};
+ const outcome={version:'decision-v1',proposal_id:proposal.id,group_id:scope.groupId,workspace_id:scope.workspaceId,
+  reviewer_id:reviewer.principalId,reviewed_proposal_version:1,receipt_id:randomUUID(),accepted_at:value.observedAt,
+  evidence_ids:[eventId],outcome:'approved',decision:'approve',rationale:'Verified',semantic_version_id:randomUUID(),knowledge_id:randomUUID()};
+ expect(reviewOutcome('/api/review/decision',decision,outcome,reviewer)).toContain('Approved for this workspace');
+ for(const change of [{proposal_id:randomUUID()},{reviewed_proposal_version:2},{evidence_ids:[randomUUID()]},{workspace_id:randomUUID()},{reviewer_id:randomUUID()},{outcome:'rejected'}]){
+  expect(()=>reviewOutcome('/api/review/decision',decision,{...outcome,...change},reviewer)).toThrow('dashboard_unknown');
+ }
  expect(dashboardRows('curator',{items:[{id:'review'}],hasMore:true,nextCursor:'continuation'})).toEqual([{id:'review'}]);
  for(const nextCursor of ['',false,{},'x'.repeat(2001)]){expect(()=>dashboardRows('curator',{items:[],hasMore:true,nextCursor})).toThrow('dashboard_unknown');}
  expect(()=>dashboardRows('curator',{items:[],hasMore:false,nextCursor:'stale'})).toThrow('dashboard_unknown');

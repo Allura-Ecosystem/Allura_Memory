@@ -94,6 +94,8 @@ The device has a separate identity. Its human owner may lack access to the raw e
 
 In **Choose evidence**, paste only `allura-evidence-v1 <group_id> <workspace_id> <event_id>` with those three values replaced from the verified receipt. Use single spaces, lowercase UUIDs and no brackets. Select **Check evidence**, verify the event, source and audience, then choose **Use this event**. Check any shortened excerpt against the full authorized source. If the source cannot be verified, stop. For manual entry use the **event UUID**. A receipt UUID cannot substitute for the event UUID.
 
+Before either submission, verify the full source and metadata with the authorized capture operator. The preview omits metadata. Everyone with `review:read` in this workspace, including ordinary curators, can inspect linked captures, metadata and source authors immediately upon submission. Confirm that audience in the dialog. Stop if any of the evidence is unsuitable or cannot be verified.
+
 * **New knowledge.** Open **Review changes** and use **Draft a proposal**. This form has no base record.
 * **Correction to an existing policy.** Open **Company Knowledge**, select the current record and use **Propose a correction**. Enter the corrected text, evidence and reason. Verify the selected base ID and version under **Review correction** before submission. Stop if the record has changed.
 

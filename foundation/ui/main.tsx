@@ -13,7 +13,7 @@ import {ProjectionPanel} from './projection-panel.tsx';
 import {AppsPanel} from './apps-panel.tsx';
 import {DashboardTransport,DashboardError,parseDashboardPair} from '../src/dashboard-transport.ts';
 import {DASHBOARD_ROUTES,parseDashboardLocation} from '../src/dashboard-contract.ts';
-import {readDashboardContext,readDashboardSource,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,type DashboardSession} from '../src/dashboard-view.ts';
+import {readDashboardContext,readDashboardSource,decisionBarrier,proposalSources,reviewOutcome,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,type DashboardSession} from '../src/dashboard-view.ts';
 import '@fontsource/ibm-plex-sans/latin-400.css';
 import '@fontsource/ibm-plex-sans/latin-600.css';
 import '@fontsource/ibm-plex-mono/latin-400.css';
@@ -30,7 +30,7 @@ function App(){
  const [location,setLocation]=useState(()=>({path:window.location.pathname,search:window.location.search})),[group,setGroup]=useState(''),[workspace,setWorkspace]=useState('');
  const [session,setSession]=useState<Session|null>(null),[model,setModel]=useState<Row|Row[]|null>(null),[detail,setDetail]=useState<Row|null>(null),[evidence,setEvidence]=useState<Row[]>([]),[notice,setNotice]=useState('Choose an authorized workspace.'),[busy,setBusy]=useState(false),[receipt,setReceipt]=useState<Row|null>(null);
  const [query,setQuery]=useState(''),[history,setHistory]=useState(false),[decision,setDecision]=useState('approve'),[rationale,setRationale]=useState(''),[retry,setRetry]=useState<{path:string;payload:Row}|null>(null);
- const [records,setRecords]=useState<Row[]>([]);
+ const [records,setRecords]=useState<Row[]>([]),[receiptNote,setReceiptNote]=useState<string|null>(null);
  const [verified,setVerified]=useState(false),tenantInput=useRef<HTMLInputElement>(null);
  // Draft fields can temporarily pair one tenant with another workspace.
  // Only an explicit Open workspace submission can supply an access scope.
@@ -40,7 +40,7 @@ function App(){
  const client=useRef<DashboardTransport|null>(null),generation=useRef(0),menu=useRef<HTMLDetailsElement>(null);let page='overview',focus:string|undefined,appId:string|undefined,invalid=false;
  try{const parsed=parseDashboardLocation(location.path,location.search);page=parsed.page;focus=parsed.focus;appId=parsed.app;}catch{invalid=true;}
  const currentRoute=DASHBOARD_ROUTES.find(r=>r.page===page)!;
- const clear=()=>{generation.current++;setVerified(false);setModel(null);setRecords([]);setDetail(null);setEvidence([]);setReceipt(null);setRetry(null);setRationale('');setBusy(false);setNotice('Loading…');};
+ const clear=()=>{generation.current++;setVerified(false);setModel(null);setRecords([]);setDetail(null);setEvidence([]);setReceipt(null);setReceiptNote(null);setRetry(null);setRationale('');setBusy(false);setNotice('Loading…');};
  // Navigation may retain a search. A different workspace or sign-in must start clean.
  function removeFocus(){
   const url=new URL(window.location.href);
@@ -204,15 +204,44 @@ function App(){
  useEffect(()=>{if(session&&active&&skipHomeLoad.current===active){skipHomeLoad.current=null;}else if(session&&!invalid){void load().then(current=>{if(current&&focus&&['memories','curator'].includes(page)){void inspect({id:focus});}});}if(menu.current){menu.current.open=false;}},[location,session?.principalId,session?.scope.groupId,session?.scope.workspaceId,history]);
  const navigate=(path:string)=>{clear();window.history.pushState({opening:opening.current},'',path);setLocation({path:window.location.pathname,search:window.location.search});document.getElementById('content')?.focus();};
  async function inspect(row:Row){
-  setDetail(null);setEvidence([]);setReceipt(null);setRetry(null);setRationale('');const id=++generation.current;setBusy(true);
+  setDetail(null);setEvidence([]);setReceipt(null);setReceiptNote(null);setRetry(null);setRationale('');const id=++generation.current;setBusy(true);
   try{const value=object(await invoke(page==='curator'?'/api/review/proposal':'/api/memory/get',page==='curator'?{proposalId:row.id}:{id:row.id,history}));if(id!==generation.current){return;}const linked:Row[]=[];
-   if(page==='curator'){if(!Array.isArray(value.evidenceIds)||value.evidenceIds.length>32){throw new DashboardError('unknown');}for(const eventId of value.evidenceIds){linked.push(object(await invoke('/api/review/evidence',{proposalId:value.id,version:value.version,eventId})));if(id!==generation.current){return;}}}
+   if(value.id!==row.id){throw new DashboardError('unknown');}
+   if(page==='curator'){
+    for(const eventId of proposalSources(value,row.id)){
+     const item=object(await invoke('/api/review/evidence',{proposalId:value.id,version:value.version,eventId}));
+     if(id!==generation.current){return;}
+     if(item.id!==eventId||typeof item.actorId!=='string'){throw new DashboardError('unknown');}
+     linked.push(item);
+    }
+    await authorize();
+   }
    if(id!==generation.current){return;}setDetail(value);setEvidence(linked);setNotice('Exact service version loaded for inspection.');
   }catch(error){if(id===generation.current){failure(error);}}finally{if(id===generation.current){setBusy(false);}}
  }
- async function mutate(path:string,payload:Row){const id=generation.current;setBusy(true);setReceipt(null);try{const result=object(await invoke(path,payload));if(id!==generation.current){return;}setReceipt(result);setRetry(null);setNotice('Server receipt received. Inspect its outcome below.');}catch(error){if(id===generation.current){if(typeof payload.operationKey==='string'&&['/api/review/decision','/api/review/correction','/api/review/restoration','/api/memory/delete','/api/devices/command'].includes(path)&&error instanceof DashboardError&&error.code==='unknown'){setRetry({path,payload:structuredClone(payload)});}failure(error);}}finally{if(id===generation.current){setBusy(false);}}}
+ async function mutate(path:string,payload:Row){
+  const id=generation.current;setBusy(true);setReceipt(null);setReceiptNote(null);
+  try{
+   const result=object(await invoke(path,payload));
+   if(id!==generation.current){return;}
+   const note=path.startsWith('/api/review/')?reviewOutcome(path,payload,result,(await authorize()).current):null;
+   if(id!==generation.current){return;}
+   setReceipt(result);setReceiptNote(note);setRetry(null);
+   setNotice(note?'Review response received. Check the recorded outcome below.':'Server receipt received. Inspect its outcome below.');
+  }catch(error){
+   if(id===generation.current){
+    if(typeof payload.operationKey==='string'&&['/api/review/decision','/api/review/correction','/api/review/restoration','/api/memory/delete','/api/devices/command'].includes(path)&&error instanceof DashboardError&&error.code==='unknown'){
+     setRetry({path,payload:structuredClone(payload)});
+    }
+    failure(error);
+   }
+  }finally{if(id===generation.current){setBusy(false);}}
+ }
  const nav=<nav aria-label="Workspace navigation">{DASHBOARD_ROUTES.map(route=><a key={route.page} href={route.path} aria-current={page===route.page?'page':undefined} onClick={e=>{e.preventDefault();navigate(route.path);}}>{route.label}</a>)}</nav>;
 
+ const reviewing=session&&page==='curator'&&detail;
+ const barrier=session&&reviewing?decisionBarrier(session,reviewing,evidence,decision):null;
+ const base=reviewing&&reviewing.correction&&typeof reviewing.correction==='object'?reviewing.correction as Row:null;
  const can=(action:string)=>session?.actions.includes(action)===true;
  return <div className="shell"><a className="skip" href="#content">Skip to content</a><aside className="sidebar"><a href="/dashboard" aria-label="Allura Home" onClick={e=>{e.preventDefault();navigate('/dashboard');}}><img src="/assets/allura-lettermark.png" alt="Allura AL icon" width="64" height="64"/></a><p>A space for shared knowledge</p>{nav}<p className="muted">Evidence first.<br/>Independent human decisions.</p></aside><div className="column"><header><strong>Allura Memory</strong><details className="mobile-menu" ref={menu}><summary>Menu</summary>{nav}</details><span>{session?`Current role: ${session.role}`:'No workspace access verified'}</span></header><main id="content" tabIndex={-1}><h1>{currentRoute.label}</h1><p className="muted">Tenant and workspace → source → evidence → allowed action → receipt.</p>
   <p id="scope-help">Enter both fields or paste the tenant namespace and workspace UUID together in either field, separated by a space. Review both before choosing Open workspace.</p>
@@ -235,7 +264,37 @@ function App(){
      }}>Next page</button>:'This server did not provide the next page. Ask the operator for help.'}</p>}
      {model&&!Array.isArray(model)&&model.paths!==undefined&&<details><summary>Search execution evidence</summary><Json value={{outcome:model.outcome,degraded:model.degraded,paths:model.paths,storesUsed:model.storesUsed,candidateTruncated:model.candidateTruncated}}/></details>}
     </section>
-     <aside className="inspector" aria-label="Record inspector">{detail?<><h2>{page==='curator'?'Proposal details':'Memory details'}</h2><p>{text(detail.summary??detail.content)}</p><dl><dt>Exact version</dt><dd>{text(detail.version)}</dd><dt>Record</dt><dd><code>{text(detail.id)}</code></dd><dt>State</dt><dd>{text(detail.state??detail.lifecycle)}</dd></dl>{page==='curator'&&<><h3>Linked evidence</h3>{evidence.map(item=><section key={text(item.id)}><p>{text(object(item.payload).content)}</p><details><summary>Source technical details</summary><Json value={item}/></details></section>)}<label>Decision<select aria-label="Decision" value={decision} onChange={e=>setDecision(e.target.value)}><option value="approve">Approve exact version</option><option value="request_evidence">Request evidence</option><option value="reject">Reject</option></select></label><label>Decision reason<textarea value={rationale} onChange={e=>setRationale(e.target.value)} maxLength={4000}/></label><Confirm title="Confirm independent human decision" disabled={busy||!can('review:approve')||session.principalId===detail.requesterId||session.principalId===detail.producerId||!rationale.trim()||!evidence.length} confirm={()=>mutate('/api/review/decision',{proposalId:detail.id,reviewedProposalVersion:detail.version,evidenceIds:detail.evidenceIds,decision,rationale,operationKey:crypto.randomUUID()})}><p>{decision} · exact version {text(detail.version)}</p><p>{rationale}</p><p>The server rechecks independence, entitlement and the reviewed version. A stale decision writes nothing.</p></Confirm>{!can('review:approve')&&<p>Independent human approval entitlement is required.</p>}</>}<details><summary>Technical details</summary><Json value={detail}/></details></>:<p>Select a record to inspect its source and exact version.</p>}</aside></div>}
+     <aside className="inspector" aria-label="Record inspector">{detail?<><h2>{page==='curator'?'Proposal details':'Memory details'}</h2>
+      <p>{text(detail.summary??detail.content)}</p>
+      <dl><dt>Exact version</dt><dd>{text(detail.version)}</dd><dt>Record</dt><dd><code>{text(detail.id)}</code></dd><dt>State</dt><dd>{text(detail.state??detail.lifecycle)}</dd></dl>
+      {page==='curator'?<>
+       {base&&<section aria-label="Change under review">
+        <h3>Base version {text(base.expectedBaseVersion)}</h3>
+        <p>{text(base.baseContent)}</p><p>Reason for change</p><p>{text(base.rationale)}</p>
+        <p>Base record <code>{text(base.baseMemoryId)}</code></p>
+        <p>Head at inspection <code>{text(base.currentHeadId)}</code> · {text(base.headLifecycle)}</p>
+       </section>}
+       <h3>Linked evidence</h3>
+       {evidence.map(item=><section key={text(item.id)}><p>{text(object(item.payload).content)}</p>
+        <p>Source event <code>{text(item.id)}</code> · {text(item.createdAt)}</p>
+        <details><summary>Source technical details</summary><Json value={item}/></details></section>)}
+       <h3>Next action</h3>
+       <p>{barrier??'Review each source and the exact version. If you controlled a contributing device, ask a different eligible reviewer to decide.'}</p>
+       <p>Everyone with review:read in this workspace, including ordinary curators, can already see linked captures and metadata. Approval makes the proposed knowledge available to authorized workspace readers.</p>
+       <label>Decision<select aria-label="Decision" value={decision} onChange={e=>setDecision(e.target.value)}><option value="approve">Approve exact version</option><option value="request_evidence">Request evidence</option><option value="reject">Reject</option></select></label>
+       <label>Decision reason<textarea value={rationale} onChange={e=>setRationale(e.target.value)} maxLength={4000}/></label>
+       <Confirm title="Confirm independent human decision" disabled={busy||!!barrier||!!retry||receipt?.version==='decision-v1'||!rationale.trim()||!evidence.length}
+        confirm={()=>mutate('/api/review/decision',{proposalId:detail.id,reviewedProposalVersion:detail.version,evidenceIds:detail.evidenceIds,decision,rationale,operationKey:crypto.randomUUID()})}>
+        <p>{decision} · proposal version {text(detail.version)}</p>
+        {base&&<><p>Approved base version {text(base.expectedBaseVersion)} · <code>{text(base.baseMemoryId)}</code></p>
+         <p>Proposed change</p><p>{text(detail.summary)}</p><p>Reason for change</p><p>{text(base.rationale)}</p></>}
+        <p>Decision reason</p><p>{rationale}</p>
+        <p>Workspace <code>{session.scope.groupId} / {session.scope.workspaceId}</code></p>
+        <p>Proposal <code>{text(detail.id)}</code> · {evidence.length} linked sources</p>
+        <p>The server rechecks independence, entitlement and the reviewed version. A stale decision writes nothing.</p>
+       </Confirm>
+      </>:<p>Recorded {text(detail.createdAt)}. Verify current knowledge after any new review decision.</p>}
+      <details><summary>Technical details</summary><Json value={detail}/></details></>:<p>Select a record to inspect its source and exact version.</p>}</aside></div>}
     {page==='governance'&&<section><h2>Evidence and access have different jobs</h2><p>Organization administration does not grant content access. Workspace grants are explicit. Semantic approval requires a separately entitled independent human.</p><p>Events and receipts are append-only. Corrections create immutable versions. No compliance certification is claimed.</p><h3>Current allowed actions</h3><ul>{session.actions.map(a=><li key={a}><code>{a}</code></li>)}</ul></section>}
     {page==='settings'&&<section><h2>Current workspace access</h2><p>No role switch or browser control can grant access. Access changes require the governed consent and independent-administrator workflow.</p><Json value={session}/><p>Work Board, runs and resource telemetry are unavailable; their deferred backends are not adopted.</p></section>}
     {verified&&page==='graph'&&<MemoryMap key={`${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}`} invoke={invoke} canEvidence={can('evidence:read')} focus={focus}/>}
@@ -247,7 +306,7 @@ function App(){
     {page==='embeddings'&&<section><h2>Observed search readiness</h2>{model?<Json value={model}/>:<p>Health unknown until a successful authorized probe.</p>}<Confirm title="Run one bounded indexing job" label="Review indexing action" disabled={busy||!can('proposal:write')} confirm={()=>mutate('/api/index/drain',{})}><p>Run at most one queued job. An empty result is not proof that all content is searchable.</p></Confirm></section>}
     {page==='devices'&&<section><h2>Your scoped devices</h2><p>Enrollment and rotation use the Linux secure-store SDK. This browser never receives a device secret. Last seen and connection state are not observed by this service.</p>{records.length?records.map(row=><article key={text(row.deviceId)}><Json value={row}/><Confirm title="Revoke this device" label="Review revocation" disabled={busy||row.revoked===true} confirm={()=>mutate('/api/devices/command',{kind:'revoke',deviceId:row.deviceId,operationKey:crypto.randomUUID()})}><p>Revoke <code>{text(row.deviceId)}</code>. Existing device credentials will be denied.</p></Confirm></article>):model&&!Array.isArray(model)&&Array.isArray(model.devices)&&model.truncated===false&&!model.degraded&&(!model.outcome||model.outcome==='succeeded')&&<p>No devices returned for this owner.</p>}</section>}
     {page==='devices'&&can('workspace:grants:manage')&&<DeviceApproval key={`${session.scope.workspaceId}-${generation.current}`} invoke={invoke} mutate={mutate} disabled={busy} scopeLabel={`${session.scope.groupId} / ${session.scope.workspaceId}`}/>}
-    {retry&&<button disabled={busy} onClick={()=>void mutate(retry.path,retry.payload)}>{retry.path==='/api/review/decision'?'Retry exact decision':'Retry exact operation'}</button>}{receipt&&<section aria-label="Decision outcome"><h2>Server receipt</h2><Json value={receipt}/></section>}
+    {retry&&<button disabled={busy} onClick={()=>void mutate(retry.path,retry.payload)}>{retry.path==='/api/review/decision'?'Retry exact decision':'Retry exact operation'}</button>}{receipt&&<section aria-label="Decision outcome"><h2>Server receipt</h2>{receiptNote&&<p>{receiptNote}</p>}<Json value={receipt}/></section>}
    </>}
   </Boundary>}
  </main><footer>Allura · Governed memory · No synthetic records in this interface. Deployed and actual-human acceptance remain separate.</footer></div></div>;
