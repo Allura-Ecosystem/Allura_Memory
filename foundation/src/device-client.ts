@@ -1,5 +1,5 @@
 import {randomBytes,randomUUID} from 'node:crypto';
-import {LinuxDeviceSecretStore,type DeviceStoreScope} from './device-secret-store.js';
+import {LinuxDeviceSecretStore,SecretStoreError,type DeviceStoreScope} from './device-secret-store.js';
 import {deviceChallenge,parseDeviceCommand,type DeviceAction,type DeviceCommand} from './device-contract.js';
 import {AlluraClient,ConsumerError} from './consumer-client.js';
 export type DeviceOptions=DeviceStoreScope&Readonly<{humanOrigin?:string;allowLoopback?:boolean}>;
@@ -28,8 +28,8 @@ export class PersistentDevice{
   this.#options=Object.freeze({...options});this.#store=new LinuxDeviceSecretStore(options,environment,options.allowLoopback);
   try{const endpoint=new URL(options.endpoint),origin=new URL(options.humanOrigin??endpoint.origin);if(origin.origin!==options.humanOrigin&&options.humanOrigin!==undefined||origin.protocol!=='https:'||origin.username||origin.password||origin.search||origin.hash||origin.origin!==endpoint.origin&&!(options.allowLoopback===true&&endpoint.protocol==='http:')){throw new Error();}this.#origin=origin.origin;this.#url=new URL('/api/devices/command',endpoint);this.#url.searchParams.set('group_id',options.groupId);this.#url.searchParams.set('workspace_id',options.workspaceId);}catch{throw new ConsumerError('invalid');}
  }
- async #load():Promise<State|null>{
-  const text=await this.#store.read();if(text===null){return null;}
+ async #load(mutation=false):Promise<State|null>{
+  const text=mutation?await this.#store.readForMutation():await this.#store.read();if(text===null){return null;}
   try{const value=JSON.parse(text) as State;if(!value||value.v!==1){throw new Error();}
    if(value.phase==='active'){if(!id(value.deviceId)||!version(value.generation)||!secret(value.token)||typeof value.expiresAt!=='string'||!Number.isFinite(Date.parse(value.expiresAt))){throw new Error();}}
    else if(value.phase==='pending'){const command=parseDeviceCommand(value.command);if(!['begin','complete','rotate','revoke'].includes(command.kind)){throw new Error();}if(command.kind==='begin'&&(!secret(value.verifier)||!secret(value.token)||value.verifier===value.token||deviceChallenge(value.verifier)!==command.challenge)){throw new Error();}}
@@ -45,8 +45,19 @@ export class PersistentDevice{
    return await readReply(response);
   }catch(error){throw error instanceof ConsumerError?error:new ConsumerError('unknown');}finally{clearTimeout(timer);}
  }
- async #resume(human:string,pin?:DevicePin|null):Promise<Record<string,unknown>>{
-  const state=await this.#load();if(!state||state.phase!=='pending'){throw new ConsumerError('conflict');}const command=state.command;
+ async #mutate<T>(work:(dispatch:()=>void)=>Promise<T>):Promise<T>{
+  let dispatched=false;
+  try{return await this.#store.exclusive(()=>work(()=>{dispatched=true;}));}
+  catch(error){
+   // Never classify a failed post-response keyring write as a safe retry.
+   if(error instanceof SecretStoreError&&(dispatched||error.code==='unavailable')){
+    throw new ConsumerError(dispatched?'unknown':'unavailable');
+   }
+   throw error;
+  }
+ }
+ async #resume(human:string,dispatch:()=>void,pin?:DevicePin|null):Promise<Record<string,unknown>>{
+  const state=await this.#load(true);if(!state||state.phase!=='pending'){throw new ConsumerError('conflict');}const command=state.command;
   // Older pending revokes lack a generation. Preserve the original
   // operation and require reconciliation with the originating client.
   if(command.kind==='revoke'&&!version(state.generation)){throw new ConsumerError('conflict');}
@@ -56,6 +67,7 @@ export class PersistentDevice{
     if(!pin||pin.deviceId!==command.deviceId||pin.generation!==generation){throw new ConsumerError('unauthenticated');}
    }else if(pin!==null){throw new ConsumerError('conflict');}
   }
+  dispatch();
   const result=await this.#post(command,human);
   if(command.kind==='begin'){
    if(result.outcome!=='pending'||!id(result.enrollmentId)||result.revision!==1){throw new ConsumerError('unknown');}
@@ -68,23 +80,23 @@ export class PersistentDevice{
   if(command.kind==='revoke'&&result.outcome==='revoked'&&result.deviceId===command.deviceId){await this.#store.clear();return {outcome:'revoked',deviceId:command.deviceId};}throw new ConsumerError('unknown');
  }
  async begin(label:string,actions:readonly DeviceAction[],human:string):Promise<Record<string,unknown>>{
-  return this.#store.exclusive(async()=>{if(await this.#load()){throw new ConsumerError('conflict');}const verifier=randomBytes(32).toString('base64url'),token=randomBytes(32).toString('base64url');let command:DeviceCommand;try{command=parseDeviceCommand({kind:'begin',label,actions,challenge:deviceChallenge(verifier),operationKey:randomUUID()});}catch{throw new ConsumerError('invalid');}await this.#save({v:1,phase:'pending',command,verifier,token});return this.#resume(human);});
+  return this.#mutate(async dispatch=>{if(await this.#load(true)){throw new ConsumerError('conflict');}const verifier=randomBytes(32).toString('base64url'),token=randomBytes(32).toString('base64url');let command:DeviceCommand;try{command=parseDeviceCommand({kind:'begin',label,actions,challenge:deviceChallenge(verifier),operationKey:randomUUID()});}catch{throw new ConsumerError('invalid');}await this.#save({v:1,phase:'pending',command,verifier,token});return this.#resume(human,dispatch);});
  }
- async resume(human:string,pin?:DevicePin|null):Promise<Record<string,unknown>>{return this.#store.exclusive(()=>this.#resume(human,pin));}
+ async resume(human:string,pin?:DevicePin|null):Promise<Record<string,unknown>>{return this.#mutate(dispatch=>this.#resume(human,dispatch,pin));}
  async rotate(human:string,pin?:DevicePin):Promise<Record<string,unknown>>{
-  return this.#store.exclusive(async()=>{
-   const state=await this.#load();if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}
+  return this.#mutate(async dispatch=>{
+   const state=await this.#load(true);if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}
    if(pin!==undefined&&(pin.deviceId!==state.deviceId||pin.generation!==state.generation)){throw new ConsumerError('unauthenticated');}
    await this.#save({v:1,phase:'pending',command:{kind:'rotate',deviceId:state.deviceId,expectedGeneration:state.generation,token:randomBytes(32).toString('base64url'),operationKey:randomUUID()}});
-   return this.#resume(human,pin);
+   return this.#resume(human,dispatch,pin);
   });
  }
  async revoke(human:string,pin?:DevicePin):Promise<Record<string,unknown>>{
-  return this.#store.exclusive(async()=>{
-   const state=await this.#load();if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}
+  return this.#mutate(async dispatch=>{
+   const state=await this.#load(true);if(!state||state.phase!=='active'){throw new ConsumerError('conflict');}
    if(pin!==undefined&&(pin.deviceId!==state.deviceId||pin.generation!==state.generation)){throw new ConsumerError('unauthenticated');}
    await this.#save({v:1,phase:'pending',generation:state.generation,command:{kind:'revoke',deviceId:state.deviceId,operationKey:randomUUID()}});
-   return this.#resume(human,pin);
+   return this.#resume(human,dispatch,pin);
   });
  }
  async #active(pin?:DevicePin):Promise<Active>{

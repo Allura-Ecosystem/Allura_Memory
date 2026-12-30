@@ -4,6 +4,7 @@ import {fileURLToPath} from 'node:url';
 import {ConsumerError,type Outcome} from './consumer-client.js';
 import {parseHumanIdentity,verifyHumanProof} from './human-proof.js';
 import {PersistentDevice,type DeviceOptions,type DevicePin} from './device-client.js';
+import {SecretStoreError} from './device-secret-store.js';
 import {DEVICE_ACTIONS,DEVICE_LIMITS,type DeviceAction} from './device-contract.js';
 
 export type DeviceOperation =
@@ -46,7 +47,9 @@ export async function runDeviceCommand(options:ApprovedDeviceProfile,request:Dev
   env.ALLURA_ALLOW_LOOPBACK='1';env.ALLURA_FIXTURE_HUMAN_ORIGIN=humanOrigin;
  }else if(humanOrigin!==undefined){throw new ConsumerError('invalid');}
  // Validate canonical origin, scope and local store prerequisites before login.
- try{new PersistentDevice(scope,env);}catch{throw new ConsumerError('invalid');}
+ try{new PersistentDevice(scope,env);}catch(error){
+  throw new ConsumerError(error instanceof SecretStoreError&&error.code==='unavailable'?'unavailable':'invalid');
+ }
  const {expected,verifier}=approvedIdentity(options);
  const {operation}=request;
  let body='{}';

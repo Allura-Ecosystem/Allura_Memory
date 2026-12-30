@@ -33,11 +33,14 @@ test('persistent device reconciles lost responses using actual secure store HTTP
   }
   return local.embed(text,signal);
  }});
- let deviceCommands=0;
+ let deviceCommands=0,afterDeviceCommand:((response:Response)=>Promise<void>)|undefined;
  let drop=false,pause:{ready:()=>void;wait:Promise<void>}|undefined;
  const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:async request=>{
   if(request.url.includes('/api/devices/command')){deviceCommands++;}
   const result=await gateway(request);
+  if(afterDeviceCommand&&request.url.includes('/api/devices/command')&&result.status===200){
+   const inspect=afterDeviceCommand;afterDeviceCommand=undefined;await inspect(result);
+  }
   if(request.url.includes('/api/agent/index/supervised-drain')){
    if(contended&&result.status===200){
     const value=await result.clone().json() as Record<string,unknown>;
@@ -172,8 +175,8 @@ test('persistent device reconciles lost responses using actual secure store HTTP
     console.log(JSON.stringify({calls,result}));
    }catch(error){console.log(JSON.stringify({calls,result:{outcome:error.outcome??'unknown'}}));process.exitCode=1;}
   `);
-  const dispatch=async(request:DeviceOperation,scope=pairedOptions,assertion=f.jwt('curator'))=>{
-   const child=Bun.spawn([node,'broker.mjs'],{cwd:directory,env:platform.env,stdin:Buffer.from(JSON.stringify({options:scope,request,assertion})),stdout:'pipe',stderr:'pipe',timeout:15000});
+  const dispatch=async(request:DeviceOperation,scope=pairedOptions,assertion=f.jwt('curator'),runtime=platform.env)=>{
+   const child=Bun.spawn([node,'broker.mjs'],{cwd:directory,env:runtime,stdin:Buffer.from(JSON.stringify({options:scope,request,assertion})),stdout:'pipe',stderr:'pipe',timeout:15000});
    const [stdout,stderr,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
    const raw=await new LinuxDeviceSecretStore(pairedOptions,platform.env,true).read();
    if(raw){
@@ -292,5 +295,33 @@ test('persistent device reconciles lost responses using actual secure store HTTP
    await expect(connected.list()).rejects.toThrow();await expect(device.connect()).rejects.toThrow();
   }finally{await connected.close();await f.owner`UPDATE allura.memberships SET active=true WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.curator}::uuid`;await f.owner`UPDATE allura.workspaces SET locked=false WHERE group_id=${f.scope.groupId} AND id=${f.scope.workspaceId}::uuid`;if(kind==='expiry'){await f.owner`UPDATE allura.machine_credentials SET expires_at=clock_timestamp()+interval '1 hour' WHERE principal_id=${issued.deviceId}::uuid`;}}}
   const replacement=await device.connect();try{await replacement.list();drop=true;await expect(device.revoke(f.jwt('curator'))).rejects.toThrow('unknown');expect((await device.resume(f.jwt('curator'))).outcome).toBe('revoked');await expect(replacement.list()).rejects.toThrow();}finally{await replacement.close();}await expect(device.connect()).rejects.toThrow('unauthenticated');
+  // Lock a separate synthetic keyring only after the real API accepts the
+  // request. A lost local acknowledgement cannot justify a new operation.
+  const interrupted=await platformFixture();
+  try{
+   const profile={...pairedOptions,profileId:randomUUID()};
+   const secure=new LinuxDeviceSecretStore(profile,interrupted.env,true);
+   const initialCommands=deviceCommands;
+   let beforeLock:string|null=null,originalId:string|undefined;
+   afterDeviceCommand=async response=>{
+    const accepted=await response.clone().json() as {enrollmentId:string};
+    originalId=accepted.enrollmentId;
+    beforeLock=await secure.readForMutation();
+    if(!beforeLock){throw new Error('pending record missing');}
+    const record=JSON.parse(beforeLock);credentials.add(record.token);credentials.add(record.verifier);
+    interrupted.lock();
+   };
+   const issue=(request:DeviceOperation)=>dispatch(request,profile,f.jwt('curator'),interrupted.env);
+   expect(await issue(begin)).toEqual({exit:1,calls:1,result:{outcome:'unknown'}});
+   expect(typeof originalId==='string').toBe(true);expect(deviceCommands).toBe(initialCommands+1);
+   expect(await issue({operation:'device-resume'})).toEqual({exit:1,calls:1,result:{outcome:'unavailable'}});
+   expect(deviceCommands).toBe(initialCommands+1);
+   await interrupted.relogin();
+   expect(beforeLock!==null&&await secure.readForMutation()===beforeLock).toBe(true);
+   const resumed=await issue({operation:'device-resume'});
+   expect(resumed.exit).toBe(0);expect(resumed.calls).toBe(1);
+   expect(resumed.result.outcome).toBe('pending');expect(resumed.result.enrollmentId===originalId).toBe(true);
+   expect(deviceCommands).toBe(initialCommands+2);
+  }finally{afterDeviceCommand=undefined;await interrupted.close();}
  }finally{await server.stop(true);await platform.close();await f.close();}
 },120000);

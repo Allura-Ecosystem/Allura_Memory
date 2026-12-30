@@ -19,7 +19,10 @@ test('real isolated Linux Secret Service persists scoped secrets without plainte
   await expect(store.write('x'.repeat(8193))).rejects.toThrow('secure_store_invalid');
   expect(()=>new LinuxDeviceSecretStore({...scope,endpoint:'http://evil.invalid/mcp'},env)).toThrow('secure_store_invalid');
   await expect(new LinuxDeviceSecretStore(scope,{...env,DBUS_SESSION_BUS_ADDRESS:`unix:path=${join(root,'missing')}`}).read()).rejects.toThrow('secure_store_unavailable');
-  await store.write(value);platform.lock();let denied=false;try{denied=await store.read()===null;}catch(error){denied=error instanceof Error&&error.message==='secure_store_unavailable';}expect(denied).toBe(true);
+  expect(await store.readForMutation()===null).toBe(true);
+  await store.write(value);expect(await store.readForMutation()===value).toBe(true);platform.lock();let denied=false;try{denied=await store.read()===null;}catch(error){denied=error instanceof Error&&error.message==='secure_store_unavailable';}expect(denied).toBe(true);
+  await expect(store.readForMutation()).rejects.toThrow('secure_store_unavailable');
+  await platform.relogin();expect(await store.readForMutation()===value).toBe(true);
  }finally{await platform.close();}
 },30000);
 test('real store serializes same profile mutations and releases its lock on process death',async()=>{
