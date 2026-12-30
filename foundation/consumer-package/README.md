@@ -59,6 +59,8 @@ Stop the previous consumers and check the original secure profile for pending en
 
 ## Pair from a trusted Linux login host
 
+Start from your organization's approved login host for the intended private workspace. Ask the identity administrator for its exact entry point and your account-specific profile. Stop if the trusted host is missing. The SDK supplies calls for a host application. It provides no stand-alone human sign-in page. Keep your Linux session unlocked and verify your account, workspace name and scope against the private card from the operator.
+
 The private export `@allura/memory-consumer/device-broker` runs on Node 24.19.0. It requires the Linux session and Secret Service above, a mounted `/proc`, a verified HTTPS endpoint and an operator-controlled login adapter for the configured issuer and audience. Only the host obtains the fresh signed assertion after sign-in. This package neither signs users in nor issues assertions. Never copy browser cookies or sign-in proofs into a shell, environment, config, file, chat or dashboard form.
 
 Configure an account-specific profile with the approved `endpoint`, `groupId`, `workspaceId`, `profileId` and `human`. The broker alone accepts the extra `human` object. Use the exact Core `issuer`, `audience` and `keys` (an array of `{kid,pem}` public verification keys), plus the expected `subject` from the approved identity binding. Protect this account mapping. Never take it from the assertion or reassign the same profile to another person. Keep the profile UUID stable and private.
@@ -75,10 +77,12 @@ const pending = await runDeviceCommand(approvedProfile, {
 }, obtainFreshAssertion)
 ```
 
-1. Show the enrollment ID and revision to the designated administrator for independent review. The administrator verifies the exact scope and action subset in Devices & agents. The broker has no approval operation.
-2. After approval, call `runDeviceCommand(approvedProfile, {operation:'device-resume'}, obtainFreshAssertion)`. Record the returned nonsecret device ID, generation and expiry. Do not copy the keyring entry.
+1. After the host's start action returns `pending`, privately hand off your confirmed identity, workspace name and IDs, enrollment ID, revision and requested actions to the designated administrator. The administrator confirms the requester independently. In **Devices & agents**, enter the enrollment UUID and choose **Read enrollment**. Check the expiry, revision, status and requested actions before approving the minimum necessary subset. Enrollment expires after ten minutes. The broker has no approval operation.
+2. After approval, use the same host's resume action. The host calls `runDeviceCommand(approvedProfile, {operation:'device-resume'}, obtainFreshAssertion)`. Record the returned nonsecret device ID, generation and expiry. Do not copy the keyring entry.
 3. Launch `allura-memory` or `allura-memory-mcp` with the six profile settings listed below. Both pin the device and generation and re-read the same keyring slot on each request. They share the original five MCP tools. A legacy token-only client must omit all profile settings. Mixed configuration fails closed.
 4. Stop dependent clients before `device-rotate` or `device-revoke`. Include `pin: {deviceId, generation}` in that operation. After rotation verify the new generation before restarting. Following an unknown mutation, reconcile through `device-resume` with the original pin for rotation or revocation. Enrollment reconciliation omits the pin. A pending request retains its original proof and operation key. Never begin a replacement to retry an uncertain operation.
+
+If the Linux keyring is locked, its owner unlocks Secret Service through their own operating-system session. Preserve the existing profile, generation and pending operation. A locked store does not establish whether an earlier operation reached the server. If an operation is uncertain, stop, inspect the authorized server state and reconcile the same pending operation on the original profile with a fresh login. Never clear a slot or generate a new operation key to get past an error. Re-pair only after the previous enrollment and any device credentials have been accounted for and the new enrollment has explicit approval.
 
 ## Opt-in local index supervisor
 
