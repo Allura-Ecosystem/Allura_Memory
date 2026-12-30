@@ -99,7 +99,11 @@ Before either submission, verify the full source and metadata with the authorize
 * **New knowledge.** Open **Review changes** and use **Draft a proposal**. This form has no base record.
 * **Correction to an existing policy.** Open **Company Knowledge**, select the current record and use **Propose a correction**. Enter the corrected text, evidence and reason. Verify the selected base ID and version under **Review correction** before submission. Stop if the record has changed.
 
-Record the proposal ID, exact version, proposed change, current status and any current base version for a correction. An uncertain initial submission requires checking the queue before any new submission. The independent reviewer checks the exact version and linked evidence before deciding. Verify the decision receipt and the resulting authorized retrieval. Never infer approval from capture or indexing.
+Record the proposal ID, exact version, proposed change, current status and any current base version for a correction. The independent reviewer checks the exact version and linked evidence before deciding. The service compares source actor IDs. A human who controlled a linked device must defer to a different eligible reviewer even when the service enables the decision. Verify the decision receipt and the resulting authorized retrieval. Never infer approval from capture or indexing.
+
+If the initial response is lost, keep the current session open. Select **Check matching submissions** for a read-only comparison with your own original text, kind and exact evidence set. It shows up to two candidates, including cases already approved or rejected. Check the IDs, versions, audience and current state with the authorized operator. A match cannot identify an individual request conclusively. An empty result cannot prove rollback. Do not resubmit an uncertain request.
+
+An uncertain correction or decision can offer an **exact retry**. Check the original request first. A retry can complete that original write. A receipt may describe an earlier state, so verify the current proposal and head separately. Review submissions stay paused during uncertainty. Closing or hiding the page clears the local request. If access changes or the original request is lost, stop and reconcile with an authorized operator before resuming.
 
 ### Lost access and restart checks
 

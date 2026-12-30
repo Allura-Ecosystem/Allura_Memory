@@ -62,6 +62,12 @@ test('browser discards late inspector work and keeps evidence requests and rejec
     if(secondAttempt){
      await page.route('**/api/review/decision?*',route=>route.abort('failed'),{times:1});
      await confirm.click();await expect(retry).toBeVisible();
+     await page.getByRole('button',{name:'Refresh current view',exact:true}).click();
+     await expect(retry).toBeEnabled();
+     await page.getByRole('button',{name:'Review under one identity',exact:true}).click();
+     await page.getByLabel('Decision reason').fill('This would be a second write.');
+     await expect(page.getByRole('button',{name:'Review decision',exact:true})).toBeDisabled();
+     await expect(retry).toBeEnabled();
     }
     await signIn(data.tokens.curator);decisions.length=0;
     await (secondAttempt?retry:confirm).click();
@@ -105,6 +111,13 @@ test('browser discards late inspector work and keeps evidence requests and rejec
    await page.getByRole('button',{name:'Confirm decision',exact:true}).click();
    await expect(page.getByLabel('Workspace status')).toContainText('Outcome unknown');
    await expect(page.getByRole('button',{name:'Review proposal',exact:true})).toBeDisabled();
+   const unresolved=page.getByLabel('Unresolved review'),checkOriginal=unresolved.getByRole('button',{name:'Check matching submissions',exact:true});
+   await expect(unresolved).toContainText('Initial proposals have no replay key');
+   await expect(unresolved.getByRole('button',{name:/retry/i})).toHaveCount(0);
+   await checkOriginal.click();
+   await expect(page.getByLabel('Possible submissions')).toContainText('One possible match');
+   await expect(page.getByLabel('Possible submissions')).toContainText('current version 1 · pending');
+   expect(submitted).toBe(1);
    await page.getByRole('button',{name:'Refresh current view',exact:true}).click();
    const next=queue.getByRole('button',{name:'Next page',exact:true});
    await expect(next).toBeVisible();await expect(items).toHaveCount(20);
@@ -115,6 +128,20 @@ test('browser discards late inspector work and keeps evidence requests and rejec
    expect(new Set([...names,...second]).size).toBe(21);
    expect([...names,...second].filter(name=>name===title)).toEqual([title]);
    await items.first().click();await expect(page.getByRole('heading',{name:'Proposal details'})).toBeVisible();
+   expect(submitted).toBe(1);expect(await action('untouched')).toBe(true);
+   await expect(checkOriginal).toBeEnabled();
+   await expect(page.getByRole('button',{name:'Review proposal',exact:true})).toBeDisabled();
+   await page.getByRole('button',{name:'Open workspace',exact:true}).click();
+   await expect(checkOriginal).toBeEnabled();
+   expect(submitted).toBe(1);
+   await page.route('**/api/dashboard/submission-check?*',async route=>{
+    const headers=await route.request().allHeaders();
+    const result=await route.fetch({headers:{...headers,Origin:data.origin,'Sec-Fetch-Site':'same-origin'}});
+    expect(result.status()).toBe(200);await signIn(data.tokens.curator);await route.fulfill({response:result});
+   },{times:1});
+   await checkOriginal.click();
+   await expect(page.getByLabel('Workspace status')).toContainText('Sign-in changed');
+   await expect(unresolved).toHaveCount(0);await expect(page.getByLabel('Possible submissions')).toHaveCount(0);
    expect(submitted).toBe(1);expect(await action('untouched')).toBe(true);
   });expect(checks).toBeGreaterThanOrEqual(13);
  }finally{await b.close();}
