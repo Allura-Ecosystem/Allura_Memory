@@ -90,7 +90,7 @@ const pending = await runDeviceCommand(approvedProfile, {
 | `unknown` | The server may already have committed. A keyring failure after submission also returns this outcome. Stop and reconcile the original request against authorized server state. Preserve the same profile, generation, operation key and payload. Never start a replacement operation to test the outcome. |
 | `conflict`, `forbidden` or `unauthenticated` | Stop. Confirm the bound account, scope, current generation and approval with the administrator. A legacy pending revoke requires the original SDK as explained above. |
 
-A local failure says nothing about earlier attempts. Never delete a slot to force a retry. Re-pair only after the previous enrollment and any device credentials have been accounted for and the new enrollment has explicit approval.
+A device read can return `unauthenticated` when Secret Service is locked. This alone cannot confirm revocation. The enrolled Linux account holder checks and unlocks their own collection through the OS before verifying the same device and generation. A locked collection before dispatch of enrollment, rotation or revocation returns `unavailable`. A local failure says nothing about earlier attempts. Never delete a slot to force a retry. Re-pair only after the previous enrollment and any device credentials have been accounted for and the new enrollment has explicit approval.
 
 ## Opt-in local index supervisor
 
