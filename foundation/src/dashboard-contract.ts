@@ -1,4 +1,4 @@
-import {type Action} from './authority.ts';
+import {type Action,type Scope} from './authority.ts';
 // A stale browser can't act as a different signed-in person. This assertion
 // only narrows a server-authenticated request. It never supplies an identity.
 export const DASHBOARD_EXPECTED_PRINCIPAL='X-Allura-Expected-Principal';
@@ -8,12 +8,20 @@ const commands=new Set([
  '/api/review/submit','/api/review/correction','/api/review/restoration','/api/review/decision',
 ]);
 const getRoutes=new Set(['/api/access/identity','/api/apps','/api/dashboard/context','/api/health','/api/evidence','/api/projection/configuration']);
-const postReads=new Set(['/api/apps/view','/api/dashboard/proposals','/api/memory/list','/api/memory/get','/api/memory/search','/api/memory/graph','/api/memory/history','/api/review/proposal','/api/review/evidence','/api/operations']);
+const postReads=new Set(['/api/apps/view','/api/dashboard/proposals','/api/dashboard/source','/api/memory/list','/api/memory/get','/api/memory/search','/api/memory/graph','/api/memory/history','/api/review/proposal','/api/review/evidence','/api/operations']);
 export function dashboardRoute(path:string):'command'|'read'|'get'|undefined{
  return commands.has(path)?'command':postReads.has(path)?'read':getRoutes.has(path)?'get':undefined;
 }
 export function validPrincipalId(value:unknown):value is string{
  return typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+}
+// This is an explicit selection, never a credential. It must match the open
+// workspace before the client sends it and before the server reads an event.
+export function evidenceReference(raw:unknown,scope:Scope):string|null{
+ if(typeof raw!=='string'||raw.length>192){return null;}
+ const parts=raw.split(' ');
+ return parts.length===4&&parts[0]==='allura-evidence-v1'&&parts[1]===scope.groupId&&parts[2]===scope.workspaceId&&
+  validPrincipalId(parts[3])?parts[3]:null;
 }
 // Navigation hints only: the server resolves current human authority on every request.
 export const DASHBOARD_ROUTES=Object.freeze([

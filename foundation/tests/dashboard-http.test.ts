@@ -43,8 +43,29 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   const empty=await post('proposals',{});expect(empty.status).toBe(200);expect(await empty.json()).toEqual({items:[],hasMore:false});
   const request={content:'Real operator evidence <script>untrusted</script>',idempotency_key:randomUUID()};expect((await fetch(url('proposals'),{method:'POST',headers:{...headers('curator'),Origin:'https://foreign.invalid'},body:'{}'})).status).toBe(403);
   await expect(capture(f.app,f.identities.curator,f.scope,request)).rejects.toMatchObject({code:'forbidden'});const receipt=JSON.parse(await capture(f.app,f.identities.machine,f.scope,request)) as {event_id:string;promotion:string};expect(receipt.promotion).toBe('not_requested');
+  const reference=`allura-evidence-v1 ${f.scope.groupId} ${f.scope.workspaceId} ${receipt.event_id}`;
+  const source=(who:keyof typeof f.identities,access:string,ref=reference,pin=f.ids[who])=>fetch(url('source'),{
+   method:'POST',headers:{...headers(who),'X-Allura-Expected-Principal':pin},body:JSON.stringify({reference:ref,access})
+  });
+  expect((await post('source',{reference,access:'workspace'},'author')).status).toBe(403);
+  expect((await source('author','workspace',reference,f.ids.reviewer)).status).toBe(403);
+  expect((await source('author','limited')).status).toBe(403);
+  expect((await source('viewer','limited')).status).toBe(403);
+  expect((await source('curator','workspace')).status).toBe(403);
+  expect((await source('author','workspace',reference.replace(f.scope.workspaceId,f.foreignWorkspace))).status).toBe(400);
+  for(const body of [JSON.stringify({reference,access:'workspace',actorId:f.ids.machine}),`{"reference":"${reference}","access":"limited","access":"workspace"}`]){
+   expect((await fetch(url('source'),{method:'POST',headers:{...headers('author'),'X-Allura-Expected-Principal':f.ids.author},body})).status).toBe(400);
+  }
+  expect((await fetch(url('source'),{method:'POST',headers:{...headers('author'),'X-Allura-Expected-Principal':f.ids.author,Origin:'https://foreign.invalid'},body:JSON.stringify({reference,access:'workspace'})})).status).toBe(403);
+  const unavailable=await source('curator','limited');
+  expect(unavailable.status).toBe(404);
+  expect(await unavailable.text()).toBe(await (await source('curator','limited',reference.replace(receipt.event_id,randomUUID()))).text());
+  const visible=await source('author','workspace');
+  expect(visible.headers.get('cache-control')).toBe('no-store');
+  expect(await visible.json()).toEqual({reference,principalId:f.ids.author,access:'workspace',preview:request.content,truncated:false});
   const a=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'x'.repeat(500),assertionKind:'observation',evidenceIds:[receipt.event_id]});await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Second real proposal',assertionKind:'observation',evidenceIds:[receipt.event_id]});
   const queue=await(await post('proposals',{limit:1})).json() as {items:Record<string,unknown>[];hasMore:boolean};expect(queue.items).toHaveLength(1);expect(queue.hasMore).toBe(true);
+  expect(await (await source('curator','limited')).json()).toEqual({reference,principalId:f.ids.curator,access:'limited',preview:request.content,truncated:false});
   const all=await(await post('proposals',{})).json() as {items:Record<string,unknown>[]};const item=all.items.find(v=>v.id===a.id)!;expect(item.version).toBe(a.version);expect(item.summaryTruncated).toBe(true);expect((item.summary as string).length).toBe(256);expect(item.state).toBe('pending');expect(item).not.toHaveProperty('evidenceIds');
   const cursor=(queue as {nextCursor?:unknown}).nextCursor;
   expect(typeof cursor).toBe('string');
@@ -61,5 +82,6 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   expect((await fetch(url('proposals',f.foreignWorkspace),{method:'POST',headers:headers('curator'),body:'{}'})).status).toBe(403);
   await f.owner`UPDATE allura.workspaces SET locked=true WHERE group_id=${f.scope.groupId} AND id=${f.scope.workspaceId}::uuid`;expect((await post('proposals',{})).status).toBe(403);
   expect((await post('proposals',{limit:1,cursor})).status).toBe(403);
+  expect((await source('author','workspace')).status).toBe(403);
  }finally{await server.stop(true);await f.close();}
 },30000);

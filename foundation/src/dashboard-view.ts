@@ -1,4 +1,5 @@
 import {DashboardError} from './dashboard-transport.ts';
+import {evidenceReference} from './dashboard-contract.ts';
 import {type Scope} from './authority.ts';
 export type DashboardRow=Record<string,unknown>;
 export type DashboardSession={scope:Scope;kind:'human';principalId:string;role:string;actions:string[];observedAt:string};
@@ -13,6 +14,16 @@ export function sameDashboardAccess(expected:DashboardSession,current:DashboardS
  return current.scope.groupId===expected.scope.groupId&&current.scope.workspaceId===expected.scope.workspaceId&&
   current.kind===expected.kind&&current.principalId===expected.principalId&&current.role===expected.role&&
   current.actions.length===expected.actions.length&&expected.actions.every(action=>current.actions.includes(action));
+}
+export function readDashboardSource(value:unknown,session:DashboardSession,reference:string){
+ const row=object(value),eventId=evidenceReference(reference,session.scope);
+ const access=session.actions.includes('evidence:read')?'workspace':'limited';
+ if(!eventId||!session.actions.includes('memory:read')||!session.actions.includes('proposal:write')||!session.actions.includes('review:read')||
+    Object.keys(row).length!==5||row.reference!==reference||row.principalId!==session.principalId||row.access!==access||
+    typeof row.preview!=='string'||!row.preview.trim()||Array.from(row.preview).length>256||typeof row.truncated!=='boolean'){
+  throw new DashboardError('unknown');
+ }
+ return {eventId,preview:row.preview,truncated:row.truncated};
 }
 export function knowledgeQuery(query:string,history:boolean):DashboardRow{
  const normalized=query.trim();if(!normalized||new TextEncoder().encode(normalized).length>2000||normalized.includes('\0')||typeof history!=='boolean'){throw new DashboardError('invalid');}return {query:normalized,status:'approved',limit:20,history};

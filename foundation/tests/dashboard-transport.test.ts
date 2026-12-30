@@ -6,6 +6,8 @@ test('dashboard transport never redirects retries or accepts secret-bearing fore
  let reads=0;const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:req=>{reads++;const path=new URL(req.url).pathname;return path==='/api/dashboard/context'?new Response(null,{status:302,headers:{Location:'/secret-target'}}):Response.json({value:'unexpected'});}});
  try{const origin=`http://127.0.0.1:${server.port}`,client=new DashboardTransport(origin,scope(),()=>{});await expect(client.request('/api/dashboard/context')).rejects.toMatchObject({code:'unknown'});expect(reads).toBe(1);
  for(const route of ['/secret-target','https://evil.invalid/api/memory/list','//evil.invalid','/api/memory/list?group_id=allura-other','/api/access#fragment']){await expect(client.request(route,{})).rejects.toMatchObject({code:'invalid'});}expect(reads).toBe(1);
+ await expect(client.request('/api/dashboard/source',{reference:'never transmit a reference without a bound principal'})).rejects.toMatchObject({code:'invalid'});
+ expect(reads).toBe(1);
  for(const endpoint of ['https://name:secret@example.invalid','https://example.invalid?secret=x','http://remote.invalid','https://example.invalid/path']){expect(()=>new DashboardTransport(endpoint,scope(),()=>{})).toThrow('dashboard_invalid');}
  expect(()=>new DashboardTransport(origin,{...scope(),groupId:'foreign'},()=>{})).toThrow('dashboard_invalid');expect(()=>new DashboardTransport(origin,scope(),()=>{},{timeoutMs:0})).toThrow('dashboard_invalid');client.close();
  }finally{await server.stop(true);}

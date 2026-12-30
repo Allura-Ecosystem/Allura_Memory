@@ -4,7 +4,7 @@ import {DatabaseStore,scopedTransaction} from './persistence.ts';
 import {type Route} from './gateway.ts';
 import {DecisionError} from './decisions.ts';
 import {createListCursor} from './retrieval.ts';
-import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute} from './dashboard-contract.ts';
+import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute,evidenceReference} from './dashboard-contract.ts';
 
 // Admission runs after authentication and grant resolution, before reading the
 // request body. Fetch metadata can require a guard, never confer authority.
@@ -33,6 +33,41 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
   const [clock]=await tx`SELECT clock_timestamp() AS now`;
   return {scope:c.scope,principalId:row.principalId,kind:'human',role:row.role,actions:actions.filter(action=>allowedRoleAction(row.role,row.reviewApprove,'human',action)),observedAt:(clock.now as Date).toISOString()};
  })},
+ // Check one explicit capture, never enumerate events or return their raw metadata.
+ {path:'/api/dashboard/source',method:'POST',identity:'human',action:'proposal:write',
+  admission:async c=>{
+   if(c.request.headers.get(DASHBOARD_EXPECTED_PRINCIPAL)!==c.authority.principalId){throw new AuthorityError('forbidden');}
+  },
+  parseBody:text=>{
+   if(text.length>256){throw new DecisionError('invalid');}
+   const body=JSON.parse(text);
+   // The dashboard uses compact JSON. Reject duplicate or aliased keys.
+   if(JSON.stringify(body)!==text){throw new DecisionError('invalid');}
+   return body;
+  },
+  additionalActions:body=>body?.access==='workspace'?['memory:read','review:read','evidence:read']:['memory:read','review:read'],
+  handle:async c=>{
+   const {reference,access}=c.body!,eventId=evidenceReference(reference,c.scope);
+   if(!eventId||Object.keys(c.body!).length!==2||(access!=='workspace'&&access!=='limited')){throw new DecisionError('invalid');}
+   const {groupId,workspaceId}=c.scope,principalId=c.authority.principalId;
+   return scopedTransaction(sql,c.identity,c.scope,'proposal:write',async tx=>{
+    // Never let a broad read run under the limited request's disclosure checks.
+    const [check]=await tx`SELECT current_setting('allura.principal') AS actor,
+      allura.additional_action(${groupId},${workspaceId}::uuid,'memory:read') AS memory,
+      allura.additional_action(${groupId},${workspaceId}::uuid,'review:read') AS review,
+      allura.additional_action(${groupId},${workspaceId}::uuid,'evidence:read') AS evidence`;
+    if(check?.actor!==principalId||check.memory!==true||check.review!==true||check.evidence!==(access==='workspace')){
+     throw new AuthorityError('forbidden');
+    }
+    const [source]=await tx`WITH eligible AS MATERIALIZED (
+      SELECT allura.proposal_source(${groupId},${workspaceId}::uuid,${eventId}::uuid) AS item
+    ) SELECT left(item->'payload'->>'content',256) AS preview,
+       length(item->'payload'->>'content')>256 AS truncated
+      FROM eligible WHERE jsonb_typeof(item->'payload'->'content')='string'`;
+    if(!source||!source.preview.trim()){throw new DecisionError('not_found');}
+    return {reference,principalId,access,preview:source.preview,truncated:source.truncated};
+   });
+  }},
  {path:'/api/dashboard/proposals',method:'POST',identity:'human',action:'review:read',handle:async c=>{
   const body=c.body!,limit=body.limit??20,cursor=body.cursor;
   if(Object.keys(body).some(k=>k!=='limit'&&k!=='cursor')||typeof limit!=='number'||!Number.isSafeInteger(limit)||limit<1||limit>20||

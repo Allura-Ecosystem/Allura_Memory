@@ -27,7 +27,7 @@ export class DashboardTransport{
  async request(path:string,body?:Record<string,unknown>,expectedPrincipal?:string):Promise<unknown>{
   if(this.#closed){throw new DashboardError('stale');}if(this.#denied){throw new DashboardError('denied');}
   const route=dashboardRoute(path);
-  if((route==='command'&&!expectedPrincipal)||(expectedPrincipal!==undefined&&!validPrincipalId(expectedPrincipal))){throw new DashboardError('invalid');}
+  if(((route==='command'||path==='/api/dashboard/source')&&!expectedPrincipal)||(expectedPrincipal!==undefined&&!validPrincipalId(expectedPrincipal))){throw new DashboardError('invalid');}
   const get=route==='get'||/^\/api\/projection\/delivery\?id=[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(path);if((!get&&!route)||(get&&body!==undefined)){throw new DashboardError('invalid');}
   let payload:string|undefined;try{if(!get){if(body!==undefined&&(!body||Array.isArray(body)||typeof body!=='object')){throw new Error();}payload=JSON.stringify(body??{});if(new TextEncoder().encode(payload).length>65536){throw new Error();}}}catch{throw new DashboardError('invalid');}
   if(this.#active.size>=8){throw new DashboardError('unavailable');}
