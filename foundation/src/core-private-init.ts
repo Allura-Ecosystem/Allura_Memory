@@ -5,6 +5,7 @@ import {authenticateHuman,type HumanConfig} from './authentication.ts';
 import {resolveAuthority,validScope} from './authority.ts';
 import {DatabaseStore} from './persistence.ts';
 import {workspaceLabelDigest} from './core-config.ts';
+import {validWorkspaceName} from './dashboard-contract.ts';
 import {objectFields,privateJson,privatePlan} from './private-plan.ts';
 
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -71,7 +72,7 @@ export async function preparePrivateInstall(configPath:string,planPath:string){
  const {systemIdentifier,database,databaseOid,groupId,workspaceId,workspaceName}=values;
  if(typeof systemIdentifier!=='string'||!/^\d{1,20}$/.test(systemIdentifier)||typeof database!=='string'||!/^[a-z][a-z0-9_]{0,62}$/.test(database)||
     typeof databaseOid!=='string'||!/^\d{1,10}$/.test(databaseOid)||typeof groupId!=='string'||typeof workspaceId!=='string'||
-    !validScope({groupId,workspaceId})||!uuid.test(workspaceId)||!ordinary(workspaceName,200)){throw new Error();}
+    !validScope({groupId,workspaceId})||!uuid.test(workspaceId)||!validWorkspaceName(workspaceName)){throw new Error();}
  if(profile.workspaceLabelSha256!==undefined&&
     workspaceLabelDigest({groupId,workspaceId,workspaceName})!==profile.workspaceLabelSha256){throw new Error();}
  const owner=person(values.owner,'owner'),reviewer=person(values.reviewer,'reviewer');

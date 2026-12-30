@@ -309,6 +309,13 @@ async function verifyPrivateInstall(){
    expect(JSON.parse(denied.stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});
   }finally{await rm(fifo);}
   const valid=proofs(digest);
+  // Even an installation that displays only immutable IDs must reject
+  // invisible direction changes in its consent-bound workspace name.
+  const withoutLabel=JSON.stringify({...JSON.parse(profile),workspaceLabelSha256:undefined});
+  await writeFile(configPath,withoutLabel,{mode:0o600});
+  try{
+   expect((await install({...plan,configSha256:hash(withoutLabel),workspaceName:'Private\u202e installation'})).exit).toBe(1);
+  }finally{await writeFile(configPath,profile,{mode:0o600});}
   const trio={...plan,contributor:{subject:f.scope.groupId+':curator',principalId:randomUUID(),role:'curator',reviewApprove:false}};
   const three=proofs(hash(JSON.stringify(trio)));
   expect((await install(trio)).exit).toBe(1);
