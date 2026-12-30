@@ -1,10 +1,10 @@
 import { type SQL } from 'bun';
 import { createHash } from 'node:crypto';
 import { type Identity } from './authentication.ts';
-import { AuthorityError,type Scope,validScope } from './authority.ts';
+import { AuthorityError,type Scope,type Authority,validScope } from './authority.ts';
 import { DecisionError } from './decisions.ts';
 import { scopedTransaction } from './persistence.ts';
-export async function submitRestoration(sql:SQL,identity:Identity,scope:Scope,request:Record<string,unknown>):Promise<string>{
+export async function submitRestoration(sql:SQL,identity:Identity,scope:Scope,request:Record<string,unknown>,admitted?:Authority):Promise<string>{
   const id=(v:unknown)=>typeof v==='string'&&validScope({...scope,workspaceId:v});
   if(!request||Array.isArray(request)||Object.keys(request).some(k=>!['sourceMemoryId','expectedHeadId','expectedHeadRevision','rationale','evidenceIds','operationKey'].includes(k))||
     !id(request.sourceMemoryId)||!id(request.expectedHeadId)||!Number.isSafeInteger(request.expectedHeadRevision)||Number(request.expectedHeadRevision)<1||Number(request.expectedHeadRevision)>=2147483647||
@@ -17,7 +17,7 @@ export async function submitRestoration(sql:SQL,identity:Identity,scope:Scope,re
     const digest=createHash('sha256').update(JSON.stringify(['restoration-v1',scope.groupId,scope.workspaceId,actor.id,input.sourceMemoryId,input.expectedHeadId,input.expectedHeadRevision,input.rationale,input.evidenceIds])).digest('hex');
     const [row]=await tx`SELECT allura.submit_restoration(${scope.groupId},${scope.workspaceId}::uuid,${input}::jsonb,${digest}) AS receipt`;
     return row.receipt as string;
-  });}catch(error){
+  },admitted);}catch(error){
     if(error instanceof AuthorityError||error instanceof DecisionError){throw error;}
     const message=error instanceof Error?error.message:'';
     if(message==='invalid'||message==='conflict'||message==='forbidden'||message==='not_found'){throw new DecisionError(message);}

@@ -4,6 +4,7 @@ import {fixture} from './lifecycle-fixture.ts';
 import {createCoreGateway} from '../src/core-api.ts';
 import {bindDashboardPrincipal,createDashboardRoutes} from '../src/dashboard-api.ts';
 import {createGateway} from '../src/gateway.ts';
+import {createReviewRoutes} from '../src/review-api.ts';
 import {DatabaseStore} from '../src/persistence.ts';
 import {loadLocalEmbedder} from '../src/embedding.ts';
 import {submitProposal} from '../src/proposals.ts';
@@ -133,6 +134,45 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   // binding on the final supplementary check to another eligible curator.
   const initial=await submitProposal(f.app,f.identities.curator,f.scope,draft);
   expect(await (await match('curator')).json()).toEqual({...own,principalId:f.ids.curator,matches:[{...own.matches[0],id:initial.id}]});
+  // Change the binding after every gateway admission check, then restore it
+  // before the gateway sees the result. Only a transaction pin catches this.
+  const before=await store.resolve(f.identities.curator,f.scope);
+  expect(before).toMatchObject({principalId:f.ids.curator,role:'curator',reviewApprove:false});
+  const counts=async()=>(await f.owner`SELECT
+   (SELECT count(*) FROM allura.proposal_state WHERE group_id=${f.scope.groupId}) AS proposals,
+   (SELECT count(*) FROM allura.proposal_versions WHERE group_id=${f.scope.groupId}) AS versions,
+   (SELECT count(*) FROM allura.proposal_evidence WHERE group_id=${f.scope.groupId}) AS links,
+   (SELECT count(*) FROM allura.proposal_audit WHERE group_id=${f.scope.groupId}) AS audits,
+   (SELECT count(*) FROM allura.events WHERE group_id=${f.scope.groupId}) AS events,
+   (SELECT count(*) FROM allura.decision_receipts WHERE group_id=${f.scope.groupId}) AS decisions,
+   (SELECT count(*) FROM allura.semantic_versions WHERE group_id=${f.scope.groupId}) AS memories`)[0];
+  const untouched=await counts(),routes=[...createReviewRoutes(f.app),...createDashboardRoutes(f.app)];
+  for(const [path,body] of [
+   ['/api/review/submit',{...draft,summary:'A different principal must never submit this'}],
+   ['/api/review/proposal',{proposalId:initial.id}],
+   ['/api/review/evidence',{proposalId:initial.id,version:1,eventId:receipt.event_id}],
+   ['/api/dashboard/proposals',{}],
+  ] as const){
+   const endpoint=routes.find(r=>r.path===path)!;
+   let replacement='';
+   const handler=createGateway({human:f.humanConfig,origin,store,machineLookup:d=>store.lookupMachine(d),
+    routes:[bindDashboardPrincipal({...endpoint,handle:async context=>{
+     const subject=f.scope.groupId+':curator';
+     try{
+      await f.owner`UPDATE allura.identity_bindings SET principal_id=${f.ids.reviewer}::uuid WHERE issuer=${f.humanConfig.issuer} AND subject=${subject}`;
+      replacement=(await store.resolve(context.identity,context.scope))?.principalId??'';
+      return await endpoint.handle(context);
+     }finally{
+      await f.owner`UPDATE allura.identity_bindings SET principal_id=${f.ids.curator}::uuid WHERE issuer=${f.humanConfig.issuer} AND subject=${subject}`;
+     }
+    }})]});
+   const denied=await handler(new Request(url('context').replace('/api/dashboard/context',path),{method:'POST',
+    headers:{...headers('curator'),'X-Allura-Expected-Principal':f.ids.curator},body:JSON.stringify(body)}));
+   expect(replacement).toBe(f.ids.reviewer);
+   expect(denied.status).toBe(403);expect(await denied.json()).toEqual({outcome:'forbidden'});
+   expect(await counts()).toEqual(untouched);
+   expect(await store.resolve(f.identities.curator,f.scope)).toEqual(before);
+  }
   for(const path of ['source','submission-check']){
    const endpoint=createDashboardRoutes(f.app).find(r=>r.path==='/api/dashboard/'+path)!;
    let ready=false,supplements=0;

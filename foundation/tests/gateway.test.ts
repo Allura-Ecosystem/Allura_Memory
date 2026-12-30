@@ -1,7 +1,9 @@
 import { test, expect } from 'bun:test';
 import { generateKeyPairSync, sign } from 'node:crypto';
 import { createGateway, SerializedJsonReply, GatewayReply } from '../src/gateway.ts';
-import { bindDashboardPrincipal } from '../src/dashboard-api.ts';
+import { bindDashboardPrincipal, createDashboardRoutes } from '../src/dashboard-api.ts';
+import { createReviewRoutes } from '../src/review-api.ts';
+import type { SQL } from 'bun';
 import type { AuthorityRecord, AuthorityStore } from '../src/authority.ts';
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const config = { issuer: 'https://fixture.cloudflareaccess.com', audience: 'fixture', keys: new Map([['key', publicKey]]) };
@@ -162,6 +164,40 @@ test('gateway rechecks revocation before disclosure and redacts service errors',
     const withheld=await remap(new Request(`${origin}/private${query}`,{method:'POST',headers,body:'{}'}));
     expect(calls).toBe(change==='before'?4:7);expect(handled).toBe(change==='after');expect(checked).toBe(handled);
     expect(withheld.status).toBe(403);expect(await withheld.json()).toEqual({outcome:'forbidden'});
+  }
+  // Model a same-permission remap at each transaction check. The HTTP
+  // binding is back to its original value by the final gateway check.
+  const id=scope.workspaceId,second='33333333-3333-4333-8333-333333333333';
+  const change={evidenceIds:[id],operationKey:'original',rationale:'An independent check'};
+  const bodies:Record<string,object>={
+    '/api/review/submit':{summary:'New knowledge',assertionKind:'observation',evidenceIds:[id]},
+    '/api/review/correction':{...change,baseMemoryId:id,expectedBaseVersion:'1',content:'Corrected'},
+    '/api/review/restoration':{...change,sourceMemoryId:id,expectedHeadId:second,expectedHeadRevision:2},
+    '/api/review/decision':{...change,proposalId:id,reviewedProposalVersion:1,decision:'approve'},
+    '/api/memory/delete':{memoryId:id,expectedHeadRevision:1,reason:'Retired',operationKey:'original'},
+    '/api/memory/history':{knowledgeId:id},'/api/review/proposal':{proposalId:id},
+    '/api/review/evidence':{proposalId:id,version:1,eventId:second},'/api/dashboard/proposals':{},
+  };
+  for(const [path,body] of Object.entries(bodies)){
+    for(const at of path==='/api/review/submit'?[1,2,3]:[1,2]){
+      let reads=0,locks=0,work=0,commits=0;
+      const original={...row,reviewApprove:true};
+      const tx=async(parts:TemplateStringsArray)=>{
+        const text=parts.join('?');
+        if(text.includes('allura.resolve_authority(')){return [{authority:++reads>=at?{...original,principalId:second}:original}];}
+        if(text.includes('allura.lock_authority(')){locks++;return [];}
+        if(text.includes('set_config(')){return [];}
+        work++;return [{proposal:{id}}];
+      };
+      const sql={begin:async (callback:(connection:typeof tx)=>Promise<unknown>)=>{
+        const result=await callback(tx);commits++;return result;
+      }} as unknown as SQL;
+      const route=[...createReviewRoutes(sql),...createDashboardRoutes(sql)].find(candidate=>candidate.path===path)!;
+      const handler=createGateway({human:config,origin,store:{resolve:async()=>original},machineLookup:async()=>null,routes:[bindDashboardPrincipal(route)]});
+      const rejected=await handler(new Request(origin+path+query,{method:'POST',headers:{...headers,'X-Allura-Expected-Principal':original.principalId},body:JSON.stringify(body)}));
+      expect({path,at,status:rejected.status,reads,locks,work,commits}).toEqual({path,at,status:403,reads:at,locks:at>1?1:0,work:at===3?1:0,commits:0});
+      expect(await rejected.json()).toEqual({outcome:'forbidden'});
+    }
   }
 });
 

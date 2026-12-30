@@ -130,6 +130,6 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array,label?:Works
      ORDER BY s.id LIMIT ${limit+1}`;
    const items=rows.slice(0,limit),hasMore=rows.length>limit;
    return {items,hasMore,...(pages&&hasMore?{nextCursor:pages.encode(binding,items.at(-1).id)}:{})};
-  });
+  },c.authority);
  }},
 ];}
