@@ -156,6 +156,64 @@ test('packed DOC-J01 through DOC-J06 journey preserves review atomicity replay p
   expect((await agent.search({query:'cobalt'})).results).toEqual([]);
  }finally{await agent.close();await stop();await f.owner`UPDATE allura.workspace_grants SET review_approve=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.author}::uuid`;}
 },120000);
+async function verifyPrivateRelay(configPath:string,configSha256:string,base:Record<string,string>,assertContext:()=>Promise<void>){
+ const folder=await mkdtemp(join(tmpdir(),'rl-')),socketPath=join(folder,'core.sock'),planPath=join(folder,'relay.json');
+ const args=[process.execPath,'src/core-relay.ts',configPath,planPath],serverPlan={configSha256,socketPath};
+ const write=(plan:object)=>writeFile(planPath,JSON.stringify(plan),{mode:0o600});
+ const spawn=()=>Bun.spawn(args,{cwd:directory,env:base,stdin:'ignore',stdout:'pipe',stderr:'pipe'});
+ const processes:ReturnType<typeof spawn>[]=[];
+ async function listen(plan:object){
+  await write(plan);
+  const p=spawn();processes.push(p);
+  const reader=p.stdout.getReader(),timeout=setTimeout(()=>p.kill('SIGKILL'),5000);
+  try{
+   let line='';
+   while(!line.includes('\n')){
+    const next=await reader.read();
+    if(next.done||line.length+next.value.length>4096){throw new Error('Relay readiness failed');}
+    line+=new TextDecoder().decode(next.value);
+   }
+   if(line.indexOf('\n')!==line.length-1){throw new Error('Extra relay output');}
+   return JSON.parse(line);
+  }finally{clearTimeout(timeout);reader.releaseLock();}
+ }
+ async function refuse(plan:object){
+  await write(plan);const failure=await run(args,base,3000);
+  expect(failure.exit).toBe(1);expect(failure.stdout).toBe('');
+  expect(JSON.parse(failure.stderr)).toEqual({outcome:'unavailable',reason:'private_relay_failed'});
+ }
+ try{
+  await refuse({...serverPlan,configSha256:'0'.repeat(64)});
+  await chmod(folder,0o755);
+  try{await refuse(serverPlan);}finally{await chmod(folder,0o700);}
+  const alias=join(folder,'alias');await symlink(planPath,alias);
+  await refuse({...serverPlan,socketPath:alias});
+  const server=await listen(serverPlan),socket=await stat(socketPath,{bigint:true});
+  expect(socket.isSocket()).toBe(true);expect(socket.mode&0o777n).toBe(0o600n);
+  const pin={socketDevice:String(socket.dev),socketInode:String(socket.ino)};
+  expect(server).toEqual({event:'relay_listening',mode:'unix-server',...pin});
+  await refuse(serverPlan);
+  const inverse={...serverPlan,mode:'unix-client',...pin};
+  await refuse({...inverse,socketInode:'0'});
+  await refuse({...inverse,socketDevice:'0'});
+  await refuse({...inverse,listenAddress:'127.0.0.2'});
+  expect(await listen(inverse)).toEqual({event:'relay_listening',mode:'unix-client'});
+  await assertContext();
+ }finally{
+  const outcomes=await Promise.all(processes.reverse().map(async p=>{
+   const timeout=setTimeout(()=>p.kill('SIGKILL'),5000);
+   try{
+    p.kill('SIGTERM');
+    const [exit,next,errors]=await Promise.all([p.exited,p.stdout.getReader().read(),new Response(p.stderr).text()]);
+    return {exit,silent:next.done&&!errors};
+   }finally{clearTimeout(timeout);}
+  }));
+  const socketGone=await stat(socketPath).then(()=>false,(error:NodeJS.ErrnoException)=>error.code==='ENOENT');
+  await rm(folder,{recursive:true,force:true});
+  expect(socketGone).toBe(true);
+  for(const result of outcomes){expect(result).toEqual({exit:0,silent:true});}
+ }
+}
 async function verifyPrivateInstall(){
  // This has its own isolated cluster. The separate init:empty fixture and its
  // zero-principal assertions must remain untouched.
@@ -258,6 +316,15 @@ async function verifyPrivateInstall(){
    expect(identity.actions.includes('workspace:grants:manage')).toBe(!actor.reviewApprove);
   }
   expect((await context(f.jwt('viewer'))).status).toBe(403);
+  await verifyPrivateRelay(configPath,plan.configSha256,base,async()=>{
+   const destination=new URL('/api/dashboard/context?'+query,origin);
+   const request=(token:string)=>fetch(destination,{tls,keepalive:false,headers:{'Cf-Access-Jwt-Assertion':token}});
+   const response=await request(owner);
+   expect(response.status).toBe(200);
+   expect((await response.json() as {principalId:string}).principalId===plan.owner.principalId).toBe(true);
+   expect((await request(f.jwt('viewer'))).status).toBe(403);
+   expect((await fetch(destination,{tls,keepalive:false})).status).toBe(401);
+  });
  }finally{await stop();await db?.close();await closeRecoveryTarget(fresh);}
 }
 test('clean packed core initializes without seed knowledge and survives real server and database restarts',async()=>{
