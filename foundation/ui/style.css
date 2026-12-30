@@ -3,3 +3,4 @@
 .dialog{overflow-wrap:anywhere}
 /* Leave room for the 3px outline and 3px offset during native focus scrolling. */
 form.scope input{scroll-margin-block:8px}
+.recovery-focus:focus{outline:3px solid var(--allura-blue);outline-offset:3px}

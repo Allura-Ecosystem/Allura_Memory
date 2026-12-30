@@ -1,6 +1,14 @@
 import {type Scope} from './authority.ts';
 import {DASHBOARD_EXPECTED_PRINCIPAL,PROPOSAL_REVISION,dashboardRoute,evidenceReference,validProposalRevision,validSubmissionCheck,validPrincipalId,viewOutcome,type DashboardState} from './dashboard-contract.ts';
 export class DashboardError extends Error{constructor(readonly code:DashboardState){super(`dashboard_${code}`);this.name='DashboardError';}}
+// Only a complete 200 context response can accompany a missing revision.
+// Keep its private JSON out of diagnostics. The controller must still
+// validate the entire context before retaining an unsent draft.
+export class UnpreparedProposal extends DashboardError{
+ readonly #context:unknown;
+ constructor(context:unknown){super('unknown');this.#context=context;}
+ get context():unknown{return this.#context;}
+}
 function checkedScope(scope:Scope):Scope{if(!scope||typeof scope.groupId!=='string'||!/^allura-[a-z0-9][a-z0-9-]{0,79}$/.test(scope.groupId)||typeof scope.workspaceId!=='string'||! /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(scope.workspaceId)){throw new DashboardError('invalid');}return Object.freeze({groupId:scope.groupId,workspaceId:scope.workspaceId});}
 // Accept only a pair of selectors, including the dashboard's Active scope format.
 export function parseDashboardPair(raw:string):Scope|null{
@@ -62,7 +70,7 @@ export class DashboardTransport{
    current();const bytes=new Uint8Array(size);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}const result:unknown=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));current();
    if(prepare){
     const revision=response.headers.get(PROPOSAL_REVISION);
-    if(!validProposalRevision(revision)){throw new DashboardError('unknown');}
+    if(!validProposalRevision(revision)){throw new UnpreparedProposal(result);}
     submission(revision);
    }
    return result;

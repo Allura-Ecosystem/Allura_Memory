@@ -105,6 +105,45 @@ test('browser discards late inspector work and keeps evidence requests and rejec
     const response=await route.fetch({headers:{...headers,Origin:data.origin,'Sec-Fetch-Site':'same-origin'}});
     expect(response.status()).toBe(200);await route.abort('failed');
    });
+   // Lose only the preparation header. A fresh matching context keeps the
+   // draft editable, while a different actor must clear every field.
+   const contextPath='**/api/dashboard/context?*',review=page.getByRole('button',{name:'Review proposal',exact:true});
+   let prepared=0;
+   await page.route(contextPath,async route=>{
+    const headers=await route.request().allHeaders();
+    if(headers['x-allura-proposal-revision']!=='prepare'){await route.continue();return;}
+    const response=await route.fetch({headers});
+    expect(response.status()).toBe(200);
+    expect(response.headers()['x-allura-proposal-revision']).toMatch(/^[0-9a-f]{64}$/);
+    const current=await response.json();
+    expect(current.principalId).toBe(headers['x-allura-expected-principal']);
+    if(++prepared===2){current.principalId=source;}
+    await route.fulfill({json:current});
+   });
+   const attempt=async()=>{
+    await review.press('Enter');
+    await page.getByRole('checkbox',{name:'I verified the full evidence and metadata for this review audience',exact:true}).check();
+    await confirm.press('Enter');
+   };
+   await attempt();
+   const unsent=page.getByRole('region',{name:'Proposal composer'}).getByText('No proposal was sent.');
+   await expect(unsent).toBeFocused();await expect(unsent).toBeInViewport({ratio:1});
+   await page.keyboard.press('Tab');await expect(page.getByLabel('Proposal summary',{exact:true})).toBeFocused();
+   await expect(page.getByLabel('Proposal summary',{exact:true})).toHaveValue(title);
+   await expect(page.getByLabel('Proposal evidence UUIDs',{exact:true})).toHaveValue(source);
+   await expect(review).toBeEnabled();expect(submitted).toBe(0);
+   await attempt();
+   await expect(page.getByLabel('Workspace status')).toContainText('Sign-in changed. No proposal was sent.');
+   await expect(page.getByLabel('Tenant namespace')).toBeFocused();
+   await expect(page.getByLabel('Tenant namespace')).toHaveValue('');await expect(page.getByLabel('Workspace UUID')).toHaveValue('');
+   await expect(page.getByLabel('Proposal summary',{exact:true})).toHaveCount(0);
+   await expect(page.getByLabel('Proposal evidence UUIDs',{exact:true})).toHaveCount(0);
+   expect(prepared).toBe(2);expect(submitted).toBe(0);await page.unroute(contextPath);
+   await page.getByLabel('Tenant namespace').fill(data.scope.groupId);await page.getByLabel('Workspace UUID').fill(data.scope.workspaceId);
+   await page.getByRole('button',{name:'Open workspace',exact:true}).click();
+   await expect(items).toHaveCount(20);
+   await page.getByLabel('Proposal summary',{exact:true}).fill(title);
+   await page.getByLabel('Proposal evidence UUIDs',{exact:true}).fill(source);
    await page.getByRole('button',{name:'Review proposal',exact:true}).click();
    await expect(page.getByRole('alertdialog')).toContainText('including ordinary curators');
    await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
@@ -114,6 +153,7 @@ test('browser discards late inspector work and keeps evidence requests and rejec
    await expect(page.getByRole('button',{name:'Review proposal',exact:true})).toBeDisabled();
    const unresolved=page.getByLabel('Unresolved review'),checkOriginal=unresolved.getByRole('button',{name:'Check matching submissions',exact:true});
    await expect(unresolved).toContainText('Initial proposals have no replay key');
+   await expect(checkOriginal).toBeFocused();await expect(checkOriginal).toBeInViewport({ratio:1});
    await expect(unresolved.getByRole('button',{name:/retry/i})).toHaveCount(0);
    await checkOriginal.click();
    await expect(page.getByLabel('Possible submissions')).toContainText('One possible match');
