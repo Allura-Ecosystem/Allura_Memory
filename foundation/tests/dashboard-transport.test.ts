@@ -54,6 +54,13 @@ test('dashboard transport clears denied state aborts old scope and discards late
  try{const a=scope(),b=scope(),client=new DashboardTransport(`http://127.0.0.1:${server.port}`,a,reason=>resets.push(reason));
  const old=client.request('/api/memory/list',{}).catch(error=>error);while(seen.length===0){await Bun.sleep(5);}client.setScope(b);finish!();expect(await old).toMatchObject({code:'stale'});expect(resets).toEqual(['scope']);expect(await client.request('/api/dashboard/context')).toEqual({scope:b.workspaceId});
  denied=true;await expect(client.request('/api/dashboard/context')).rejects.toMatchObject({code:'denied'});expect(resets).toEqual(['scope','denied']);const count=seen.length;await expect(client.request('/api/dashboard/context')).rejects.toMatchObject({code:'denied'});expect(seen.length).toBe(count);expect(seen).toContain(a.workspaceId);expect(seen).toContain(b.workspaceId);client.close();
+ const events:string[]=[];
+ const reader=new DashboardTransport(`http://127.0.0.1:${server.port}`,b,reason=>events.push(reason));
+ await expect(reader.request('/api/dashboard/proposals',{}).finally(()=>events.push('settled'))).rejects.toMatchObject({code:'denied'});
+ expect(events).toEqual(['denied','settled']);
+ const after=seen.length;
+ await expect(reader.request('/api/review/proposal',{})).rejects.toMatchObject({code:'denied'});
+ expect(seen.length).toBe(after);reader.close();
  }finally{finish?.();await server.stop(true);}
 });
 test('dashboard transport bounds content timeout and request cardinality without leaking response bodies',async()=>{

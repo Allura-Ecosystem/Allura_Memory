@@ -6,7 +6,7 @@ import { SelectedClientError } from './selected-client.ts';
 import { MemoryShareError } from './memory-shares.ts';
 import { DecisionError } from './decisions.ts';
 import { ProposalError } from './proposals.ts';
-import { PROPOSAL_REVISION,validProposalRevision } from './dashboard-contract.ts';
+import { dashboardRoute,PROPOSAL_REVISION,validProposalRevision } from './dashboard-contract.ts';
 import { CaptureError } from './capture.ts';
 import { DeviceError } from './devices.ts';
 import { ProjectionError } from './projection-contract.ts';
@@ -136,7 +136,13 @@ export function createGateway(options: Options): (request: Request) => Promise<R
         await route.disclosure?.(context);
         for(const action of additional){await recheck(action);}
       }
-      catch (error) { if (route.method === 'POST' && !route.disclosure) { throw new GatewayError(503, 'unknown'); } throw error; }
+      catch (error) {
+        // A dashboard query uses POST to keep selectors out of URLs. A
+        // disclosure denial must clear its view. Writes may have committed.
+        const read=route.identity==='human'&&dashboardRoute(route.path)==='read';
+        if (route.method === 'POST' && !route.disclosure && !read) { throw new GatewayError(503, 'unknown'); }
+        throw error;
+      }
       if (abort.signal.aborted) { throw new GatewayError(504, 'unknown'); }
       const status=result instanceof GatewayReply||result instanceof SerializedJsonReply?result.status:200;
       const encoded = result instanceof SerializedJsonReply?result.body:JSON.stringify(result instanceof GatewayReply?result.body:result);

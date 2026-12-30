@@ -119,9 +119,12 @@ function App(){
  function createTransport(scope:Session['scope']){
   const transport=new DashboardTransport(window.location.origin,scope,reason=>{
    if(client.current!==transport){return;}
-   if(reason==='denied'&&pendingRef.current?.phase==='preparing'){cancelPreparation('Access denied.');return;}
-   resetWorkspace({keepSubmittedScope:reason==='denied'});
-   if(reason==='denied'){failure(new DashboardError('denied'));}
+   if(reason!=='denied'){resetWorkspace();return;}
+   flushSync(()=>{
+    if(pendingRef.current?.phase==='preparing'){cancelPreparation('Access denied.');return;}
+    resetWorkspace({keepSubmittedScope:true});
+    failure(new DashboardError('denied'));
+   });
   });
   return transport;
  }

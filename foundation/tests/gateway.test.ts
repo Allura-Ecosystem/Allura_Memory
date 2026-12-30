@@ -4,6 +4,9 @@ import { createGateway, SerializedJsonReply, GatewayReply } from '../src/gateway
 import { bindDashboardPrincipal, createDashboardRoutes } from '../src/dashboard-api.ts';
 import { createReviewRoutes } from '../src/review-api.ts';
 import { createAppModulesRoutes } from '../src/app-modules-api.ts';
+import { createRetrievalRoutes } from '../src/retrieval-api.ts';
+import { createOperationsRoutes } from '../src/operations-api.ts';
+import { EMBEDDING } from '../src/embedding.ts';
 import type { SQL } from 'bun';
 import type { AuthorityRecord, AuthorityStore } from '../src/authority.ts';
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -146,6 +149,24 @@ test('gateway rechecks revocation before disclosure and redacts service errors',
   const gateway = createGateway({ human: config, origin, store: live, machineLookup: async () => null, routes: [{ path: '/read', method: 'GET', identity: 'human', action: 'memory:read', handle: async () => { current = { ...row, grantActive: false }; return { secret: 'should not escape' }; } }, { path: '/error', method: 'GET', identity: 'human', action: 'memory:read', handle: async () => { throw new Error('private database detail'); } }] });
   const denied = await gateway(new Request(`${origin}/read${query}`, { headers }));
   expect(denied.status).toBe(403); expect(await denied.text()).not.toContain('secret');
+  // Keep the actual admission and disclosure contracts. Simulate a result
+  // becoming private between the handler and the final grant check.
+  const db={} as SQL,provider={identity:EMBEDDING,embed:async()=>{throw new Error('unexpected embedding');}};
+  const manifest=[...createDashboardRoutes(db),...createReviewRoutes(db),
+    ...createRetrievalRoutes(db,new Uint8Array(32),provider),...createOperationsRoutes(db,provider)];
+  for(const path of ['/api/dashboard/proposals','/api/memory/list','/api/memory/get','/api/memory/search',
+    '/api/memory/graph','/api/memory/history','/api/review/proposal','/api/review/evidence','/api/operations']){
+    current=row;
+    const read=manifest.find(r=>r.path===path&&r.method==='POST'&&r.identity==='human')!;
+    const guarded=bindDashboardPrincipal({...read,handle:async()=>{
+      current=path==='/api/memory/graph'?{...row,role:'viewer'}:{...row,grantActive:false};
+      return {private:'withheld'};
+    }});
+    const send=createGateway({human:config,origin,store:live,machineLookup:async()=>null,routes:[guarded]});
+    const response=await send(new Request(origin+path+query,{method:'POST',headers:{...headers,'X-Allura-Expected-Principal':row.principalId},
+      body:JSON.stringify(path==='/api/memory/graph'?{includeEvidence:true}:{})}));
+    expect({path,status:response.status,body:await response.json()}).toEqual({path,status:403,body:{outcome:'forbidden'}});
+  }
   current = row;
   const error = await gateway(new Request(`${origin}/error${query}`, { headers }));
   expect(error.status).toBe(503); expect(await error.text()).not.toContain('private');
