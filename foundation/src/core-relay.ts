@@ -59,39 +59,69 @@ async function endpoint(configPath:string,planPath:string):Promise<Endpoint>{
 // Pass the original TLS byte stream to a single pinned destination. No HTTP
 // parsing, header injection, TLS termination or plaintext fallback.
 function forward(client:Socket,target:Endpoint,active:Set<()=>void>){
- let upstream:Socket|undefined,closed=false;
+ let upstream:Socket|undefined,closed=false,forwarding=false;
  const deadline=setTimeout(close,5000);
  function close(){
   if(closed){return;}
   closed=true;clearTimeout(deadline);active.delete(close);client.destroy();upstream?.destroy();
  }
+ // A clean FIN closes one direction. Keep the slot and both inactivity
+ // guards until the other direction has also finished. Errors, shutdown
+ // and timeouts still tear down both ends immediately.
+ let finished=0;
+ function disconnected(source:Socket){
+  if(!forwarding||!source.readableEnded||++finished===2){close();}
+ }
+ function transfer(source:Socket,destination:Socket){
+  let blocked=false;
+  function pump(){
+   if(closed||blocked){return;}
+   // Read only what we can write. A single pipe() callback may otherwise
+   // enqueue hundreds of KiB just before EOF on a slow Unix socket.
+   while(source.readableLength>0){
+    const chunk=source.read(Math.min(source.readableLength,16384));
+    if(chunk===null){return;}
+    if(!destination.write(chunk)){
+     blocked=true;
+     destination.once('drain',()=>{blocked=false;pump();});
+     return;
+    }
+   }
+   if(source.readableEnded&&!destination.destroyed&&!destination.writableEnded){destination.end();}
+  }
+  source.on('readable',()=>{if(!source.readableLength){source.read(0);}pump();});
+  source.once('end',pump);
+  pump();
+ }
  active.add(close);
- client.once('error',close).once('close',close).setTimeout(10000,close);
+ client.once('error',close).once('close',()=>disconnected(client)).setTimeout(10000,close);
  if(target.mode==='private-bridge'&&(client.remoteAddress!==target.peer||client.localAddress!==target.host)||
     target.mode==='unix-client'&&(client.remoteAddress!==loopback||client.localAddress!==loopback)){close();return;}
  const header=Buffer.alloc(6);let used=0;
+ client.once('end',()=>{if(!forwarding){close();}});
  client.on('data',preface);
  function preface(chunk:Buffer){
   const count=chunk.copy(header,used,0,header.length-used);used+=count;
   if(used<header.length){return;}
   client.pause();client.off('data',preface);
   if(header[0]!==22||header[1]!==3||header[2]!<1||header[2]!>3||header.readUInt16BE(3)<1||header.readUInt16BE(3)>16384||header[5]!==1){close();return;}
-  void connect(chunk.subarray(count)).catch(close);
+  if(chunk.length>count){client.unshift(chunk.subarray(count));}
+  void connect().catch(close);
  }
- async function connect(rest:Buffer){
+ async function connect(){
   if(target.mode==='unix-client'){await socketIdentity(target.path,target.pin);}
   if(closed){return;}
-  const remote=target.mode==='unix-client'?createConnection({path:target.path}):
-   createConnection({host:loopback,port:target.mode==='private-bridge'?target.corePort:target.port});
+  const remote=target.mode==='unix-client'?createConnection({path:target.path,allowHalfOpen:true}):
+   createConnection({allowHalfOpen:true,host:loopback,port:target.mode==='private-bridge'?target.corePort:target.port});
   upstream=remote;
-  remote.once('error',close).once('close',close).setTimeout(10000,close);
+  remote.once('error',close).once('close',()=>disconnected(remote)).setTimeout(10000,close);
   remote.once('connect',()=>{
    void (async()=>{
     if(target.mode==='unix-client'){await socketIdentity(target.path,target.pin);}
     if(closed){return;}
-    clearTimeout(deadline);
-    remote.write(header);if(rest.length){remote.write(rest);}
-    remote.pipe(client);client.pipe(remote);client.resume();
+    clearTimeout(deadline);forwarding=true;
+    remote.write(header);
+    transfer(remote,client);transfer(client,remote);
    })().catch(close);
   });
  }
@@ -101,7 +131,7 @@ export async function startPrivateRelay(configPath:string,planPath:string){
  if(process.platform!=='linux'||Bun.version!=='1.3.14'||Object.keys(process.env).some(name=>name.startsWith('ALLURA_'))){throw new Error();}
  const target=await endpoint(configPath,planPath),active=new Set<()=>void>();
  let closing=false,owned:Pin|undefined;
- const server=createServer(socket=>{
+ const server=createServer({allowHalfOpen:true},socket=>{
   if(closing||active.size>=16){socket.destroy();return;}
   forward(socket,target,active);
  });

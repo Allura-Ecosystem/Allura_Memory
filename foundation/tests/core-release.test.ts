@@ -156,6 +156,46 @@ test('packed DOC-J01 through DOC-J06 journey preserves review atomicity replay p
   expect((await agent.search({query:'cobalt'})).results).toEqual([]);
  }finally{await agent.close();await stop();await f.owner`UPDATE allura.workspace_grants SET review_approve=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.author}::uuid`;}
 },120000);
+async function verifyRelayAssets(socketPath:string,configPath:string,base:Record<string,string>){
+ // Use the pinned independent Node client with only the synthetic CA and
+ // public profile. Exercise the Unix leg alone and the full adapter pair.
+ const result=await run(['node','--input-type=module','-e',String.raw`
+import {get} from 'node:https';
+import {readFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+const [socketPath,configPath]=process.argv.slice(1);
+const {origin,tls}=JSON.parse(await readFile(configPath,'utf8'));
+const ca=await readFile(tls.certificateFile);
+const files=['allura-lettermark.png','app.js','app.css'];
+const rows=[];
+for(const direct of [true,false]){
+ const request=file=>new Promise((resolve,reject)=>{
+  const options={agent:false,ca,rejectUnauthorized:true,headers:{Connection:'close'},...(direct?{socketPath}:{})};
+  get(new URL('/assets/'+file,origin),options,response=>{
+   response.once('error',reject);
+   if(!response.socket.authorized||response.statusCode!==200){reject(new Error('unverified asset'));return;}
+   response.pause();resolve(response);
+  }).once('error',reject);
+ });
+ const digest=async response=>{
+  const hash=createHash('sha256');let length=0;
+  for await(const chunk of response){hash.update(chunk);length+=chunk.length;}
+  if(!response.complete||String(length)!==response.headers['content-length']){throw new Error('incomplete asset');}
+  return hash.digest('hex');
+ };
+ // Hold the larger streams behind a complete, independently verified
+ // response. This creates backpressure without relying on a sleep.
+ const waiting=await Promise.all(files.map(request));
+ const control=await digest(await request('app.css'));
+ rows.push([...await Promise.all(waiting.map(digest)),control]);
+}
+console.log(JSON.stringify(rows));
+`,socketPath,configPath],base,5000);
+ expect(result.exit).toBe(0);expect(result.stderr).toBe('');
+ const {inputs}=await verifyCoreRelease(directory);
+ const expected=['allura-lettermark.png','app.js','app.css','app.css'].map(name=>inputs['dashboard/'+name]);
+ expect(JSON.parse(result.stdout)).toEqual([expected,expected]);
+}
 async function verifyPrivateRelay(configPath:string,configSha256:string,base:Record<string,string>,assertContext:()=>Promise<void>){
  const folder=await mkdtemp(join(tmpdir(),'rl-')),socketPath=join(folder,'core.sock'),planPath=join(folder,'relay.json');
  const args=[process.execPath,'src/core-relay.ts',configPath,planPath],serverPlan={configSha256,socketPath};
@@ -198,6 +238,7 @@ async function verifyPrivateRelay(configPath:string,configSha256:string,base:Rec
   await refuse({...inverse,socketDevice:'0'});
   await refuse({...inverse,listenAddress:'127.0.0.2'});
   expect(await listen(inverse)).toEqual({event:'relay_listening',mode:'unix-client'});
+  await verifyRelayAssets(socketPath,configPath,base);
   await assertContext();
  }finally{
   const outcomes=await Promise.all(processes.reverse().map(async p=>{
