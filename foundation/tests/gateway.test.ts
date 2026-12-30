@@ -149,6 +149,20 @@ test('gateway rechecks revocation before disclosure and redacts service errors',
   current=row;
   const extra=createGateway({human:config,origin,store:live,machineLookup:async()=>null,routes:[{path:'/graph',method:'POST',identity:'human',action:'memory:read',additionalActions:()=>['evidence:read'],handle:async()=>{current={...row,role:'viewer'};return {rawEvidence:'must not escape'};}}]});
   const restricted=await extra(new Request(`${origin}/graph${query}`,{method:'POST',headers,body:'{}'}));expect(restricted.status).toBe(503);expect(await restricted.text()).not.toContain('rawEvidence');
+  // A remapped identity may still be entitled to every requested action.
+  // Check both sides of the handler, including the very last disclosure read.
+  for(const change of ['before','after']){
+    let calls=0,handled=false,checked=false;
+    const remap=createGateway({human:config,origin,store:{resolve:async()=>{
+      calls++;
+      return calls===(change==='before'?4:7)?{...row,principalId:scope.workspaceId}:row;
+    }},machineLookup:async()=>null,routes:[{path:'/private',method:'POST',identity:'human',action:'proposal:write',
+      additionalActions:()=>['memory:read','review:read'],admission:async()=>{},
+      disclosure:async()=>{checked=true;},handle:async()=>{handled=true;return {matches:['private']};}}]});
+    const withheld=await remap(new Request(`${origin}/private${query}`,{method:'POST',headers,body:'{}'}));
+    expect(calls).toBe(change==='before'?4:7);expect(handled).toBe(change==='after');expect(checked).toBe(handled);
+    expect(withheld.status).toBe(403);expect(await withheld.json()).toEqual({outcome:'forbidden'});
+  }
 });
 
 test('post-commit revocation returns unknown rather than a false no-write denial', async () => {

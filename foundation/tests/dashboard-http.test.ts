@@ -108,6 +108,32 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   expect(duplicate.matches).toHaveLength(2);expect(duplicate.hasMore).toBe(true);
   // Insert the change at the disclosure boundary, after real SQL has returned.
   const read=createDashboardRoutes(f.app).find(r=>r.path==='/api/dashboard/source')!,store=new DatabaseStore(f.app);
+  // Both real private reads have a result for the curator. Change the
+  // binding on the final supplementary check to another eligible curator.
+  const initial=await submitProposal(f.app,f.identities.curator,f.scope,draft);
+  expect(await (await match('curator')).json()).toEqual({...own,principalId:f.ids.curator,matches:[{...own.matches[0],id:initial.id}]});
+  for(const path of ['source','submission-check']){
+   const endpoint=createDashboardRoutes(f.app).find(r=>r.path==='/api/dashboard/'+path)!;
+   let ready=false,supplements=0;
+   const handler=createGateway({human:f.humanConfig,origin,machineLookup:d=>store.lookupMachine(d),
+    store:{resolve:async(identity,scope)=>{
+     if(ready&&++supplements===2){
+      await f.owner`UPDATE allura.identity_bindings SET principal_id=${f.ids.reviewer}::uuid WHERE principal_id=${f.ids.curator}::uuid`;
+     }
+     return store.resolve(identity,scope);
+    }},
+    routes:[bindDashboardPrincipal({...endpoint,disclosure:async context=>{
+     await endpoint.disclosure!(context);ready=true;
+    }})]});
+   try{
+    const denied=await handler(new Request(url(path),{method:'POST',headers:{...headers('curator'),'X-Allura-Expected-Principal':f.ids.curator},
+     body:JSON.stringify(path==='source'?{reference,access:'limited'}:{...f.scope,...draft})}));
+    expect(supplements).toBe(2);
+    expect(denied.status).toBe(403);expect(await denied.json()).toEqual({outcome:'forbidden'});
+   }finally{
+    await f.owner`UPDATE allura.identity_bindings SET principal_id=${f.ids.curator}::uuid WHERE issuer=${f.humanConfig.issuer} AND subject=${f.scope.groupId+':curator'}`;
+   }
+  }
   for(const transition of ['principal','grant']){
    let completed=false;
    const handler=createGateway({human:f.humanConfig,origin,store,machineLookup:d=>store.lookupMachine(d),

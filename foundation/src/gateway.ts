@@ -111,16 +111,25 @@ export function createGateway(options: Options): (request: Request) => Promise<R
       if(route.dynamic){try{route.path.split('/').forEach((p,i)=>{if(p.startsWith(':')){params[p.slice(1)]=decodeURIComponent(segments[i]!);}});}catch{throw new GatewayError(400,'invalid');}}
       const admitted=Object.freeze({identity,authority,scope,body:null,signal:abort.signal,request,params:Object.freeze(params)});
       await route.admission?.(admitted);
-      const recheck=async()=>{const current=await resolveAuthority(identity,scope,route.action,options.store);if(route.admission&&current.principalId!==authority.principalId){throw new AuthorityError('forbidden');}};
+      // A binding can change to an equally entitled principal. Every action
+      // must still belong to the identity admitted for this exact request.
+      const recheck=async(action:Action=route.action)=>{
+        const current=await resolveAuthority(identity,scope,action,options.store);
+        if(current.principalId!==authority.principalId){throw new AuthorityError('forbidden');}
+      };
       if (abort.signal.aborted) { throw new GatewayError(504, 'unknown'); }
       const body = route.method === 'POST' ? await readObject(request, limits.bodyBytes, abort.signal, route.parseBody) : null;
       if (abort.signal.aborted) { throw new GatewayError(504, 'unknown'); }
       await recheck();
       const context=Object.freeze({...admitted,body});
       const additional=await route.additionalActions?.(body,context)??[];
-      for(const action of additional){await resolveAuthority(identity,scope,action,options.store);}
+      for(const action of additional){await recheck(action);}
       const result = await route.handle(context);
-      try { await recheck();await route.disclosure?.(context);for(const action of additional){await resolveAuthority(identity,scope,action,options.store);} }
+      try {
+        await recheck();
+        await route.disclosure?.(context);
+        for(const action of additional){await recheck(action);}
+      }
       catch (error) { if (route.method === 'POST' && !route.disclosure) { throw new GatewayError(503, 'unknown'); } throw error; }
       if (abort.signal.aborted) { throw new GatewayError(504, 'unknown'); }
       const status=result instanceof GatewayReply||result instanceof SerializedJsonReply?result.status:200;
