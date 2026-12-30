@@ -1,4 +1,7 @@
 import {test,expect} from 'bun:test';
+import {mkdtemp,readFile,rm,symlink,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {type TransactionSQL} from 'bun';
 import {requireDatabaseTarget,requireStartupPassword} from '../src/core-startup.ts';
 import {generateKeyPairSync,randomBytes} from 'node:crypto';
@@ -64,4 +67,58 @@ test('startup and initialization require the pinned connected server identity an
    await expect(probe(invalid)).rejects.toThrow('startup_target_invalid');
   }
  }
+ await checkPrivateTemplates();
 });
+
+// Exercise only the name, occupancy and HBA fragments. No server, credentials
+// or Docker daemon are needed, and the script never sees a real data volume.
+async function checkPrivateTemplates(){
+ const load=async(name:string)=>Bun.YAML.parse(await Bun.file(new URL('../deployment/compose.'+name+'.yaml',import.meta.url)).text()) as {
+  services:Record<string,{profiles:string[];command:string[];network_mode:string;volumes:{type:string;bind?:{create_host_path:boolean}}[]}>;
+  volumes:{data:{external:boolean}};
+ };
+ const fresh=await load('fresh-volume'),normal=await load('private');
+ expect(Object.keys(fresh.services)).toEqual(['prepare']);
+ expect(Object.keys(normal.services)).toEqual(['db','initialize','core','relay']);
+ expect(normal.services.initialize!.profiles).toEqual(['fresh-init']);
+ expect(normal.services.core!.profiles).toEqual(['serve']);
+ expect(normal.services.relay!.profiles).toEqual(['serve']);
+ for(const spec of [fresh,normal]){
+  expect(spec.volumes.data.external).toBe(true);
+  for(const [name,service] of Object.entries(spec.services)){
+   expect(service.profiles.length).toBeGreaterThan(0);
+   expect(service.network_mode).toBe(name==='db'||name==='prepare'?'none':'service:db');
+   expect(['build','ports','environment','env_file','privileged'].some(key=>Object.hasOwn(service,key))).toBe(false);
+   for(const mount of service.volumes){if(mount.type==='bind'){expect(mount.bind?.create_host_path).toBe(false);}}
+  }
+ }
+ const body=fresh.services.prepare!.command[0]!.replaceAll('$$','$');
+ function fragment(start:string,end:string){
+  const i=body.indexOf(start),j=body.indexOf(end,i);
+  if(i===-1||j<=i){throw new Error('missing guard');}
+  return body.slice(i,j);
+ }
+ const guard=['data=$2',fragment('database=$1','[ "$(id -u)'),
+  fragment('for entry in','[ -f "$password"'),fragment("printf '%s\\n' 'local all postgres peer'",'/usr/local/bin/pg_ctl')].join('\n');
+ expect(guard).not.toMatch(/initdb|pg_ctl|createdb/);
+ const path=await mkdtemp(join(tmpdir(),'private-volume-')),hba=join(path,'pg_hba.conf');
+ const run=(name:string)=>Bun.spawnSync(['/bin/sh','-euc',guard,'check',name,path],{env:{PATH:'/usr/bin:/bin'},stdout:'pipe',stderr:'pipe',timeout:2000});
+ try{
+  for(const name of ['all','replication','sameuser','samerole','samegroup','allura_private']){
+   expect(run(name).exitCode).toBe(0);
+   expect(await readFile(hba,'utf8')).toBe('local all postgres peer\nhost "'+name+'" postgres,allura_app,allura_startup 127.0.0.1/32 scram-sha-256\n');
+   await rm(hba);
+  }
+  for(const name of ['postgres','template0','template1','a b','bad\nname','secret" all','a'.repeat(64)]){
+   expect(run(name).exitCode).toBe(1);
+  }
+  for(const entry of ['PG_VERSION','.hidden','..hidden']){
+   const file=join(path,entry);await writeFile(file,'preserved');
+   expect(run('allura_private').exitCode).toBe(1);
+   expect(await readFile(file,'utf8')).toBe('preserved');await rm(file);
+  }
+  await symlink('missing',join(path,'.broken'));
+  expect(run('allura_private').exitCode).toBe(1);
+  expect(await Bun.file(hba).exists()).toBe(false);
+ }finally{await rm(path,{recursive:true,force:true});}
+}
