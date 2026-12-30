@@ -2,6 +2,12 @@ import {type Action,type Scope} from './authority.ts';
 // A stale browser can't act as a different signed-in person. This assertion
 // only narrows a server-authenticated request. It never supplies an identity.
 export const DASHBOARD_EXPECTED_PRINCIPAL='X-Allura-Expected-Principal';
+// Labels are displayed next to immutable IDs. Reject hidden direction
+// changes, control characters, invalid scalars and invisible line breaks.
+export function validWorkspaceName(value:unknown):value is string{
+ return typeof value==='string'&&value.length>0&&value.length<=200&&value===value.trim()&&
+  !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)&&new TextEncoder().encode(value).length<=200;
+}
 const commands=new Set([
  '/api/access','/api/apps/configure','/api/devices/command','/api/index/drain','/api/memory/delete',
  '/api/projection/authorize','/api/projection/process','/api/projection/revoke',

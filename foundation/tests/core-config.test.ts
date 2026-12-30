@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {type TransactionSQL} from 'bun';
 import {requireDatabaseTarget,requireStartupPassword} from '../src/core-startup.ts';
-import {generateKeyPairSync,randomBytes} from 'node:crypto';
+import {createHash,generateKeyPairSync,randomBytes} from 'node:crypto';
 import {privateJson} from '../src/private-plan.ts';
 import {parseCoreConfig,privateCoreProfile} from '../src/core-config.ts';
 const {publicKey,privateKey}=generateKeyPairSync('rsa',{modulusLength:2048});
@@ -20,6 +20,29 @@ test('core configuration binds loopback restricted login explicit origin and pub
  const scanner={leaseKeyRevision:'lease-1',redactionKeyRevision:'redaction-1'},tls={certificateFile:'/fixture/cert.pem',privateKeyFile:'/fixture/key.pem'},env={...environment,ALLURA_BUMBLEBEE_LEASE_KEY:randomBytes(32).toString('base64url'),ALLURA_BUMBLEBEE_REDACTION_KEY:randomBytes(32).toString('base64url')};const enabled=parseCoreConfig({...config,scanner,tls},env);expect(enabled.scanner?.keyRevision).toBe('lease-1');expect(enabled.scanner?.redactionKeyRevision).toBe('redaction-1');expect(enabled.scanner?.leaseKey.length).toBe(32);expect(enabled.tls).toEqual(tls);expect(parseCoreConfig(config,environment).scanner).toBeUndefined();
  const profile={...config,tls,port:6488};
  expect(privateCoreProfile(profile)).toMatchObject({port:6488,origin:config.origin,tls});
+ const groupId='allura-private',workspaceId='abcd1234-1111-4111-8111-111111111111',workspaceName='Équipe 🌊';
+ const tuple=['allura-private-workspace-v1',groupId,workspaceId,workspaceName],text=JSON.stringify(tuple);
+ const pin=(s:string)=>({...profile,workspaceLabelSha256:createHash('sha256').update(s).digest('hex')});
+ const served=(s:string)=>({...environment,ALLURA_WORKSPACE_LABEL_B64URL:Buffer.from(s).toString('base64url')});
+ expect(parseCoreConfig(profile,environment)).not.toHaveProperty('workspaceLabel');
+ expect(parseCoreConfig(pin(text),served(text)).workspaceLabel).toEqual({groupId,workspaceId,workspaceName});
+ expect(privateCoreProfile(pin(text)).workspaceLabelSha256).toBe(pin(text).workspaceLabelSha256);
+ expect(JSON.stringify(privateCoreProfile(pin(text)))).not.toContain(workspaceName);
+ for(const workspaceLabelSha256 of [null,undefined,13,'0'.repeat(63),'F'.repeat(64)]){
+  expect(()=>privateCoreProfile({...profile,workspaceLabelSha256})).toThrow();
+ }
+ for(const bad of [tuple.slice(0,3),[...tuple,1],['other',...tuple.slice(1)],
+  [tuple[0],'ALLURA-X',workspaceId,workspaceName],[tuple[0],groupId,workspaceId.toUpperCase(),workspaceName],
+  ...['',' padded','a\u202eb','a\nb','à'.repeat(101),null,42].map(name=>[...tuple.slice(0,3),name])]){
+  const malformed=JSON.stringify(bad);
+  expect(()=>parseCoreConfig(pin(malformed),served(malformed))).toThrow('core_configuration_invalid');
+ }
+ const machine={origin:'http://127.0.0.1:6500',port:6500,mode:'machine-only'};
+ for(const [raw,variables] of [
+  [profile,served(text)],[pin(text),environment],[pin(text),served(text.replace(workspaceName,'Other'))],
+  [pin(' '+text),served(' '+text)],[pin(text),{...environment,ALLURA_WORKSPACE_LABEL_B64URL:served(text).ALLURA_WORKSPACE_LABEL_B64URL+'='}],
+  [machine,served(text)],[{...machine,workspaceLabelSha256:pin(text).workspaceLabelSha256},served(text)],
+ ] as const){expect(()=>parseCoreConfig(raw,variables)).toThrow('core_configuration_invalid');}
  for(const denied of [config,{...profile,port:5432},{...profile,port:0},{...profile,mode:'machine-only'},
   {...profile,origin:'http://core.invalid'},{...profile,scanner},{...profile,issuer:'https://other.invalid'}]){
   expect(()=>privateCoreProfile(denied)).toThrow();
