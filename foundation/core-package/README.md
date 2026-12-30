@@ -90,9 +90,9 @@ Use the trusted host's start action for `device-begin` from the packed consumer'
 
 Use the same authorized device, tenant and workspace to check the capture receipt by its `receipt_id`. Verify the `event_id`, device principal, digest and accepted state. A lost reply requires reconciliation under the original key and unchanged payload. Never turn an uncertain result into a second capture.
 
-The device has a separate identity. Its human owner may lack access to the raw evidence. Send the verified event and receipt references only through the approved private channel to the workspace owner or another already entitled proposer with evidence access. Include the intended audience, the device identity, the reason for review and any unresolved delivery state. Do not copy evidence into an unauthorized channel.
+The device has a separate identity. Its human owner may lack access to the raw evidence. After checking the receipt, the capture operator can hand off a single event reference to an already entitled proposer through the approved private channel. Agree on the intended audience and reason for review. Keep the receipt with the device operator and stop on uncertain delivery.
 
-The proposer verifies the source and audience. If the source cannot be verified, stop. Enter the **event UUID** as evidence for either operation. A receipt UUID cannot substitute for the event UUID.
+In **Choose evidence**, paste only `allura-evidence-v1 <group_id> <workspace_id> <event_id>` with those three values replaced from the verified receipt. Use single spaces, lowercase UUIDs and no brackets. Select **Check evidence**, verify the event, source and audience, then choose **Use this event**. Check any shortened excerpt against the full authorized source. If the source cannot be verified, stop. For manual entry use the **event UUID**. A receipt UUID cannot substitute for the event UUID.
 
 * **New knowledge.** Open **Review changes** and use **Draft a proposal**. This form has no base record.
 * **Correction to an existing policy.** Open **Company Knowledge**, select the current record and use **Propose a correction**. Enter the corrected text, evidence and reason. Verify the selected base ID and version under **Review correction** before submission. Stop if the record has changed.

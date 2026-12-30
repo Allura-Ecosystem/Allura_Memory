@@ -13,7 +13,7 @@ import {ProjectionPanel} from './projection-panel.tsx';
 import {AppsPanel} from './apps-panel.tsx';
 import {DashboardTransport,DashboardError,parseDashboardPair} from '../src/dashboard-transport.ts';
 import {DASHBOARD_ROUTES,parseDashboardLocation} from '../src/dashboard-contract.ts';
-import {readDashboardContext,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,type DashboardSession} from '../src/dashboard-view.ts';
+import {readDashboardContext,readDashboardSource,sameDashboardAccess,dashboardRows,dashboardNotice,knowledgeQuery,type DashboardSession} from '../src/dashboard-view.ts';
 import '@fontsource/ibm-plex-sans/latin-400.css';
 import '@fontsource/ibm-plex-sans/latin-600.css';
 import '@fontsource/ibm-plex-mono/latin-400.css';
@@ -130,6 +130,15 @@ function App(){
   return {current,request};
  }
  const invoke=async(path:string,body?:Row)=>(await authorize()).request(path,body);
+ async function checkSource(reference:string){
+  const id=generation.current,{current,request}=await authorize();
+  const access=current.actions.includes('evidence:read')?'workspace':'limited';
+  const result=await request('/api/dashboard/source',{reference,access});
+  if(id!==generation.current||active!==client.current){throw new DashboardError('stale');}
+  // A cookie or grant can change while a verified reply is in flight.
+  const verified=await authorize();
+  return readDashboardSource(result,verified.current,reference);
+ }
  async function load(target=page,cursor?:string,manual=false){
   if(!active||active!==client.current||!session){return false;}clear();const id=generation.current;setBusy(true);setNotice('Loading…');
   try{const {current,request}=await authorize(manual);if(id!==generation.current){return false;}
@@ -231,8 +240,8 @@ function App(){
     {page==='settings'&&<section><h2>Current workspace access</h2><p>No role switch or browser control can grant access. Access changes require the governed consent and independent-administrator workflow.</p><Json value={session}/><p>Work Board, runs and resource telemetry are unavailable; their deferred backends are not adopted.</p></section>}
     {verified&&page==='graph'&&<MemoryMap key={`${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}`} invoke={invoke} canEvidence={can('evidence:read')} focus={focus}/>}
     {verified&&['apps','settings','curator'].includes(page)&&<AppsPanel key={`apps-${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}/${appId??'all'}`} invoke={invoke} navigate={navigate} scope={session.scope} actorId={session.principalId} selected={appId} manage={page==='settings'} admin={can('workspace:grants:manage')}/>}
-    {page==='curator'&&can('proposal:write')&&<ProposalComposer key={`proposal-${generation.current}`} disabled={busy} mutate={mutate} scopeLabel={`${session.scope.groupId} / ${session.scope.workspaceId}`}/>}
-    {page==='memories'&&detail&&can('proposal:write')&&<ProposalComposer key={`correction-${detail.id}-${detail.version}`} disabled={busy||detail.lifecycle!=='current'} memory={detail} mutate={mutate} scopeLabel={`${session.scope.groupId} / ${session.scope.workspaceId}`}/>}
+    {page==='curator'&&can('proposal:write')&&<ProposalComposer key={`proposal-${generation.current}`} disabled={busy} mutate={mutate} session={session} checkSource={checkSource}/>}
+    {page==='memories'&&detail&&can('proposal:write')&&<ProposalComposer key={`correction-${generation.current}-${detail.id}-${detail.version}`} disabled={busy||detail.lifecycle!=='current'} memory={detail} mutate={mutate} session={session} checkSource={checkSource}/>}
     {page==='audit'&&<section><h2>Authorized operation observations</h2><p>At most100 recent scope-bound observations. This is not the entire audit history.</p>{records.length?<Json value={records}/>:<p>{model===null?'Observations not loaded.':'No observations returned.'}</p>}<button disabled={busy||!records.length} onClick={()=>{const id=generation.current;void invoke('/api/operations',{limit:100}).then(value=>{if(id!==generation.current){return;}const snapshot=dashboardRows('audit',value),url=URL.createObjectURL(new Blob([JSON.stringify({scope:session.scope,observations:snapshot},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='allura-observations.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}).catch(error=>{if(id===generation.current){failure(error);}});}}>Export visible observations</button></section>}
     {verified&&page==='audit'&&can('audit:read')&&<ProjectionPanel key={`projection-${session.scope.workspaceId}-${generation.current}`} invoke={invoke} admin={can('workspace:grants:manage')}/>}
     {page==='embeddings'&&<section><h2>Observed search readiness</h2>{model?<Json value={model}/>:<p>Health unknown until a successful authorized probe.</p>}<Confirm title="Run one bounded indexing job" label="Review indexing action" disabled={busy||!can('proposal:write')} confirm={()=>mutate('/api/index/drain',{})}><p>Run at most one queued job. An empty result is not proof that all content is searchable.</p></Confirm></section>}

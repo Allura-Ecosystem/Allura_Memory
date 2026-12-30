@@ -7,6 +7,12 @@ test('dashboard transport never redirects retries or accepts secret-bearing fore
  try{const origin=`http://127.0.0.1:${server.port}`,client=new DashboardTransport(origin,scope(),()=>{});await expect(client.request('/api/dashboard/context')).rejects.toMatchObject({code:'unknown'});expect(reads).toBe(1);
  for(const route of ['/secret-target','https://evil.invalid/api/memory/list','//evil.invalid','/api/memory/list?group_id=allura-other','/api/access#fragment']){await expect(client.request(route,{})).rejects.toMatchObject({code:'invalid'});}expect(reads).toBe(1);
  await expect(client.request('/api/dashboard/source',{reference:'never transmit a reference without a bound principal'})).rejects.toMatchObject({code:'invalid'});
+ const selected=scope(),foreign=`allura-evidence-v1 ${selected.groupId} ${randomUUID()} ${randomUUID()}`;
+ client.setScope(selected);
+ const access='limited',reference=`allura-evidence-v1 ${selected.groupId} ${selected.workspaceId} ${randomUUID()}`;
+ for(const body of [{reference:foreign,access},{reference,access,token:'do not send'},{reference,access,toJSON:()=>({reference:foreign,access})}]){
+  await expect(client.request('/api/dashboard/source',body,randomUUID())).rejects.toMatchObject({code:'invalid'});
+ }
  expect(reads).toBe(1);
  for(const endpoint of ['https://name:secret@example.invalid','https://example.invalid?secret=x','http://remote.invalid','https://example.invalid/path']){expect(()=>new DashboardTransport(endpoint,scope(),()=>{})).toThrow('dashboard_invalid');}
  expect(()=>new DashboardTransport(origin,{...scope(),groupId:'foreign'},()=>{})).toThrow('dashboard_invalid');expect(()=>new DashboardTransport(origin,scope(),()=>{},{timeoutMs:0})).toThrow('dashboard_invalid');client.close();

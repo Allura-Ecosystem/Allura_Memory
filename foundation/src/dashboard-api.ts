@@ -1,5 +1,5 @@
 import {type SQL} from 'bun';
-import {actions,allowedRoleAction,AuthorityError} from './authority.ts';
+import {actions,allowedRoleAction,AuthorityError,resolveAuthority} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
 import {type Route} from './gateway.ts';
 import {DecisionError} from './decisions.ts';
@@ -38,6 +38,14 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
   admission:async c=>{
    if(c.request.headers.get(DASHBOARD_EXPECTED_PRINCIPAL)!==c.authority.principalId){throw new AuthorityError('forbidden');}
   },
+  // A read has no uncertain commit. Preserve denial through disclosure so
+  // the transport clears the old session even after a successful lookup.
+  disclosure:async c=>{
+   const current=await resolveAuthority(c.identity,c.scope,'proposal:write',new DatabaseStore(sql));
+   if(current.principalId!==c.authority.principalId||current.principalId!==c.request.headers.get(DASHBOARD_EXPECTED_PRINCIPAL)){
+    throw new AuthorityError('forbidden');
+   }
+  },
   parseBody:text=>{
    if(text.length>256){throw new DecisionError('invalid');}
    const body=JSON.parse(text);
@@ -61,11 +69,11 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array):Route[]{
     }
     const [source]=await tx`WITH eligible AS MATERIALIZED (
       SELECT allura.proposal_source(${groupId},${workspaceId}::uuid,${eventId}::uuid) AS item
-    ) SELECT left(item->'payload'->>'content',256) AS preview,
-       length(item->'payload'->>'content')>256 AS truncated
+    ) SELECT item->'payload'->>'content' AS content
       FROM eligible WHERE jsonb_typeof(item->'payload'->'content')='string'`;
-    if(!source||!source.preview.trim()){throw new DecisionError('not_found');}
-    return {reference,principalId,access,preview:source.preview,truncated:source.truncated};
+    if(typeof source?.content!=='string'||!source.content.trim()){throw new DecisionError('not_found');}
+    const preview=Array.from(source.content.trimStart()).slice(0,256).join('');
+    return {reference,principalId,access,preview,truncated:preview!==source.content};
    });
   }},
  {path:'/api/dashboard/proposals',method:'POST',identity:'human',action:'review:read',handle:async c=>{

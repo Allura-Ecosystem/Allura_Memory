@@ -2,6 +2,9 @@ import {test,expect} from 'bun:test';
 import {randomBytes,randomUUID} from 'node:crypto';
 import {fixture} from './lifecycle-fixture.ts';
 import {createCoreGateway} from '../src/core-api.ts';
+import {bindDashboardPrincipal,createDashboardRoutes} from '../src/dashboard-api.ts';
+import {createGateway} from '../src/gateway.ts';
+import {DatabaseStore} from '../src/persistence.ts';
 import {loadLocalEmbedder} from '../src/embedding.ts';
 import {submitProposal} from '../src/proposals.ts';
 import {capture} from '../src/capture.ts';
@@ -63,6 +66,9 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   const visible=await source('author','workspace');
   expect(visible.headers.get('cache-control')).toBe('no-store');
   expect(await visible.json()).toEqual({reference,principalId:f.ids.author,access:'workspace',preview:request.content,truncated:false});
+  const padded=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{content:' '.repeat(256)+'Visible after indentation',idempotency_key:randomUUID()}));
+  const paddedRef=reference.replace(receipt.event_id,padded.event_id);
+  expect(await (await source('author','workspace',paddedRef)).json()).toEqual({reference:paddedRef,principalId:f.ids.author,access:'workspace',preview:'Visible after indentation',truncated:true});
   const a=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'x'.repeat(500),assertionKind:'observation',evidenceIds:[receipt.event_id]});await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Second real proposal',assertionKind:'observation',evidenceIds:[receipt.event_id]});
   const queue=await(await post('proposals',{limit:1})).json() as {items:Record<string,unknown>[];hasMore:boolean};expect(queue.items).toHaveLength(1);expect(queue.hasMore).toBe(true);
   expect(await (await source('curator','limited')).json()).toEqual({reference,principalId:f.ids.curator,access:'limited',preview:request.content,truncated:false});
@@ -78,6 +84,32 @@ test('dashboard queue uses actual RLS current proposals without weakening machin
   expect((await post('proposals',{limit:2,cursor})).status).toBe(400);
   expect((await post('proposals',{limit:1,cursor},'reviewer')).status).toBe(400);
   expect((await post('proposals',{limit:1,cursor},'viewer')).status).toBe(403);
+  // Insert the change at the disclosure boundary, after real SQL has returned.
+  const read=createDashboardRoutes(f.app).find(r=>r.path==='/api/dashboard/source')!,store=new DatabaseStore(f.app);
+  for(const transition of ['principal','grant']){
+   let completed=false;
+   const handler=createGateway({human:f.humanConfig,origin,store,machineLookup:d=>store.lookupMachine(d),
+    routes:[bindDashboardPrincipal({...read,handle:async context=>{
+     const result=await read.handle(context);
+     if(transition==='principal'){
+      await f.owner`UPDATE allura.identity_bindings SET principal_id=${f.ids.reviewer}::uuid WHERE principal_id=${f.ids.curator}::uuid`;
+     }else{
+      await f.owner`UPDATE allura.workspace_grants SET role='curator' WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.author}::uuid`;
+     }
+     completed=true;return result;
+    }})]});
+   const who=transition==='principal'?'curator':'author';
+   const denied=await handler(new Request(url('source'),{method:'POST',headers:{...headers(who),'X-Allura-Expected-Principal':f.ids[who]},
+    body:JSON.stringify({reference,access:who==='curator'?'limited':'workspace'})}));
+   expect(completed).toBe(true);
+   expect(denied.status).toBe(403);
+   expect(await denied.json()).toEqual({outcome:'forbidden'});
+   if(transition==='principal'){
+    await f.owner`UPDATE allura.identity_bindings SET principal_id=${f.ids.curator}::uuid WHERE issuer=${f.humanConfig.issuer} AND subject=${f.scope.groupId+':curator'}`;
+   }else{
+    await f.owner`UPDATE allura.workspace_grants SET role='workspace_admin' WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.author}::uuid`;
+   }
+  }
   expect((await fetch(url('proposals',f.foreignWorkspace),{method:'POST',headers:headers('curator'),body:JSON.stringify({limit:1,cursor})})).status).toBe(403);
   expect((await fetch(url('proposals',f.foreignWorkspace),{method:'POST',headers:headers('curator'),body:'{}'})).status).toBe(403);
   await f.owner`UPDATE allura.workspaces SET locked=true WHERE group_id=${f.scope.groupId} AND id=${f.scope.workspaceId}::uuid`;expect((await post('proposals',{})).status).toBe(403);

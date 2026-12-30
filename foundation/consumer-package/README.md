@@ -24,6 +24,8 @@ Capture confirms durable evidence, not approved knowledge. Keep the response's `
 
 For tool calls the request field is `id`, not `receipt_id`: `memory_get({id: capture.receipt_id, kind: 'receipt'})`. An evidence event or receipt ID sent to default semantic get returns `not_found`; this alone does not prove data loss. Receipt lookup is limited to the caller's own capture receipts and does not grant access to another principal's receipt. A receipt's `indexing` value is immutable capture-time state, not a live status probe.
 
+After the original device verifies the capture, no review has yet been requested by that save. To request review, agree on the audience with a proposer who has access to the evidence. In the trusted client, form one private reference with `['allura-evidence-v1', receipt.group_id, receipt.workspace_id, receipt.event_id].join(' ')`. Share only that line through the approved private channel. Never paste the receipt, token, key or evidence text into the dashboard's **Evidence reference** field. The proposer selects **Check evidence** and verifies the source before choosing **Use this event**. Selection does not submit or approve a proposal.
+
 `await client.search({query, status: 'all'})` explicitly includes eligible evidence as well as semantic results. Evidence content is limited to a 256-character preview; `contentTruncated: true` means omitted source text, not a retrieval failure. A match does not imply approval. A successful default search may return no results immediately after capture because no approved semantic version exists yet. Do not claim the full source was read from a truncated preview; request the source through an independently authorized path when the task needs it.
 
 ## Distinguish empty results from errors
