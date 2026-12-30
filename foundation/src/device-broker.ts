@@ -5,7 +5,7 @@ import {ConsumerError,type Outcome} from './consumer-client.js';
 import {parseHumanIdentity,verifyHumanProof} from './human-proof.js';
 import {PersistentDevice,type DeviceOptions,type DevicePin} from './device-client.js';
 import {SecretStoreError} from './device-secret-store.js';
-import {DEVICE_ACTIONS,DEVICE_LIMITS,type DeviceAction} from './device-contract.js';
+import {DEVICE_ACTIONS,DEVICE_LIMITS,deviceCommandOutput,type DeviceAction} from './device-contract.js';
 
 export type DeviceOperation =
  | Readonly<{operation:'device-begin';label:string;actions:readonly DeviceAction[]}>
@@ -78,10 +78,10 @@ export async function runDeviceCommand(options:ApprovedDeviceProfile,request:Dev
   const cli=fileURLToPath(new URL('./consumer-cli.js',import.meta.url));
   const child=spawn(process.execPath,[cli,operation],{env,stdio:['pipe','pipe','pipe','pipe'],timeout:15000,killSignal:'SIGKILL'});
   const channel=child.stdio[3] as Writable;
-  const chunks:Buffer[]=[];let size=0;
+  const stdout:Buffer[]=[],stderr:Buffer[]=[];let size=0;
   const done=new Promise<number|null>((resolve,reject)=>{
    child.once('error',reject);child.once('close',resolve);
-   for(const stream of [child.stdout,child.stderr]){
+   for(const [stream,chunks] of [[child.stdout,stdout],[child.stderr,stderr]] as const){
     stream!.on('data',(chunk:Buffer)=>{
      size+=chunk.length;
      if(size>16384){child.kill('SIGKILL');}else{chunks.push(chunk);}
@@ -92,11 +92,12 @@ export async function runDeviceCommand(options:ApprovedDeviceProfile,request:Dev
   child.stdin!.end(body);channel.end(proof,()=>proof.fill(0));
   const exit=await done;
   if(size>16384){throw new Error();}
-  const result=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  if(exit===1&&outcomes.includes(result.outcome)){throw new ConsumerError(result.outcome);}
-  if(exit!==0||!['pending','issued','rotated','revoked'].includes(result.outcome)||
+  const result=deviceCommandOutput(exit,stdout,stderr);
+  const failure=outcomes.find(outcome=>outcome===result.outcome);
+  if(exit===1&&failure){throw new ConsumerError(failure);}
+  if(exit!==0||typeof result.outcome!=='string'||!['pending','issued','rotated','revoked'].includes(result.outcome)||
    Object.keys(result).some(key=>!['outcome','enrollmentId','revision','deviceId','generation','expiresAt'].includes(key))){throw new Error();}
-  return result as Record<string,unknown>;
+  return result;
  }catch(error){throw error instanceof ConsumerError?error:new ConsumerError('unknown');}
  finally{proof.fill(0);}
 }

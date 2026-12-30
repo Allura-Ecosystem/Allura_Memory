@@ -12,6 +12,16 @@ export type DeviceCommand=
  | Readonly<{kind:'list'}>;
 function invalid():never{throw new Error('device_invalid');}
 function requireValid(value:unknown):asserts value{if(!value){invalid();}}
+// The CLI writes a success receipt only to stdout. On exit 1 its single
+// failure object is on stderr. Diagnostics can never supply a success.
+export function deviceCommandOutput(exit:number|null,stdout:readonly Buffer[],stderr:readonly Buffer[]){
+ requireValid(exit===0||(exit===1&&stdout.length===0));
+ try{
+  const value:unknown=JSON.parse(Buffer.concat(exit===0?stdout:stderr).toString('utf8'));
+  requireValid(value!==null&&typeof value==='object'&&!Array.isArray(value));
+  return value as Record<string,unknown>;
+ }catch{invalid();}
+}
 function exact(value:Record<string,unknown>,keys:readonly string[]):void{requireValid(Object.keys(value).length===keys.length+1&&Object.keys(value).every(k=>k==='kind'||keys.includes(k)));}
 function id(value:unknown):string{requireValid(typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value));return value;}
 function version(value:unknown):number{requireValid(typeof value==='number'&&Number.isSafeInteger(value)&&value>0);return value;}

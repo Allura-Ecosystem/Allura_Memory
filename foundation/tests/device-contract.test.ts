@@ -1,12 +1,20 @@
 import { expect, test } from 'bun:test';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { DEVICE_ACTIONS, DEVICE_LIMITS, deviceChallenge, parseDeviceCommand } from '../src/device-contract.ts';
+import { DEVICE_ACTIONS, DEVICE_LIMITS, deviceChallenge, deviceCommandOutput, parseDeviceCommand } from '../src/device-contract.ts';
 const secret=()=>randomBytes(32).toString('base64url');
 const begin=()=>({kind:'begin',label:'My workstation',challenge:secret(),actions:['memory:read','memory:capture'],operationKey:'enroll:1'});
 test('device commands preserve bounded typed immutable snapshots',()=>{
  const input=begin(),command=parseDeviceCommand(input);expect<unknown>(command).toEqual(input);expect(Object.isFrozen(command)).toBe(true);
  if(command.kind!=='begin'){throw new Error('wrong command');}expect(Object.isFrozen(command.actions)).toBe(true);input.actions.push('review:approve');expect(command.actions).toEqual(['memory:read','memory:capture']);
  const enrollmentId=randomUUID(),deviceId=randomUUID();
+ const success={outcome:'pending',enrollmentId,revision:1},receipt=Buffer.from(JSON.stringify(success)+'\n');
+ const warning=Buffer.from('Runtime diagnostic\n'),failure=Buffer.from('{"outcome":"unavailable"}\n');
+ expect(deviceCommandOutput(0,[receipt.subarray(0,5),receipt.subarray(5)],[warning])).toEqual(success);
+ expect(deviceCommandOutput(1,[],[failure])).toEqual({outcome:'unavailable'});
+ expect(()=>deviceCommandOutput(0,[],[receipt])).toThrow('device_invalid');
+ expect(()=>deviceCommandOutput(0,[warning,receipt],[])).toThrow('device_invalid');
+ expect(()=>deviceCommandOutput(1,[receipt],[failure])).toThrow('device_invalid');
+ expect(()=>deviceCommandOutput(null,[receipt],[])).toThrow('device_invalid');
  for(const value of [{kind:'approve',enrollmentId,expectedRevision:1,actions:['memory:read']},{kind:'complete',enrollmentId,verifier:secret(),token:secret()},{kind:'status',enrollmentId},{kind:'rotate',deviceId,expectedGeneration:1,token:secret(),operationKey:'rotation-1'},{kind:'revoke',deviceId,operationKey:'revoke-1'},{kind:'list'}]){expect<unknown>(parseDeviceCommand(value)).toEqual(value);}
  expect(DEVICE_LIMITS).toEqual({enrollmentSeconds:600,credentialSeconds:2592000,maxDevices:8,labelBytes:80});expect(Object.isFrozen(DEVICE_LIMITS)).toBe(true);expect(Object.isFrozen(DEVICE_ACTIONS)).toBe(true);
 });
