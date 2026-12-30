@@ -72,7 +72,7 @@ export function ProposalComposer({disabled,mutate,memory,session,checkSource}:Pr
   {memory?<label>Correction reason<textarea value={reason} disabled={submitted} onChange={e=>setReason(e.target.value)} maxLength={4000}/></label>:<label>Assertion kind<select value={kind} disabled={submitted} onChange={e=>setKind(e.target.value)}><option value="observation">Observation</option><option value="inference">Inference</option></select></label>}
   <Confirm title={memory?'Submit exact-base correction':'Submit pending proposal'} label={memory?'Review correction':'Review proposal'} disabled={disabled||submitted||checking||!valid} confirm={submit}
    attestation="I verified the full evidence and metadata for this review audience">
-   <p>Workspace <code>{scopeLabel}</code></p>
+   <p>Workspace {session.workspaceName&&<bdi>{session.workspaceName} </bdi>}<code>{scopeLabel}</code></p>
    {memory&&<><p>Base <code>{String(memory.id)}</code> · version {String(memory.version)}</p><p>{String(memory.content)}</p><p>Reason for change</p><p>{reason}</p></>}
    <p>Proposal version 1</p><p>{content}</p>
    <p>Evidence events</p><p>{ids.join(', ')}</p>

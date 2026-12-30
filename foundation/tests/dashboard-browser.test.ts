@@ -147,7 +147,7 @@ test('browser discards late inspector work and keeps evidence requests and rejec
  }finally{await b.close();}
 },90000);
 test('real browser reviews signed scoped evidence and preserves stale denial and responsive navigation',async()=>{
- const b=await operatorBrowser(),{f}=b;
+ const b=await operatorBrowser(undefined,'Lifecycle fixture'),{f}=b;
  try{
   const captured=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{content:'Verified handbook evidence <script>window.stolen=true</script>',idempotency_key:randomUUID()})) as {event_id:string};
   const proposal=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Handbook onboarding rule',assertionKind:'observation',evidenceIds:[captured.event_id]});
@@ -196,9 +196,12 @@ test('real browser reviews signed scoped evidence and preserves stale denial and
    await page.goto(data.origin+'/dashboard/memories?focus='+focused);
    const workspace=page.getByLabel('Workspace UUID'),open=page.getByRole('button',{name:'Open workspace',exact:true});
    const search=page.getByLabel('Search company knowledge'),history=page.getByLabel('Include immutable history');
+   const label=page.getByText('Lifecycle fixture',{exact:true});
+   await expect(label).toHaveCount(0);
    await page.getByLabel('Tenant namespace').fill(data.scope.groupId);
    await workspace.fill(data.scope.workspaceId);await open.click();
    await expect(page.getByRole('heading',{name:'Memory details'})).toBeVisible();
+   await expect(label).toBeVisible();
    const otherRequests:string[]=[];
    page.on('request',r=>{
     const url=new URL(r.url());
@@ -209,6 +212,7 @@ test('real browser reviews signed scoped evidence and preserves stale denial and
    expect((await sent).postDataJSON()).toMatchObject({query:'Handbook',history:true});
    await workspace.fill(data.other);await open.click();
    await expect(page.getByText('No records returned in this bounded result.',{exact:true})).toBeVisible();
+   await expect(label).toHaveCount(0);
    await expect(search).toHaveValue('');await expect(history).not.toBeChecked();
    expect(new URL(page.url()).search).toBe('');
    expect(otherRequests.some(r=>r.includes('/api/memory/list?'))).toBe(true);
@@ -231,6 +235,7 @@ test('real browser reviews signed scoped evidence and preserves stale denial and
    await page.getByRole('button',{name:'Refresh current view',exact:true}).click();
    await expect(page.getByLabel('Workspace status')).toContainText('Sign-in changed');
    expect(new URL(page.url()).search).toBe('');await expect(search).toHaveCount(0);expect(replay).toEqual([]);
+   await expect(label).toHaveCount(0);
    await open.click();await expect(page.getByText('Current role: viewer',{exact:true})).toBeVisible();
    await expect(page.getByLabel('Workspace status')).toHaveText('Fetched from the authorized service. Not a live stream.');
    expect(replay.map(url=>new URL(url).pathname)).toEqual(['/api/memory/list']);
@@ -264,6 +269,7 @@ test('real browser reviews signed scoped evidence and preserves stale denial and
    };
    expect(await checkFocus()).toBe(200);
    await expect(search).toHaveValue('Private visible-window draft');
+   await expect(label).toBeVisible();
    await context.clearCookies();
    expect(await page.evaluate('document.visibilityState')).toBe('visible');
    expect(await checkFocus()).toBe(401);
@@ -272,11 +278,28 @@ test('real browser reviews signed scoped evidence and preserves stale denial and
    await expect(search).toHaveCount(0);
    await expect(page.getByText('Handbook onboarding rule',{exact:true})).toHaveCount(0);
    expect(replay).toEqual([]);expect(errors).toEqual([]);
+   await expect(label).toHaveCount(0);
+
+   // A changed label also invalidates the old view before any query is replayed.
+   await signIn(data.tokens.viewer);
+   await page.getByLabel('Tenant namespace').fill(data.scope.groupId);
+   await workspace.fill(data.scope.workspaceId);await open.click();
+   await expect(page.getByRole('button',{name:'Refresh current view',exact:true})).toBeEnabled();
+   await expect(page.getByLabel('Workspace status')).toHaveText('Fetched from the authorized service. Not a live stream.');
+   await expect(label).toBeVisible();await search.fill('Old label private query');replay.length=0;
+   await page.route('**/api/dashboard/context?*',async route=>{
+    const response=await route.fetch();expect(response.status()).toBe(200);
+    await route.fulfill({response,json:{...await response.json(),workspaceName:'Unverified change'}});
+   },{times:1});
+   await page.getByRole('button',{name:'Refresh current view',exact:true}).click();
+   await expect(search).toHaveCount(0);await expect(label).toHaveCount(0);
+   await expect(page.getByText('Unverified change',{exact:true})).toHaveCount(0);
+   expect(replay).toEqual([]);expect(errors).toEqual([]);
   });expect(checks).toBeGreaterThanOrEqual(23);
  }finally{await b.close();}
 },90000);
 test('real operator drafts correction and exports only freshly authorized audit observations',async()=>{
- const b=await operatorBrowser(),{f}=b;
+ const b=await operatorBrowser(undefined,'Lifecycle fixture'),{f}=b;
  try{
   const captured=JSON.parse(await capture(f.app,f.identities.machine,f.scope,{content:'Operator source observation',metadata:{source:'private-metadata-marker'},idempotency_key:randomUUID()}));let approvedId='';let proposalId='';
   const checks=await b.run({...b.data,eventId:captured.event_id},{
@@ -313,6 +336,7 @@ test('real operator drafts correction and exports only freshly authorized audit 
    await use.focus();await page.keyboard.press('Enter');await expect(selected).toHaveValue(data.eventId);
    await expect(field).toHaveValue('');await expect(use).toHaveCount(0);expect(sourceReads).toBe(3);
    await page.getByLabel('Proposal summary',{exact:true}).fill('Operator submitted knowledge');await page.getByRole('button',{name:'Review proposal',exact:true}).click();
+   await expect(page.getByRole('alertdialog')).toContainText('Lifecycle fixture');
    await expect(page.getByRole('alertdialog')).toContainText('including ordinary curators');
    await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
    await page.getByRole('checkbox',{name:'I verified the full evidence and metadata for this review audience',exact:true}).check();
@@ -323,6 +347,7 @@ test('real operator drafts correction and exports only freshly authorized audit 
    await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
    await page.getByRole('checkbox',{name:'I verified the full evidence and metadata for this review audience',exact:true}).check();
    await expect(page.getByRole('alertdialog')).toContainText('More precise interpretation');
+   await expect(page.getByRole('alertdialog')).toContainText('Lifecycle fixture');
    await expect(page.getByRole('alertdialog')).toContainText('Proposal version 1');
    await expect(page.getByRole('alertdialog')).toContainText('Base '+baseId+' · version 1');
    await page.getByRole('button',{name:'Confirm decision',exact:true}).click();await expect(page.getByText('Server receipt',{exact:true})).toBeVisible();expect(await action('correction')).toBe(true);
@@ -338,6 +363,8 @@ test('real operator drafts correction and exports only freshly authorized audit 
    await page.getByLabel('Decision reason',{exact:true}).fill('Compare the old and proposed policy.');
    await page.getByRole('button',{name:'Review decision',exact:true}).click();
    const dialog=page.getByRole('alertdialog');
+   await expect(dialog).toContainText('Lifecycle fixture');
+   await expect(dialog).toContainText('Source actor IDs do not establish device ownership');
    await expect(dialog).toContainText('proposal version 1');await expect(dialog).toContainText('Approved base version 1');
    await expect(dialog).toContainText('More precise interpretation');await expect(dialog).toContainText('Operator corrected knowledge');
    await dialog.getByRole('button',{name:'Cancel',exact:true}).click();expect(await action('correction')).toBe(true);

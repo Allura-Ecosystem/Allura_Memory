@@ -101,7 +101,7 @@ function App(){
   // Only an explicit refresh may display reduced access in a new Home view.
   // Unmount the entire previous view before installing a new transport. Do
   // not follow its link, load records, or reuse a cursor, history or draft.
-  if(manual&&current.actions.every(action=>session.actions.includes(action))){
+  if(manual&&current.workspaceName===session.workspaceName&&current.actions.every(action=>session.actions.includes(action))){
    flushSync(()=>{
     resetWorkspace({keepLink:true});
     window.history.replaceState(null,'','/dashboard');
@@ -292,7 +292,9 @@ function App(){
   <form className="scope" onSubmit={e=>{e.preventDefault();void connect();}}><label>Tenant namespace<input ref={tenantInput} aria-describedby="scope-help scope-warning" onPaste={pasteScope} value={group} onChange={e=>{if(client.current||submittedScope){resetWorkspace();}setGroup(e.target.value);}} autoComplete="off" required/></label><label>Workspace UUID<input aria-describedby="scope-help scope-warning" onPaste={pasteScope} value={workspace} onChange={e=>{if(client.current||submittedScope){resetWorkspace();}setWorkspace(e.target.value);}} autoComplete="off" required/></label><button disabled={busy}>Open workspace</button>
    {(group||workspace||focus)&&<button type="button" onClick={closeWorkspace}>Close workspace</button>}
   </form>
-  {session&&<p className="scope-read"><strong>Active scope</strong> <code>{session.scope.groupId} / {session.scope.workspaceId}</code><br/><span>Identity: <code>{session.principalId}</code> · checked {session.observedAt}</span></p>}
+  {session&&<p className="scope-read"><strong>Active scope</strong>
+   {session.workspaceName&&<> · <bdi>{session.workspaceName}</bdi></>} <code>{session.scope.groupId} / {session.scope.workspaceId}</code>
+   <br/><span>Identity: <code>{session.principalId}</code> · checked {session.observedAt}</span></p>}
   {invalid?<section role="alert"><h2>Invalid navigation</h2><p>No record was selected. Fractional, malformed or ambiguous identifiers are rejected.</p><a href="/dashboard" onClick={e=>{e.preventDefault();navigate('/dashboard');}}>Return Home</a></section>:<Boundary key={page}>
    <p role={notice.startsWith('Access denied')?'alert':'status'} aria-label="Workspace status" aria-live="polite" aria-atomic="true">{notice}</p>
    {page==='settings'&&(session?verified:!busy)&&<AccessPanel key={accessEpoch} scope={submittedScope} principalId={session?.principalId} authorize={authorize} onLost={()=>{if(!client.current){lostSession();}}} onChanged={()=>resetWorkspace({keepAccessOutcome:true,keepSubmittedScope:true})}/>}
@@ -354,7 +356,7 @@ function App(){
         {base&&<><p>Approved base version {text(base.expectedBaseVersion)} · <code>{text(base.baseMemoryId)}</code></p>
          <p>Proposed change</p><p>{text(detail.summary)}</p><p>Reason for change</p><p>{text(base.rationale)}</p></>}
         <p>Decision reason</p><p>{rationale}</p>
-        <p>Workspace <code>{session.scope.groupId} / {session.scope.workspaceId}</code></p>
+        <p>Workspace {session.workspaceName&&<bdi>{session.workspaceName} </bdi>}<code>{session.scope.groupId} / {session.scope.workspaceId}</code></p>
         <p>Proposal <code>{text(detail.id)}</code> · {evidence.length} linked sources</p>
         <p>The server rechecks independence, entitlement and the reviewed version. A stale decision writes nothing.</p>
         <p>If you controlled a contributing device, cancel and ask a different eligible reviewer. Source actor IDs do not establish device ownership.</p>

@@ -70,9 +70,17 @@ The following plan illustrates field types. Replace placeholders with the separa
 }
 ```
 
+### Optional private workspace name
+
+For a new private installation, the operator can show participants the approved workspace name beside its routing IDs. Decide before accepting the plan. Without this option the dashboard shows IDs only. This does not create a directory, change a grant or select a workspace.
+
+1. Use the exact `groupId`, lowercase `workspaceId` and `workspaceName` intended for `first.json`. Use a single line of at most 200 UTF-8 bytes with no surrounding whitespace, control characters or hidden formatting. Privately encode `JSON.stringify(["allura-private-workspace-v1",groupId,workspaceId,workspaceName])` as UTF-8 with no final newline. The three variables stand for their actual string values.
+2. Set `workspaceLabelSha256` in `core.json` to the lowercase SHA-256 hex digest of these bytes. Place the same bytes, encoded as unpadded base64url, in `ALLURA_WORKSPACE_LABEL_B64URL` only in Core's restricted `app.env`. The encoding is reversible. Keep it out of relay plans, shell arguments, Compose interpolation, client configuration and logs.
+3. Recalculate `configSha256` over the final bytes of `core.json` for the installation and both relay plans. Verify exact agreement before collecting consent. Initialization rejects a mismatch with the accepted name or routing IDs. The serving process rejects missing or inconsistent counterparts. Preserve the approved files and verify their hashes again on every restart and restore.
+
 ### First sign-in and role check
 
-The identity administrator gives each participant a private card with the approved sign-in entry point, workspace name, tenant namespace, workspace UUID, their own principal UUID and role. Keep other people's subjects and the bootstrap file off the card. The current dashboard shows routing IDs. The name comes from the approved card. Never infer membership from a name alone.
+The identity administrator gives each participant a private card with the approved sign-in entry point, workspace name, tenant namespace, workspace UUID, their own principal UUID and role. Keep other people's subjects and the bootstrap file off the card. If configured, the name appears after access is verified. Compare it with the card and check both routing IDs. Stop if an expected name is missing or different. Never infer membership from a name alone.
 
 1. Complete the approved sign-in in your own account. Open `/dashboard` at the verified HTTPS origin. Enter **Tenant namespace** and **Workspace UUID** or paste the two values together, separated by a space. Choose **Open workspace**.
 2. Check **Active scope**, **Identity** and **Current role** against the card before starting work. A missing grant, changed identity or verification failure means stop and contact the identity administrator. Closing or hiding the workspace clears unsaved work. Keep your own approved references available privately.

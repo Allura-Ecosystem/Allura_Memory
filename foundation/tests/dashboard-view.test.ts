@@ -6,6 +6,17 @@ test('dashboard presentation binds current context and rejects malformed scope o
  const scope={groupId:'allura-view',workspaceId:randomUUID()},value={scope,kind:'human' as const,principalId:randomUUID(),role:'curator',actions:['memory:read','review:read'],observedAt:new Date().toISOString()};
  expect(readDashboardContext(value,scope)).toEqual(value);for(const bad of [{...value,scope:{...scope,workspaceId:randomUUID()}},{...value,kind:'machine'},{...value,role:'root'},{...value,actions:'memory:read'},{...value,principalId:'1.5'},{...value,observedAt:'yesterday'}]){expect(()=>readDashboardContext(bad,scope)).toThrow('dashboard_unknown');}
  expect(sameDashboardAccess(value,{...value,observedAt:new Date(0).toISOString(),actions:[...value.actions].reverse()})).toBe(true);
+ const named=readDashboardContext({...value,workspaceName:'North team'},scope);
+ expect(named.workspaceName).toBe('North team');
+ expect(sameDashboardAccess(named,{...named})).toBe(true);
+ expect(sameDashboardAccess(named,value)).toBe(false);
+ expect(sameDashboardAccess(value,named)).toBe(false);
+ expect(sameDashboardAccess(named,{...named,workspaceName:'South team'})).toBe(false);
+ for(const workspaceName of [null,'',' A','x\u202ey','x\ny','é'.repeat(101),['North team']]){
+  expect(()=>readDashboardContext({...value,workspaceName},scope)).toThrow('dashboard_unknown');
+ }
+ expect(()=>readDashboardContext({...value,workspaces:[scope]},scope)).toThrow('dashboard_unknown');
+ expect(()=>readDashboardContext({...value,scope:{...scope,workspaceName:'North team'}},scope)).toThrow('dashboard_unknown');
  for(const change of [{principalId:randomUUID()},{role:'viewer'},{scope:{...scope,workspaceId:randomUUID()}},{scope:{...scope,groupId:'allura-other'}},{actions:['memory:read']},{actions:['memory:read','proposal:write']},{actions:[...value.actions,'review:approve']}]){
   expect(sameDashboardAccess(value,{...value,...change})).toBe(false);
  }
