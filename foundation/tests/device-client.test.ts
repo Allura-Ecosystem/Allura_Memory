@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test';
-import {randomBytes,randomUUID} from 'node:crypto';
+import {generateKeyPairSync,randomBytes,randomUUID,sign} from 'node:crypto';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 import {type CallToolResult,type TextContent} from '@modelcontextprotocol/sdk/types.js';
@@ -30,8 +30,11 @@ test('persistent device reconciles lost responses using actual secure store HTTP
   }
   return local.embed(text,signal);
  }});
+ let deviceCommands=0;
  let drop=false,pause:{ready:()=>void;wait:Promise<void>}|undefined;
- const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:async request=>{const result=await gateway(request);
+ const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:async request=>{
+  if(request.url.includes('/api/devices/command')){deviceCommands++;}
+  const result=await gateway(request);
   if(request.url.includes('/api/agent/index/supervised-drain')){
    if(contended&&result.status===200){
     const value=await result.clone().json() as Record<string,unknown>;
@@ -133,22 +136,24 @@ test('persistent device reconciles lost responses using actual secure store HTTP
 
   // Run the exact packed host adapter and CLI, with a synthetic issuer behind
   // the one-use callback. The resulting profile must also work via stdio MCP.
-  const pairedOptions={...options,profileId:randomUUID()};
+  const human={issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,subject:f.scope.groupId+':curator',
+   keys:[{kid:'key',pem:String(f.humanConfig.keys.get('key')!.export({type:'spki',format:'pem'}))}]};
+  const pairedOptions={...options,profileId:randomUUID(),human};
   await writeFile(join(directory,'broker.mjs'),`
    import {runDeviceCommand} from '@allura/memory-consumer/device-broker';
    const chunks=[];for await(const b of process.stdin)chunks.push(b);
    const {options,request,assertion}=JSON.parse(Buffer.concat(chunks).toString());
    let calls=0;
    try{
-    const result=await runDeviceCommand(options,request,async scope=>{
+    const result=await runDeviceCommand(options,request,async (scope,expected)=>{
      if(++calls!==1||!['endpoint','groupId','workspaceId','profileId'].every(k=>scope[k]===options[k]))throw new Error();
+     if(!Object.isFrozen(scope)||!Object.isFrozen(expected)||!['issuer','audience','subject'].every(k=>expected[k]===options.human[k]))throw new Error();
      return assertion;
     });
     console.log(JSON.stringify({calls,result}));
    }catch(error){console.log(JSON.stringify({calls,result:{outcome:error.outcome??'unknown'}}));process.exitCode=1;}
   `);
-  const dispatch=async(request:DeviceOperation,scope=pairedOptions)=>{
-   const assertion=f.jwt('curator');
+  const dispatch=async(request:DeviceOperation,scope=pairedOptions,assertion=f.jwt('curator'))=>{
    const child=Bun.spawn([node,'broker.mjs'],{cwd:directory,env:platform.env,stdin:Buffer.from(JSON.stringify({options:scope,request,assertion})),stdout:'pipe',stderr:'pipe',timeout:15000});
    const [stdout,stderr,exit]=await Promise.all([new Response(child.stdout).text(),new Response(child.stderr).text(),child.exited]);
    const raw=await new LinuxDeviceSecretStore(pairedOptions,platform.env,true).read();
@@ -158,18 +163,47 @@ test('persistent device reconciles lost responses using actual secure store HTTP
    }
    protectedOutput(stdout,stderr);
    expect((stdout+stderr).includes(assertion)).toBe(false);expect(stderr).toBe('');
+   expect([scope.human.subject,scope.human.issuer,scope.human.keys[0]!.pem].some(v=>(stdout+stderr).includes(v))).toBe(false);
    return {exit,...JSON.parse(stdout)};
   };
   const begin={operation:'device-begin',label:'Bounded login',actions} as const;
   expect(await dispatch(begin,{...pairedOptions,endpoint:'https://other.invalid/mcp'})).toEqual({exit:1,calls:0,result:{outcome:'invalid'}});
+  const noDispatch=deviceCommands,denied={exit:1,calls:1,result:{outcome:'unauthenticated'}};
+  const store=new LinuxDeviceSecretStore(pairedOptions,platform.env,true);
+  for(const mismatch of [{issuer:'https://wrong.cloudflareaccess.com'},{audience:'another-app'},{subject:f.scope.groupId+':author'}]){
+   expect(await dispatch(begin,{...pairedOptions,human:{...human,...mismatch}})).toEqual(denied);
+  }
+  const invalid=f.jwt('curator').split('.');
+  invalid[2]=(invalid[2]!.startsWith('A')?'B':'A')+invalid[2]!.slice(1);
+  expect(await dispatch(begin,pairedOptions,invalid.join('.'))).toEqual(denied);
+  const expiredKey=generateKeyPairSync('rsa',{modulusLength:2048}),now=Math.floor(Date.now()/1000);
+  const data=[{alg:'RS256',kid:'key'},{iss:human.issuer,aud:human.audience,sub:human.subject,email:'curator@example.invalid',
+   type:'app',iat:now-600,exp:now-1}].map(v=>Buffer.from(JSON.stringify(v)).toString('base64url')).join('.');
+  const expired=data+'.'+sign('RSA-SHA256',Buffer.from(data),expiredKey.privateKey).toString('base64url');
+  const oldKey={kid:'key',pem:String(expiredKey.publicKey.export({type:'spki',format:'pem'}))};
+  expect(await dispatch(begin,{...pairedOptions,human:{...human,keys:[oldKey]}},expired)).toEqual(denied);
+  expect(deviceCommands).toBe(noDispatch);expect(await store.read()===null).toBe(true);
   const begun=await dispatch(begin);expect(begun.exit).toBe(0);expect(begun.calls).toBe(1);
   expect(begun.result.outcome).toBe('pending');
   const signed=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,'Sec-Fetch-Site':'same-origin','Cf-Access-Jwt-Assertion':f.jwt('author')},
    body:JSON.stringify({kind:'approve',enrollmentId:begun.result.enrollmentId,expectedRevision:begun.result.revision,actions})});
   expect(signed.status).toBe(200);
+  const pendingState=await store.read(),beforeResume=deviceCommands;
+  expect(pendingState!==null).toBe(true);
+  expect(await dispatch({operation:'device-resume'},pairedOptions,f.jwt('reviewer'))).toEqual(denied);
+  expect(deviceCommands).toBe(beforeResume);expect(await store.read()===pendingState).toBe(true);
   const paired=await dispatch({operation:'device-resume'});
   expect(paired.exit).toBe(0);expect(paired.calls).toBe(1);expect(paired.result.outcome).toBe('issued');
   const pin={deviceId:String(paired.result.deviceId),generation:Number(paired.result.generation)};
+  const legacyOptions={...pairedOptions,profileId:randomUUID()};
+  const legacyStore=new LinuxDeviceSecretStore(legacyOptions,platform.env,true),beforeLegacy=deviceCommands;
+  const oldPending=JSON.stringify({v:1,phase:'pending',command:{kind:'revoke',deviceId:pin.deviceId,operationKey:randomUUID()}});
+  await legacyStore.write(oldPending);
+  try{
+   await expect(new PersistentDevice(legacyOptions,platform.env).resume(f.jwt('curator'))).rejects.toThrow('conflict');
+   expect(await dispatch({operation:'device-resume',pin},legacyOptions)).toEqual({exit:1,calls:1,result:{outcome:'conflict'}});
+   expect(await legacyStore.read()===oldPending).toBe(true);expect(deviceCommands).toBe(beforeLegacy);
+  }finally{await legacyStore.clear();}
   const pairedEnv={...serviceEnv,ALLURA_PROFILE_ID:pairedOptions.profileId,ALLURA_DEVICE_ID:pin.deviceId,ALLURA_DEVICE_GENERATION:String(pin.generation)};
   // Both paired devices can index this approved version. Pause the first
   // worker's probe until the rival holds its lease. Release the rival only

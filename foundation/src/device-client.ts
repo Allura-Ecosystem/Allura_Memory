@@ -47,6 +47,9 @@ export class PersistentDevice{
  }
  async #resume(human:string,pin?:DevicePin|null):Promise<Record<string,unknown>>{
   const state=await this.#load();if(!state||state.phase!=='pending'){throw new ConsumerError('conflict');}const command=state.command;
+  // Older pending revokes lack a generation. Preserve the original
+  // operation and require reconciliation with the originating client.
+  if(command.kind==='revoke'&&!version(state.generation)){throw new ConsumerError('conflict');}
   if(pin!==undefined){
    if(command.kind==='rotate'||command.kind==='revoke'){
     const generation=command.kind==='rotate'?command.expectedGeneration:state.generation;

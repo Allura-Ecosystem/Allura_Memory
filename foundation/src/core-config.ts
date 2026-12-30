@@ -1,16 +1,10 @@
-import {createPublicKey,timingSafeEqual} from 'node:crypto';
+import {timingSafeEqual} from 'node:crypto';
 import {isAbsolute,normalize} from 'node:path';
 import {type BumblebeeScannerOptions} from './bumblebee-lease-api.ts';
-import {type HumanConfig} from './authentication.ts';
+import {parseHumanIdentity,type HumanConfig} from './human-proof.ts';
 export type EmbeddingConfig=Readonly<{provider:'openai';model:'text-embedding-3-small';dimensions:384}>;
 export type OAuthConfig=Readonly<{host:'127.0.0.1';port:number;issuer:string;resource:string;consentOrigin:string;client:Readonly<{clientId:string;name:string;redirectUris:readonly string[];actions:readonly string[]}>}>;
 export type CoreConfig={workCapability?:'work-plane-compatibility-v1';oauth?:OAuthConfig;host:'127.0.0.1';port:number;origin:string;mode:'human'|'machine-only';human:HumanConfig|undefined;databaseUrl:string;cursorKey:Uint8Array;embedding?:EmbeddingConfig;scanner?:BumblebeeScannerOptions;tls?:Readonly<{certificateFile:string;privateKeyFile:string}>};
-function parseHumanIdentity(input:Record<string,unknown>,origin:URL):HumanConfig{
-   if(origin.protocol!=='https:'||typeof input.issuer!=='string'||typeof input.audience!=='string'||!input.audience.trim()||input.audience.length>1024||!/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(input.issuer)||new URL(input.issuer).origin!==input.issuer){throw new Error();}
-   if(!Array.isArray(input.keys)||input.keys.length<1||input.keys.length>8){throw new Error();}const keys=new Map<string,ReturnType<typeof createPublicKey>>();
-   for(const entry of input.keys){if(!entry||typeof entry!=='object'||Object.keys(entry).length!==2||typeof entry.kid!=='string'||entry.kid.length<1||entry.kid.length>128||keys.has(entry.kid)||typeof entry.pem!=='string'||entry.pem.length>8192||!entry.pem.startsWith('-----BEGIN PUBLIC KEY-----')||!entry.pem.trimEnd().endsWith('-----END PUBLIC KEY-----')){throw new Error();}const key=createPublicKey(entry.pem);if(key.type!=='public'||key.asymmetricKeyType!=='rsa'||(key.asymmetricKeyDetails?.modulusLength??0)<2048){throw new Error();}keys.set(entry.kid,key);}
-   return {issuer:input.issuer,audience:input.audience,keys};
-  }
 function parseTlsPaths(input:Record<string,unknown>):NonNullable<CoreConfig['tls']>{
  const t=input.tls as Record<string,unknown>;if(!t||typeof t!=='object'||Array.isArray(t)||Object.keys(t).length!==2||Object.keys(t).some(k=>!['certificateFile','privateKeyFile'].includes(k))){throw new Error();}for(const v of Object.values(t)){if(typeof v!=='string'||v.length>4096||v.includes('\0')||!isAbsolute(v)||normalize(v)!==v){throw new Error();}}
  return {certificateFile:t.certificateFile as string,privateKeyFile:t.privateKeyFile as string};}
