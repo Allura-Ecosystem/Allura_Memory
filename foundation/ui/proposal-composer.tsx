@@ -6,10 +6,10 @@ import {DashboardError} from '../src/dashboard-transport.ts';
 import './forms.css';
 type Source=ReturnType<typeof readDashboardSource>;
 const audience='On submission, everyone with review:read in this workspace, including ordinary curators, can see the full linked captures, metadata and source authors before approval.';
-type Props={disabled:boolean;mutate:(path:string,body:DashboardRow)=>Promise<void>;memory?:DashboardRow;session:DashboardSession;checkSource:(reference:string)=>Promise<Source>;unsent?:RefObject<HTMLParagraphElement|null>|null};
-export function ProposalComposer({disabled,mutate,memory,session,checkSource,unsent}:Props){
+type Props={disabled:boolean;mutate:(path:string,body:DashboardRow)=>Promise<void>;memory?:DashboardRow;session:DashboardSession;checkSource:(reference:string)=>Promise<Source>;notice:{ref:RefObject<HTMLParagraphElement|null>;text:string}|null};
+export function ProposalComposer({disabled,mutate,memory,session,checkSource,notice}:Props){
  const [content,setContent]=useState(''),[evidence,setEvidence]=useState(''),[reason,setReason]=useState(''),[kind,setKind]=useState('observation'),[attempted,setAttempted]=useState(false);
- const submitted=attempted&&!unsent;
+ const submitted=attempted&&!notice;
  const [reference,setReference]=useState(''),[source,setSource]=useState<Source|null>(null),[checking,setChecking]=useState(false),[message,setMessage]=useState('');
  const epoch=useRef(0),scopeLabel=`${session.scope.groupId} / ${session.scope.workspaceId}`;
  const contentLabel=useId(),evidenceLabel=useId();
@@ -51,7 +51,7 @@ export function ProposalComposer({disabled,mutate,memory,session,checkSource,uns
  async function submit(){setAttempted(true);await mutate(memory?'/api/review/correction':'/api/review/submit',memory?{baseMemoryId:memory.id,expectedBaseVersion:String(memory.version),content,rationale:reason,evidenceIds:ids,operationKey:crypto.randomUUID()}:{summary:content,assertionKind:kind,evidenceIds:ids});}
  return <section aria-label={`${prefix} composer`} className="composer"><h2>{memory?'Propose a correction':'Draft a proposal'}</h2><p>{memory?'The selected immutable version remains current until a separately entitled independent human approves a valid correction.':'Use evidence already captured by a paired device or agent. Draft submission is not approval.'}</p>
   <p>{audience} A different eligible human must decide. Workspace readers see approved knowledge.</p>
-  {unsent&&<p ref={unsent} role="status" tabIndex={-1} className="recovery-focus">No proposal was sent. Your access was verified, but the submission check was missing or invalid. Your draft is still editable here. Ask the operator to check the proposal revision header before confirming again.</p>}
+  {notice&&<p ref={notice.ref} role="status" tabIndex={-1} className="recovery-focus">{notice.text}</p>}
   {memory&&<p>Correcting version {String(memory.version)} of <code>{String(memory.id)}</code>.</p>}
   <label><span id={contentLabel}>{prefix} {memory?'text':'summary'}</span><textarea aria-labelledby={contentLabel} value={content} disabled={submitted} onChange={e=>setContent(e.target.value)} maxLength={12000}/></label>
   <section aria-label="Choose evidence">

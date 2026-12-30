@@ -144,6 +144,18 @@ test('browser discards late inspector work and keeps evidence requests and rejec
    await expect(items).toHaveCount(20);
    await page.getByLabel('Proposal summary',{exact:true}).fill(title);
    await page.getByLabel('Proposal evidence UUIDs',{exact:true}).fill(source);
+   // A definitive refusal unlocks this draft only. Confirm again by hand
+   // before exercising the lost-reply path on a separate submission.
+   await page.route('**/api/review/submit?*',route=>route.fulfill({status:400,json:{outcome:'invalid'}}),{times:1});
+   await attempt();
+   const refused=page.getByRole('region',{name:'Proposal composer'}).getByText('Proposal not accepted.');
+   await expect(refused).toBeFocused();await expect(refused).toBeInViewport({ratio:1});
+   await page.keyboard.press('Tab');
+   const summary=page.getByLabel('Proposal summary',{exact:true});
+   await expect(summary).toBeFocused();await expect(summary).toHaveValue(title);
+   await expect(page.getByLabel('Proposal evidence UUIDs',{exact:true})).toHaveValue(source);
+   await expect(review).toBeEnabled();expect(submitted).toBe(0);
+   await summary.fill(title+' revised');await expect(summary).toHaveValue(title+' revised');await summary.fill(title);
    await page.getByRole('button',{name:'Review proposal',exact:true}).click();
    await expect(page.getByRole('alertdialog')).toContainText('including ordinary curators');
    await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
@@ -391,6 +403,15 @@ test('real operator drafts correction and exports only freshly authorized audit 
    await expect(page.getByRole('alertdialog')).toContainText('Lifecycle fixture');
    await expect(page.getByRole('alertdialog')).toContainText('Proposal version 1');
    await expect(page.getByRole('alertdialog')).toContainText('Base '+baseId+' · version 1');
+   await page.route('**/api/review/correction?*',route=>route.fulfill({status:429,json:{outcome:'unavailable'}}),{times:1});
+   await page.getByRole('button',{name:'Confirm decision',exact:true}).click();
+   await expect(page.getByRole('region',{name:'Correction composer'}).getByText('Proposal not accepted.')).toBeFocused();
+   await expect(page.getByLabel('Correction text',{exact:true})).toHaveValue('Operator corrected knowledge');
+   await expect(page.getByLabel('Correction reason',{exact:true})).toHaveValue('More precise interpretation');
+   await expect(page.getByLabel('Correction evidence UUIDs',{exact:true})).toHaveValue(data.eventId);
+   await page.getByRole('button',{name:'Review correction',exact:true}).click();
+   await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
+   await page.getByRole('checkbox',{name:'I verified the full evidence and metadata for this review audience',exact:true}).check();
    await page.getByRole('button',{name:'Confirm decision',exact:true}).click();await expect(page.getByText('Server receipt',{exact:true})).toBeVisible();expect(await action('correction')).toBe(true);
    await page.getByRole('link',{name:'Audit & Operations',exact:true}).click();const downloadPromise=page.waitForEvent('download');await page.getByRole('button',{name:'Export visible observations',exact:true}).click();const download=await downloadPromise,exportPath=path.join(data.dir,'observations.json');await download.saveAs(exportPath);const result=JSON.parse(await fs.readFile(exportPath,'utf8'));expect(result.scope).toEqual(data.scope);expect(result.observations.length).toBeGreaterThan(0);
    let exportsAfterChange=0;

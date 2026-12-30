@@ -39,13 +39,14 @@ function App(){
  function holdReview(value:ReviewRequest|null){pendingRef.current=value;setPendingReview(value);setMatches(null);}
  const [verified,setVerified]=useState(false),tenantInput=useRef<HTMLInputElement>(null);
  const lookup=useRef<HTMLButtonElement>(null),reviewHeading=useRef<HTMLHeadingElement>(null),draftMessage=useRef<HTMLParagraphElement>(null);
- const [recovery,setRecovery]=useState<{id:number;target:'tenant'|'review'|'draft'}|null>(null);
+ const [recovery,setRecovery]=useState<{id:number;target:'tenant'|'review'}|{id:number;target:'draft';message:string}|null>(null);
  // Draft fields can temporarily pair one tenant with another workspace.
  // Only an explicit Open workspace submission can supply an access scope.
  const [submittedScope,setSubmittedScope]=useState<Session['scope']|null>(null);
  const [accessEpoch,setAccessEpoch]=useState(0),opening=useRef<string|null>(null);
  const skipHomeLoad=useRef<DashboardTransport|null>(null);
  const client=useRef<DashboardTransport|null>(null),generation=useRef(0),menu=useRef<HTMLDetailsElement>(null);let page='overview',focus:string|undefined,appId:string|undefined,invalid=false;
+ const draftNotice=recovery?.target==='draft'&&recovery.id===generation.current?{ref:draftMessage,text:recovery.message}:null;
  // The confirmation can outlive its trigger. Wait for the modal to leave
  // the document before moving focus into the still-current workspace.
  useEffect(()=>{
@@ -297,7 +298,8 @@ function App(){
    setNotice('Check the uncertain review operation before making a new request.');return;
   }
   const prepare=path==='/api/review/submit'&&payload.proposalId===undefined;
-  if(prepare){setRecovery(null);}
+  const composer=prepare||path==='/api/review/correction';
+  if(composer){setRecovery(null);}
   let original:ReviewRequest|null=review?{path,payload:structuredClone(payload),phase:prepare?'preparing':'sending'}:null;
   if(original){holdReview(original);}
   const id=generation.current;let dispatched=false;
@@ -308,7 +310,7 @@ function App(){
    if(!prepared){
     holdReview(null);
     setNotice('No proposal was sent. Check the submission instructions in your draft.');
-    setRecovery({id,target:'draft'});
+    setRecovery({id,target:'draft',message:'No proposal was sent. Your access was verified, but the submission check was missing or invalid. Your draft is still editable here. Ask the operator to check the proposal revision header before confirming again.'});
     return;
    }
    if(original?.phase==='preparing'){original={...original,phase:'sending'};holdReview(original);}
@@ -322,7 +324,21 @@ function App(){
    setNotice(note?'Review response received. Check the recorded outcome below.':'Server receipt received. Inspect its outcome below.');
   }catch(error){
    if(id===generation.current){
-    if(original&&!replay&&error instanceof DashboardError&&['conflict','invalid','not_found','unavailable'].includes(error.code)){
+    if(original&&!replay&&error instanceof DashboardError&&
+      (error.code==='conflict'||error.code==='invalid'||error.code==='not_found'||error.code==='unavailable')){
+     // Only a definite refusal can reopen the original form. Keep the
+     // request held until a fresh check confirms the same access.
+     if(composer&&dispatched){
+      try{await authorize();}catch{return;}
+      if(id!==generation.current||original!==pendingRef.current){return;}
+      const help={
+       conflict:'Check the current version before submitting again.',
+       invalid:'Check the text and evidence before confirming again.',
+       not_found:'Check that the linked records are available in this workspace.',
+       unavailable:'The service is busy. Review and confirm again later.',
+      };
+      setRecovery({id,target:'draft',message:'Proposal not accepted. Your draft is still editable here. '+help[error.code]});
+     }
      holdReview(null);
     }
     if(typeof payload.operationKey==='string'&&['/api/memory/delete','/api/devices/command'].includes(path)&&error instanceof DashboardError&&error.code==='unknown'){
@@ -427,8 +443,8 @@ function App(){
     {verified&&page==='graph'&&<MemoryMap key={`${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}`} invoke={invoke} canEvidence={can('evidence:read')} focus={focus}/>}
     {verified&&['apps','settings','curator'].includes(page)&&<AppsPanel key={`apps-${session.scope.groupId}/${session.scope.workspaceId}/${generation.current}/${appId??'all'}`} invoke={invoke} navigate={navigate} scope={session.scope} actorId={session.principalId} selected={appId} manage={page==='settings'} admin={can('workspace:grants:manage')}/>}
     {page==='curator'&&can('proposal:write')&&<ProposalComposer key={`proposal-${generation.current}`} disabled={busy||!!pendingReview} mutate={mutate} session={session} checkSource={checkSource}
-     unsent={recovery?.target==='draft'&&recovery.id===generation.current?draftMessage:null}/>}
-    {page==='memories'&&detail&&can('proposal:write')&&<ProposalComposer key={`correction-${generation.current}-${detail.id}-${detail.version}`} disabled={busy||!!pendingReview||detail.lifecycle!=='current'} memory={detail} mutate={mutate} session={session} checkSource={checkSource}/>}
+     notice={draftNotice}/>}
+    {page==='memories'&&detail&&can('proposal:write')&&<ProposalComposer key={`correction-${generation.current}-${detail.id}-${detail.version}`} disabled={busy||!!pendingReview||detail.lifecycle!=='current'} memory={detail} mutate={mutate} session={session} checkSource={checkSource} notice={draftNotice}/>}
     {page==='audit'&&<section><h2>Authorized operation observations</h2><p>At most100 recent scope-bound observations. This is not the entire audit history.</p>{records.length?<Json value={records}/>:<p>{model===null?'Observations not loaded.':'No observations returned.'}</p>}<button disabled={busy||!records.length} onClick={()=>{const id=generation.current;void invoke('/api/operations',{limit:100}).then(value=>{if(id!==generation.current){return;}const snapshot=dashboardRows('audit',value),url=URL.createObjectURL(new Blob([JSON.stringify({scope:session.scope,observations:snapshot},null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='allura-observations.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}).catch(error=>{if(id===generation.current){failure(error);}});}}>Export visible observations</button></section>}
     {verified&&page==='audit'&&can('audit:read')&&<ProjectionPanel key={`projection-${session.scope.workspaceId}-${generation.current}`} invoke={invoke} admin={can('workspace:grants:manage')}/>}
     {page==='embeddings'&&<section><h2>Observed search readiness</h2>{model?<Json value={model}/>:<p>Health unknown until a successful authorized probe.</p>}<Confirm title="Run one bounded indexing job" label="Review indexing action" disabled={busy||!!pendingReview||!can('proposal:write')} confirm={()=>mutate('/api/index/drain',{})}><p>Run at most one queued job. An empty result is not proof that all content is searchable.</p></Confirm></section>}
