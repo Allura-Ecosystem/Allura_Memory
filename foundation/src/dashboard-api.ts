@@ -1,11 +1,12 @@
 import {type SQL} from 'bun';
 import {actions,allowedRoleAction,AuthorityError,resolveAuthority} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
-import {type Route} from './gateway.ts';
+import {ProposalContextReply,type Route} from './gateway.ts';
+import {proposalRevision} from './proposals.ts';
 import {type WorkspaceLabel} from './core-config.ts';
 import {DecisionError} from './decisions.ts';
 import {createListCursor} from './retrieval.ts';
-import {DASHBOARD_EXPECTED_PRINCIPAL,dashboardRoute,evidenceReference,validSubmissionCheck} from './dashboard-contract.ts';
+import {DASHBOARD_EXPECTED_PRINCIPAL,PROPOSAL_REVISION,dashboardRoute,evidenceReference,validSubmissionCheck} from './dashboard-contract.ts';
 
 // Admission runs after authentication and grant resolution, before reading the
 // request body. Fetch metadata can require a guard, never confer authority.
@@ -49,7 +50,9 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array,label?:Works
  // A member can request access before a content grant exists. Reveal only
  // this member's own ID so confirmation can be bound to that same principal.
  {path:'/api/access/identity',method:'GET',identity:'human',action:'tenant:member',handle:async c=>({principalId:c.authority.principalId})},
- {path:'/api/dashboard/context',method:'GET',identity:'human',action:'memory:read',handle:async c=>scopedTransaction(sql,c.identity,c.scope,'memory:read',async tx=>{
+ {path:'/api/dashboard/context',method:'GET',identity:'human',action:'memory:read',
+ additionalActions:(_,c)=>c.request.headers.has(PROPOSAL_REVISION)?['review:read','proposal:write']:[],
+ handle:async c=>scopedTransaction(sql,c.identity,c.scope,'memory:read',async tx=>{
   const row=await new DatabaseStore(tx).resolve(c.identity,c.scope);
   const [clock]=await tx`SELECT clock_timestamp() AS now,current_setting('allura.principal') AS actor`;
   if(!row||row.kind!=='human'||row.principalId!==c.authority.principalId||row.principalId!==clock.actor){
@@ -58,9 +61,14 @@ export function createDashboardRoutes(sql:SQL,cursorKey?:Uint8Array,label?:Works
   // Presentation only, after workspace authorization. A tenant membership
   // check cannot reveal the name or supply either selector.
   const named=label&&label.groupId===c.scope.groupId&&label.workspaceId===c.scope.workspaceId;
-  return {scope:c.scope,...(named?{workspaceName:label.workspaceName}:{}),principalId:row.principalId,kind:'human',role:row.role,
+  const context={scope:c.scope,...(named?{workspaceName:label.workspaceName}:{}),principalId:row.principalId,kind:'human',role:row.role,
    actions:actions.filter(action=>allowedRoleAction(row.role,row.reviewApprove,'human',action)),observedAt:(clock.now as Date).toISOString()};
- })},
+  const prepare=c.request.headers.get(PROPOSAL_REVISION);
+  if(prepare===null){return context;}
+  if(prepare!=='prepare'){throw new DecisionError('invalid');}
+  if(c.request.headers.get(DASHBOARD_EXPECTED_PRINCIPAL)!==row.principalId){throw new AuthorityError('forbidden');}
+  return new ProposalContextReply(context,await proposalRevision(tx,c.authority));
+ },c.authority)},
  // Check one explicit capture, never enumerate events or return their raw metadata.
  {...privateRead,path:'/api/dashboard/source',parseBody:text=>{
    if(text.length>256){throw new DecisionError('invalid');}

@@ -2,6 +2,10 @@ import {type Action,type Scope} from './authority.ts';
 // A stale browser can't act as a different signed-in person. This assertion
 // only narrows a server-authenticated request. It never supplies an identity.
 export const DASHBOARD_EXPECTED_PRINCIPAL='X-Allura-Expected-Principal';
+export const PROPOSAL_REVISION='X-Allura-Proposal-Revision';
+export function validProposalRevision(value:unknown):value is string{
+ return typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
+}
 // Labels are displayed next to immutable IDs. Reject hidden direction
 // changes, control characters, invalid scalars and invisible line breaks.
 export function validWorkspaceName(value:unknown):value is string{

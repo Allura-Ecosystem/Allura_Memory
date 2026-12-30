@@ -119,11 +119,16 @@ function App(){
  }
  // Recheck the whole access snapshot before sending a protected request.
  // The original principal remains pinned at server admission and disclosure.
- async function authorize(manual=false){
+ async function authorize(manual=false,prepareProposal=false){
   if(!session||!active||active!==client.current){throw new DashboardError('stale');}
   const id=generation.current;
-  let current:Session;
-  try{current=readDashboardContext(await active.request('/api/dashboard/context'),session.scope);}
+  let current:Session,revision:string|undefined;
+  try{
+   const result=prepareProposal
+    ?await active.request('/api/dashboard/context',undefined,session.principalId,value=>{revision=value;})
+    :await active.request('/api/dashboard/context');
+   current=readDashboardContext(result,session.scope);
+  }
   catch(error){
    if(id===generation.current&&client.current===active){lostSession();}
    throw error;
@@ -131,7 +136,7 @@ function App(){
   if(id!==generation.current||client.current!==active||changedAccess(current,manual)){throw new DashboardError('stale');}
   const request=(path:string,body?:Row)=>{
    if(id!==generation.current||client.current!==active){throw new DashboardError('stale');}
-   return active.request(path,body,current.principalId);
+   return active.request(path,body,current.principalId,revision);
   };
   return {current,request};
  }
@@ -254,7 +259,7 @@ function App(){
   const id=generation.current;let dispatched=false;
   setBusy(true);setReceipt(null);setReceiptNote(null);
   try{
-   const {request}=await authorize();
+   const {request}=await authorize(false,path==='/api/review/submit'&&payload.proposalId===undefined);
    if(id!==generation.current||(original&&original!==pendingRef.current)){return;}
    dispatched=true;
    const result=object(await request(path,payload));

@@ -19,6 +19,32 @@ test('dashboard transport never redirects retries or accepts secret-bearing fore
   await expect(client.request('/api/dashboard/submission-check',{...original,...change},randomUUID())).rejects.toMatchObject({code:'invalid'});
  }
  expect(reads).toBe(1);
+ const actor=randomUUID(),revision='a'.repeat(64),draft={summary:'Once',assertionKind:'observation',evidenceIds:[randomUUID()]};
+ for(const missing of [undefined,'prepare','',revision+', '+revision,'A'.repeat(64)]){
+  await expect(client.request('/api/review/submit',draft,actor,missing)).rejects.toMatchObject({code:'invalid'});
+ }
+ await expect(client.request('/api/dashboard/context',undefined,undefined,()=>{})).rejects.toMatchObject({code:'invalid'});
+ await expect(client.request('/api/dashboard/source',{reference,access},actor,revision)).rejects.toMatchObject({code:'invalid'});
+ expect(reads).toBe(1);
+ let answer:string|undefined,sent=0,prepared=0;
+ const edge=Bun.serve({hostname:'127.0.0.1',port:0,fetch:async req=>{
+  const h=req.headers.get('X-Allura-Proposal-Revision');
+  if(req.headers.get('X-Allura-Expected-Principal')!==actor){return new Response(null,{status:403});}
+  if(req.method==='GET'&&h==='prepare'){
+   prepared++;return Response.json({scope:selected},{headers:answer===undefined?{}:{'X-Allura-Proposal-Revision':answer}});
+  }
+  if(req.method==='POST'&&h===revision&&await req.text()===JSON.stringify(draft)){sent++;}
+  return Response.json({outcome:'unknown'},{status:503});
+ }});
+ try{
+  const transport=new DashboardTransport(`http://127.0.0.1:${edge.port}`,selected,()=>{});
+  const received:string[]=[],prepare=()=>transport.request('/api/dashboard/context',undefined,actor,value=>{received.push(value);});
+  await expect(prepare()).rejects.toMatchObject({code:'unknown'});answer='invalid';
+  await expect(prepare()).rejects.toMatchObject({code:'unknown'});expect(received).toEqual([]);expect(sent).toBe(0);
+  answer=revision;expect(await prepare()).toEqual({scope:selected});expect(received).toEqual([revision]);
+  await expect(transport.request('/api/review/submit',draft,actor,received[0])).rejects.toMatchObject({code:'unknown'});
+  expect(prepared).toBe(3);expect(sent).toBe(1);transport.close();
+ }finally{await edge.stop(true);}
  for(const endpoint of ['https://name:secret@example.invalid','https://example.invalid?secret=x','http://remote.invalid','https://example.invalid/path']){expect(()=>new DashboardTransport(endpoint,scope(),()=>{})).toThrow('dashboard_invalid');}
  expect(()=>new DashboardTransport(origin,{...scope(),groupId:'foreign'},()=>{})).toThrow('dashboard_invalid');expect(()=>new DashboardTransport(origin,scope(),()=>{},{timeoutMs:0})).toThrow('dashboard_invalid');client.close();
  }finally{await server.stop(true);}

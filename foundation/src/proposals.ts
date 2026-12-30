@@ -1,6 +1,8 @@
-import { type SQL } from 'bun';
+import { type SQL,type TransactionSQL } from 'bun';
+import { createHash } from 'node:crypto';
 import { type Identity } from './authentication.ts';
-import { AuthorityError, validScope, type Scope,type Authority } from './authority.ts';
+import { AuthorityError,isAuthority, validScope, type Scope,type Authority } from './authority.ts';
+import { validProposalRevision } from './dashboard-contract.ts';
 import { scopedTransaction } from './persistence.ts';
 export class ProposalError extends Error {
   constructor(public readonly code:'invalid'|'forbidden'|'not_found'|'conflict'|'unknown'){super(code);this.name='ProposalError';}
@@ -24,9 +26,52 @@ async function safe<T>(work:()=>Promise<T>):Promise<T>{
     throw new ProposalError('unknown');
   }
 }
-export async function submitProposal(sql:SQL,identity:Identity,scope:Scope,input:Record<string,unknown>,admitted?:Authority):Promise<Proposal>{
+// A dashboard submission consumes the actor's current count of immutable
+// first versions. Decisions and edits cannot reset it. This is a write
+// precondition, never an access grant, receipt, or replay attribution.
+export async function proposalRevision(tx:TransactionSQL,admitted:Authority):Promise<string>{
+  if(!isAuthority(admitted)||admitted.kind!=='human'||!['memory:read','proposal:write'].includes(admitted.action)){
+    throw new AuthorityError('forbidden');
+  }
+  const {groupId,workspaceId,principalId,action}=admitted;
+  const key=JSON.stringify(['dashboard-proposal-v1',groupId,workspaceId,principalId]);
+  const [rights]=await tx`SELECT current_setting('transaction_isolation') AS isolation,
+    current_setting('allura.action') AS original,current_setting('allura.principal') AS actor,
+    allura.additional_action(${groupId},${workspaceId}::uuid,'review:read') AS reviewer,
+    allura.additional_action(${groupId},${workspaceId}::uuid,'proposal:write') AS proposer,
+    allura.additional_action(${groupId},${workspaceId}::uuid,'memory:read') AS reader`;
+  if(rights?.actor!==principalId||rights.original!==action||rights.reviewer!==true||rights.proposer!==true||rights.reader!==true){
+    throw new AuthorityError('forbidden');
+  }
+  if(rights.isolation!=='read committed'){throw new ProposalError('unknown');}
+  // Acquire before counting, in a separate statement. A waiting writer
+  // must see the previous transaction's commit in its fresh snapshot.
+  if(action==='proposal:write'){
+    await tx`SELECT pg_advisory_xact_lock(hashtextextended(${key},31004))`;
+  }
+  await tx`SELECT set_config('allura.action','review:read',true)`;
+  const [row]=await tx`SELECT allura.additional_action(${groupId},${workspaceId}::uuid,'review:read') AS readable,
+    (SELECT count(*)::text FROM allura.proposal_versions
+     WHERE group_id=${groupId} AND workspace_id=${workspaceId}::uuid AND version=1
+       AND requester_id=${principalId}::uuid AND producer_id=${principalId}::uuid) AS first_versions`;
+  await tx`SELECT set_config('allura.action',${action},true)`;
+  if(row?.readable!==true){throw new AuthorityError('forbidden');}
+  if(typeof row.first_versions!=='string'||!/^(0|[1-9][0-9]{0,18})$/.test(row.first_versions)){throw new ProposalError('unknown');}
+  return createHash('sha256').update(key).update(':').update(row.first_versions).digest('hex');
+}
+type DashboardCondition={principal:string|null;revision:string|null};
+export async function submitProposal(sql:SQL,identity:Identity,scope:Scope,input:Record<string,unknown>,admitted?:Authority,condition?:DashboardCondition):Promise<Proposal>{
   validate(scope,input);
   return safe(()=>scopedTransaction(sql,identity,scope,'proposal:write',async tx=>{
+    if(condition){
+      if(!admitted||condition.principal!==admitted.principalId){throw new AuthorityError('forbidden');}
+      if(input.proposalId!==undefined){throw new ProposalError('invalid');}
+      // An intermediary may be redelivering a committed request. Never
+      // infer the first attempt failed or disclose another proposal's ID.
+      if(!validProposalRevision(condition.revision)||condition.revision!==await proposalRevision(tx,admitted)){
+        throw new ProposalError('unknown');
+      }
+    }
     const [row]=await tx`SELECT allura.submit_proposal(${scope.groupId},${scope.workspaceId}::uuid,${input}::jsonb) AS proposal`;
     return row.proposal as Proposal;
   },admitted));

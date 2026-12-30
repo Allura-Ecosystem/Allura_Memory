@@ -101,6 +101,7 @@ test('browser discards late inspector work and keeps evidence requests and rejec
    let submitted=0;
    await page.route('**/api/review/submit?*',async route=>{
     submitted++;const headers=await route.request().allHeaders();
+    expect(headers['x-allura-proposal-revision']).toMatch(/^[0-9a-f]{64}$/);
     const response=await route.fetch({headers:{...headers,Origin:data.origin,'Sec-Fetch-Site':'same-origin'}});
     expect(response.status()).toBe(200);await route.abort('failed');
    });

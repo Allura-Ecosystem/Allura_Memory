@@ -21,6 +21,8 @@ Provision each input separately. Keep secrets outside the repository, pins file,
 * **Serving.** `app.env` contains the restricted application URL, startup password and stable cursor key. To show the [optional private workspace name](../core-package/README.md#optional-private-workspace-name), include `ALLURA_WORKSPACE_LABEL_B64URL` in that file and pin `workspaceLabelSha256` in `core.json` before hashing the plans or collecting consent. Otherwise omit both fields. The two role files are mounted separately. Bun loads each inside its own process. The serving containers never mount `dbpass`, `first.json` or `init.env`. Use `127.0.0.1:5432` for both database URLs.
 * **TLS and transport.** Use the approved human `core.json` with Core port `18443`, client origin `https://127.0.0.1:19443`, certificate `/run/allura/leaf.pem` and private key `/run/allura/leaf.key`. Supply `leaf.pem`, `leaf.key` and `ca.pem` with a trusted chain and IP SAN for 127.0.0.1. Use an empty, dedicated `transport/` directory owned by 1000:1000 with mode `0700`. In `server.json` set only `configSha256` to the exact Core configuration hash and `socketPath` to `/run/allura-private/relay.sock`.
 
+Before enabling browser access, verify the [browser proposal precondition](../core-package/README.md#browser-proposal-precondition) at the approved private sign-in adapter. Use fresh HTTP/1.1 connections on both legs with retries disabled. Require the original principal, Fetch Metadata and proposal revision headers, preserve the revision response header and verify that a dropped response cannot create a second pending proposal.
+
 ## Validate without starting anything
 
 ```sh

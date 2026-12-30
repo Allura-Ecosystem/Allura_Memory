@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createGateway, SerializedJsonReply, GatewayReply } from '../src/gateway.ts';
 import { bindDashboardPrincipal, createDashboardRoutes } from '../src/dashboard-api.ts';
 import { createReviewRoutes } from '../src/review-api.ts';
@@ -183,10 +183,16 @@ test('gateway rechecks revocation before disclosure and redacts service errors',
     for(const at of path==='/api/review/submit'?[1,2,3]:[1,2]){
       let reads=0,locks=0,work=0,commits=0;
       const original={...row,reviewApprove:true};
+      let guarded=false;
+      const key=JSON.stringify(['dashboard-proposal-v1',scope.groupId,scope.workspaceId,original.principalId]);
+      const revision=createHash('sha256').update(key).update(':0').digest('hex');
       const tx=async(parts:TemplateStringsArray)=>{
         const text=parts.join('?');
         if(text.includes('allura.resolve_authority(')){return [{authority:++reads>=at?{...original,principalId:second}:original}];}
         if(text.includes('allura.lock_authority(')){locks++;return [];}
+        if(text.includes('transaction_isolation')){return [{actor:original.principalId,isolation:'read committed',original:'proposal:write',reviewer:true,proposer:true,reader:true}];}
+        if(text.includes('pg_advisory_xact_lock(')){guarded=true;return [];}
+        if(text.includes('first_versions')){return [{readable:guarded,first_versions:'0'}];}
         if(text.includes('set_config(')){return [];}
         work++;return [{proposal:{id}}];
       };
@@ -195,7 +201,8 @@ test('gateway rechecks revocation before disclosure and redacts service errors',
       }} as unknown as SQL;
       const route=[...createReviewRoutes(sql),...createDashboardRoutes(sql)].find(candidate=>candidate.path===path)!;
       const handler=createGateway({human:config,origin,store:{resolve:async()=>original},machineLookup:async()=>null,routes:[bindDashboardPrincipal(route)]});
-      const rejected=await handler(new Request(origin+path+query,{method:'POST',headers:{...headers,'X-Allura-Expected-Principal':original.principalId},body:JSON.stringify(body)}));
+      const rejected=await handler(new Request(origin+path+query,{method:'POST',headers:{...headers,'X-Allura-Expected-Principal':original.principalId,...(path==='/api/review/submit'?{'X-Allura-Proposal-Revision':revision}:{})},body:JSON.stringify(body)}));
+      expect(guarded).toBe(at===3);
       expect({path,at,status:rejected.status,reads,locks,work,commits}).toEqual({path,at,status:403,reads:at,locks:at>1?1:0,work:at===3?1:0,commits:0});
       expect(await rejected.json()).toEqual({outcome:'forbidden'});
     }
