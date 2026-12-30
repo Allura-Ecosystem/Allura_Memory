@@ -4,6 +4,7 @@ import { createGateway, SerializedJsonReply, GatewayReply } from '../src/gateway
 import { bindDashboardPrincipal, createDashboardRoutes } from '../src/dashboard-api.ts';
 import { createReviewRoutes } from '../src/review-api.ts';
 import { createAppModulesRoutes } from '../src/app-modules-api.ts';
+import { createAccessRoutes } from '../src/access-api.ts';
 import { createRetrievalRoutes } from '../src/retrieval-api.ts';
 import { createOperationsRoutes } from '../src/operations-api.ts';
 import { EMBEDDING } from '../src/embedding.ts';
@@ -107,6 +108,26 @@ test('gateway rejects mixed identity on human routes before authority body or ha
   expect((await guarded(command({...browser,'X-Allura-Expected-Principal':row.principalId}))).status).toBe(200);
   expect((await guarded(command({}))).status).toBe(200);
   expect(writes).toBe(2); expect(admitted).toBe(2);
+  // Grantless access commands bind the same tenant member through commit,
+  // taking the tenant lock before the binding and no workspace grant lock.
+  const trace:string[]=[];
+  const member={principalId:row.principalId,groupId:scope.groupId,active:true};
+  const tx=async(parts:TemplateStringsArray,...values:unknown[])=>{
+    const text=parts.join('?');
+    if(text.includes('allura.resolve_member(')){trace.push('member');return [{member}];}
+    if(text.includes('pg_advisory_xact_lock(')){trace.push('tenant');expect(values).toEqual([scope.groupId]);}
+    if(text.includes('allura.lock_authority(')){trace.push('binding');expect(text).toContain('NULL::uuid');expect(values).toEqual([member.principalId,scope.groupId]);}
+    if(text.includes('allura.access_command(')){trace.push('command');return [{result:{workspaceId:scope.workspaceId}}];}
+    return [];
+  };
+  const sql={begin:async(callback:(connection:typeof tx)=>Promise<unknown>)=>{
+    const result=await callback(tx);trace.push('commit');return result;
+  }} as unknown as SQL;
+  const access=createGateway({human:config,origin,store:{resolve:async()=>null,resolveMember:async()=>member},
+    machineLookup:async()=>null,routes:createAccessRoutes(sql).map(bindDashboardPrincipal)});
+  const metadata=await access(new Request(origin+'/api/access'+query,{method:'POST',headers,body:JSON.stringify({op:'metadata'})}));
+  expect(metadata.status).toBe(200);
+  expect(trace).toEqual(['member','tenant','binding','member','command','member','commit']);
 });
 
 test('gateway bounds streamed body rejects malformed JSON and cross-site', async () => {

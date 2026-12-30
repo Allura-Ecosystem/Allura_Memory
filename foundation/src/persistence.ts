@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveAuthority, isAuthority, AuthorityError, type Authority, type AuthorityStore, type AuthorityRecord, type Scope, type Action } from './authority.ts';
+import { resolveAuthority, requireAdmission, AuthorityError, type Authority, type AuthorityStore, type AuthorityRecord, type Scope, type Action } from './authority.ts';
 import { type Identity, type MachineCredential } from './authentication.ts';
 
 export const MIGRATION_LOCK = 20861026;
@@ -80,27 +80,20 @@ export class DatabaseStore implements AuthorityStore {
 
 // Trusted server boundary, not a public arbitrary-SQL API. Local settings are
 // service assertions; clients never receive this connection or callback.
-export async function scopedTransaction<T>(sql: SQL, identity: Identity, scope: Scope, action: Action, work: (tx: TransactionSQL) => Promise<T>, admitted?: Authority): Promise<T> {
+export async function scopedTransaction<T>(sql: SQL, identity: Identity, scope: Scope, action: Action, work: (tx: TransactionSQL, authority: Authority) => Promise<T>, admitted?: Authority): Promise<T> {
   return sql.begin(async tx => {
     await tx`SELECT set_config('statement_timeout','5000',true),set_config('lock_timeout','2000',true),set_config('idle_in_transaction_session_timeout','5000',true)`;
     const store = new DatabaseStore(tx);
-    // A review request may already have been admitted for a specific actor.
-    // The issued authority can only narrow each current database resolution.
-    const verify = (current: Authority) => {
-      if (admitted !== undefined && (!isAuthority(admitted) || admitted.principalId !== current.principalId ||
-          admitted.kind !== current.kind || admitted.action !== current.action ||
-          admitted.groupId !== current.groupId || admitted.workspaceId !== current.workspaceId)) {
-        throw new AuthorityError('forbidden');
-      }
-      return current;
-    };
-    const authority = verify(await resolveAuthority(identity, scope, action, store));
+    // A direct call is bound to its first resolution. HTTP calls also
+    // require that resolution to agree with the original gateway admission.
+    const authority = await resolveAuthority(identity, scope, action, store);
+    if (admitted !== undefined) { requireAdmission(admitted, authority); }
     await tx`SELECT allura.lock_authority(${authority.principalId}::uuid,${scope.groupId},${scope.workspaceId}::uuid)`;
-    verify(await resolveAuthority(identity, scope, action, store));
+    requireAdmission(authority, await resolveAuthority(identity, scope, action, store));
     const human = identity.kind === 'human';
     await tx`SELECT set_config('allura.principal',${authority.principalId},true),set_config('allura.kind',${identity.kind},true),set_config('allura.group',${scope.groupId},true),set_config('allura.workspace',${scope.workspaceId},true),set_config('allura.action',${action},true),set_config('allura.issuer',${human ? identity.issuer : ''},true),set_config('allura.subject',${human ? identity.subject : ''},true),set_config('allura.credential',${human ? '' : identity.credentialDigest},true)`;
-    const result = await work(tx);
-    verify(await resolveAuthority(identity, scope, action, store));
+    const result = await work(tx, authority);
+    requireAdmission(authority, await resolveAuthority(identity, scope, action, store));
     return result;
   });
 }

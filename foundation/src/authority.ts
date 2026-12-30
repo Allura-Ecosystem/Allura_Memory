@@ -30,6 +30,14 @@ export interface AuthorityStore {
 export type Authority = Scope & Readonly<{ principalId: string; kind: PrincipalKind; action: Action }>;
 const issued = new WeakSet<object>();
 export const isAuthority = (value: object): value is Authority => issued.has(value);
+function sameActor(admitted:Authority,current:Authority):boolean {
+  return isAuthority(admitted) && isAuthority(current) && admitted.principalId===current.principalId &&
+    admitted.kind===current.kind && admitted.groupId===current.groupId && admitted.workspaceId===current.workspaceId;
+}
+// An earlier admission only narrows a fresh resolution. It confers no rights.
+export function requireAdmission(admitted:Authority,current:Authority):void {
+  if (!sameActor(admitted,current) || admitted.action!==current.action) { throw new AuthorityError('forbidden'); }
+}
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export function validScope(scope: Scope): boolean {
   return !!scope && /^allura-[a-z0-9][a-z0-9-]{0,79}$/.test(scope.groupId) && uuid.test(scope.workspaceId);
