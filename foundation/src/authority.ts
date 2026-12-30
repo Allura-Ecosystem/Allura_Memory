@@ -38,6 +38,15 @@ function sameActor(admitted:Authority,current:Authority):boolean {
 export function requireAdmission(admitted:Authority,current:Authority):void {
   if (!sameActor(admitted,current) || admitted.action!==current.action) { throw new AuthorityError('forbidden'); }
 }
+// A device approval or embedded app can require another action in addition
+// to memory:read. Resolve it independently, still for the same admitted reader.
+export async function resolveForReader(identity:Identity,scope:Scope,
+  action:'workspace:grants:manage'|'review:read'|'evidence:read'|'health:read',
+  store:AuthorityStore,admitted:Authority):Promise<Authority>{
+  const current=await resolveAuthority(identity,scope,action,store);
+  if (!sameActor(admitted,current) || admitted.action!=='memory:read') { throw new AuthorityError('forbidden'); }
+  return current;
+}
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 export function validScope(scope: Scope): boolean {
   return !!scope && /^allura-[a-z0-9][a-z0-9-]{0,79}$/.test(scope.groupId) && uuid.test(scope.workspaceId);

@@ -1,7 +1,7 @@
 import {type SQL} from 'bun';
 import {createHash} from 'node:crypto';
 import {type Identity} from './authentication.ts';
-import {AuthorityError,resolveAuthority,type Authority,type Scope,type Action} from './authority.ts';
+import {AuthorityError,resolveForReader,type Authority,type Scope} from './authority.ts';
 import {DatabaseStore,scopedTransaction} from './persistence.ts';
 import {moduleRegistry} from './bumblebee-contract.ts';
 export class AppModuleError extends Error {constructor(readonly code:'invalid'|'forbidden'|'not_found'|'conflict'|'unknown'){super(`app_${code}`);}}
@@ -20,17 +20,17 @@ function command(value:unknown){
  return {appId:release.id,version:release.version,enabled:v.enabled,configuration,expectedRevision:integer(v.expectedRevision),rationale:v.rationale,evidenceIds,operationKey:v.operationKey};
 }
 async function safe<T>(work:()=>Promise<T>):Promise<T>{try{return await work();}catch(e){if(e instanceof AuthorityError||e instanceof AppModuleError){throw e;}const m=e instanceof Error?e.message:'';if(m==='invalid'||m==='forbidden'||m==='not_found'||m==='conflict'){throw new AppModuleError(m);}throw new AppModuleError('unknown');}}
-export async function configureApp(sql:SQL,identity:Identity,scope:Scope,value:unknown):Promise<string>{
+export async function configureApp(sql:SQL,identity:Identity,scope:Scope,value:unknown,admitted?:Authority):Promise<string>{
  if(identity.kind!=='human'){throw new AppModuleError('forbidden');}const input=command(value),digest=createHash('sha256').update(JSON.stringify(['app-module-v1',scope,input])).digest('hex');
- return safe(()=>scopedTransaction(sql,identity,scope,'workspace:grants:manage',async tx=>{const [r]=await tx`SELECT allura.configure_app_module(${scope.groupId},${scope.workspaceId}::uuid,${input}::jsonb,${digest}) AS receipt`;return r.receipt as string;}));
+ return safe(()=>scopedTransaction(sql,identity,scope,'workspace:grants:manage',async tx=>{const [r]=await tx`SELECT allura.configure_app_module(${scope.groupId},${scope.workspaceId}::uuid,${input}::jsonb,${digest}) AS receipt`;return r.receipt as string;},admitted));
 }
 export type AppView={id:string;version:string;revision:number;enabled:boolean;configuration:Record<string,unknown>|null;state:'available'|'disabled'|'unavailable';release:ReturnType<typeof appRelease>|null};
 export async function readApps(sql:SQL,identity:Identity,scope:Scope,admitted?:Authority):Promise<AppView[]>{
  if(identity.kind!=='human'){throw new AppModuleError('forbidden');}
- return safe(()=>scopedTransaction(sql,identity,scope,'memory:read',async tx=>{
+ return safe(()=>scopedTransaction(sql,identity,scope,'memory:read',async (tx,reader)=>{
   const [r]=await tx`SELECT allura.read_app_modules(${scope.groupId},${scope.workspaceId}::uuid) AS apps`;const result:AppView[]=[];
   for(const row of r.apps as {id:string;version:string;revision:number;enabled:boolean;configuration:Record<string,unknown>}[]){
-   try{const release=appRelease(row.id,row.version),granted:string[]=[];for(const action of release.capabilities){try{await resolveAuthority(identity,scope,action as Action,new DatabaseStore(tx));granted.push(action);}catch(e){if(!(e instanceof AuthorityError)){throw e;}}}
+   try{const release=appRelease(row.id,row.version),granted:string[]=[];for(const action of release.capabilities){try{await resolveForReader(identity,scope,action,new DatabaseStore(tx),reader);granted.push(action);}catch(e){if(!(e instanceof AuthorityError)){throw e;}}}
     const accepted=moduleRegistry([{id:release.id,version:release.version,core:release.core,dependencies:release.dependencies,capabilities:release.capabilities,enabled:true}],granted).available.length===1;
     result.push({...row,configuration:accepted?row.configuration:null,state:!row.enabled?'disabled':accepted?'available':'unavailable',release});
    }catch{result.push({...row,configuration:null,state:'unavailable',release:null});}

@@ -3,7 +3,7 @@ import type { SQL } from 'bun';
 import { scopedTransaction } from '../src/persistence.ts';
 import { generateKeyPairSync, sign, createHash } from 'node:crypto';
 import { authenticateHuman, authenticateMachine, safeReturnTarget, requireSameOrigin } from '../src/authentication.ts';
-import { requireAdmission, resolveAuthority, AuthorityError, type AuthorityStore, type AuthorityRecord } from '../src/authority.ts';
+import { requireAdmission, resolveAuthority, resolveForReader, AuthorityError, type AuthorityStore, type AuthorityRecord } from '../src/authority.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const other = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -33,7 +33,13 @@ test('signed human resolves stable principal and exact workspace action', async 
   const current=await resolveAuthority(identity,selector,'memory:read',store());
   expect(current).not.toBe(authority);
   expect(()=>requireAdmission(authority,current)).not.toThrow();
+  const review=await resolveForReader(identity,selector,'review:read',store(),authority);
+  expect(Object.isFrozen(review)).toBe(true);
+  expect(review).toEqual({...authority,action:'review:read'});
+  await expect(resolveForReader(identity,selector,'review:read',store(),review)).rejects.toThrow('forbidden');
+  await expect(resolveForReader(identity,selector,'workspace:grants:manage',store(),authority)).rejects.toThrow('forbidden');
   const otherScope={...selector,workspaceId:'33333333-3333-4333-8333-333333333333'};
+  await expect(resolveForReader(identity,otherScope,'review:read',store({...record,...otherScope}),authority)).rejects.toThrow('forbidden');
   for(const different of [
     Object.freeze({...authority}),
     await resolveAuthority(identity,selector,'proposal:write',store()),

@@ -5,6 +5,7 @@ import { bindDashboardPrincipal, createDashboardRoutes } from '../src/dashboard-
 import { createReviewRoutes } from '../src/review-api.ts';
 import { createAppModulesRoutes } from '../src/app-modules-api.ts';
 import { createAccessRoutes } from '../src/access-api.ts';
+import { createDeviceRoutes } from '../src/device-api.ts';
 import { createRetrievalRoutes } from '../src/retrieval-api.ts';
 import { createOperationsRoutes } from '../src/operations-api.ts';
 import { EMBEDDING } from '../src/embedding.ts';
@@ -128,6 +129,43 @@ test('gateway rejects mixed identity on human routes before authority body or ha
   const metadata=await access(new Request(origin+'/api/access'+query,{method:'POST',headers,body:JSON.stringify({op:'metadata'})}));
   expect(metadata.status).toBe(200);
   expect(trace).toEqual(['member','tenant','binding','member','command','member','commit']);
+  // Each command retains its exact action. A device approval and each
+  // embedded read use an independently authorized action for the same reader.
+  const actions:unknown[]=[],sourceId=scope.workspaceId;
+  let additional=0;
+  const commandTx=async(parts:TemplateStringsArray,...values:unknown[])=>{
+    const text=parts.join('?');
+    if(text.includes('allura.resolve_authority(')){return [{authority:row}];}
+    if(text.includes("set_config('allura.principal'")){
+      expect(values.slice(0,4)).toEqual([row.principalId,row.kind,scope.groupId,scope.workspaceId]);actions.push(values[4]);
+    }
+    if(text.includes('allura.device_command(')){return [{result:{outcome:'succeeded'}}];}
+    if(text.includes('allura.configure_app_module(')){return [{receipt:'{"revision":1}'}];}
+    if(text.includes('allura.read_app_modules(')){return [{apps:[{id:'bumblebee',version:'1.0.0',enabled:true,revision:1,configuration:{sourceId}}]}];}
+    if(text.includes('allura.read_bumblebee_source(')){return [{source:{source:{sourceId,endpointId:row.principalId,
+      profile:'baseline',roots:[{kind:'user_package_root',digest:'1'.repeat(64)}],ecosystems:['npm'],catalogRevisionId:null}}}];}
+    if(text.includes('allura.read_bumblebee_inventory(')){return [{inventory:{sourceId,current:null}}];}
+    return [];
+  };
+  const db=Object.assign(async()=>{additional++;return [{authority:row}];},{
+    begin:(callback:(connection:typeof commandTx)=>Promise<unknown>)=>callback(commandTx),
+  }) as unknown as SQL;
+  const commands=createGateway({human:config,origin,store,machineLookup:async()=>null,
+    routes:[...createDeviceRoutes(db),...createAppModulesRoutes(db)].map(bindDashboardPrincipal)});
+  const send=async(path:string,body?:object)=>{
+    const response=await commands(new Request(origin+path+query,{headers:{...headers,'X-Allura-Expected-Principal':row.principalId},
+      ...(body?{method:'POST',body:JSON.stringify(body)}:{})}));
+    expect({path,status:response.status}).toEqual({path,status:200});return response.json();
+  };
+  await send('/api/devices/command',{kind:'list'});
+  await send('/api/devices/command',{kind:'approve',enrollmentId:sourceId,expectedRevision:1,actions:['memory:read']});
+  expect(additional).toBe(1);
+  await send('/api/apps/configure',{appId:'memory-review',version:'1.0.0',enabled:true,configuration:{},
+    expectedRevision:0,rationale:'Review',evidenceIds:[sourceId],operationKey:'configure'});
+  await send('/api/apps');
+  expect(await send('/api/apps/view',{appId:'bumblebee'})).toMatchObject({state:'available',data:{sourceId,current:null}});
+  expect(additional).toBe(3);
+  expect(actions).toEqual(['memory:read','workspace:grants:manage','workspace:grants:manage','memory:read','memory:read','evidence:read','memory:read']);
 });
 
 test('gateway bounds streamed body rejects malformed JSON and cross-site', async () => {
