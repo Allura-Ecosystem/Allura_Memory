@@ -53,6 +53,30 @@ test('graph authorizes both endpoints and raw provenance independently',async()=
   const full=await service.graph(f.identities.author,f.scope,{rootId:current,history:true,includeEvidence:true});expect(full.nodes.some(x=>x.id===event&&x.kind==='evidence')).toBe(true);expect(full.edges.some(x=>x.to===event&&x.relation==='evidence')).toBe(true);
   const ids=new Set(full.nodes.map(x=>x.id));expect(full.edges.every(x=>ids.has(x.from)&&ids.has(x.to))).toBe(true);expect(full.counts).toEqual({nodes:full.nodes.length,edges:full.edges.length});
   await expect(service.graph(f.identities.viewer,f.scope,{rootId:randomUUID(),history:true})).rejects.toThrow('not_found');
+
+  // Each independently approved duplicate links to the first version. Traversal
+  // from one duplicate to another requires a visible intermediary at both hops.
+  const duplicate=async():Promise<string>=>{
+    const proposal=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Duplicate trail marker',assertionKind:'observation',evidenceIds:[event]});
+    const receipt=await decideProposal(f.app,f.identities.reviewer,f.scope,{proposalId:proposal.id,reviewedProposalVersion:1,decision:'approve',rationale:'Independent exact-text graph fixture',evidenceIds:[event],operationKey:randomUUID()});
+    return JSON.parse(receipt).semantic_version_id;
+  };
+  const canonical=await duplicate(),leaves=[await duplicate(),await duplicate()].sort(),leaf=leaves[0]!;
+  const graph=(rootId:string,depth:number,limit=40,history=false)=>service.graph(f.identities.viewer,f.scope,{rootId,depth,limit,history});
+  expect((await graph(leaf,0)).nodes.map(n=>n.id)).toEqual([leaf]);
+  const limited=await graph(canonical,1,2);
+  expect(limited.truncated).toBe(true);
+  expect(limited.nodes.map(n=>n.id)).toEqual([leaf,canonical].sort());
+  expect(limited.edges).toEqual([{from:leaf,to:canonical,relation:'exact_text'}]);
+  const siblings=await graph(leaf,2);
+  expect(siblings.truncated).toBe(false);
+  expect(siblings.nodes.map(n=>n.id)).toEqual([canonical,...leaves].sort());
+  expect(siblings.edges).toEqual(leaves.map(from=>({from,to:canonical,relation:'exact_text'})));
+  await deleteMemory(f.app,f.identities.author,f.scope,{memoryId:canonical,expectedHeadRevision:1,reason:'Withdraw graph intermediary',operationKey:randomUUID()});
+  const withdrawn=await graph(leaf,2);
+  expect(withdrawn.nodes.map(n=>n.id)).toEqual([leaf]);
+  expect(withdrawn.edges).toEqual([]);
+  expect((await graph(leaf,2,40,true)).edges).toEqual(siblings.edges);
 });
 
 test('real retrieval HTTP provides signed authorized reuse and no-store graph responses',async()=>{

@@ -9,7 +9,7 @@ import {verifyCoreRelease,type CoreRelease} from '../src/core-release.ts';
 
 const migrationRoot=fileURLToPath(new URL('../migrations/',import.meta.url));
 const migrations=(await readdir(migrationRoot)).sort().map(file=>'migrations/'+file);
-const required=[...migrations,'src/core-startup.ts','src/core-server.ts','src/core-init.ts','src/core-config.ts','src/core-api.ts','src/oauth-http.ts','src/core-release.ts','src/embedding.ts','src/persistence.ts','src/dashboard-server.ts','dashboard/app.js','dashboard/app.css','dashboard/allura-lettermark.png','bun.lock','package.json'];
+const required=[...migrations,'src/core-startup.ts','src/core-server.ts','src/core-init.ts','src/core-config.ts','src/human-proof.ts','src/core-api.ts','src/oauth-http.ts','src/core-release.ts','src/embedding.ts','src/persistence.ts','src/dashboard-server.ts','dashboard/app.js','dashboard/app.css','dashboard/allura-lettermark.png','bun.lock','package.json'];
 const digest=(bytes:string|Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 async function fixture(count:number,body:(root:string,release:CoreRelease)=>Promise<void>){
  const root=await mkdtemp(join(tmpdir(),'allura-release-integrity-'));
@@ -162,7 +162,7 @@ test('core release binds the exact 35 migration files and startup verifier to sh
   await writeFile(join(root,extra),'extra');await denied(root);
   release.inputs[extra]=digest('extra');await manifest(root,release);await denied(root);
   delete release.inputs[extra];await rm(join(root,extra));
-  for(const file of ['src/core-startup.ts',migrations[0]!,migrations[32]!,migrations[34]!]){
+  for(const file of ['src/core-startup.ts','src/human-proof.ts',migrations[0]!,migrations[32]!,migrations[34]!]){
    const original=await readFile(join(root,file)),saved=release.inputs[file]!;
    delete release.inputs[file];await manifest(root,release);await denied(root);
    await rm(join(root,file));await denied(root);

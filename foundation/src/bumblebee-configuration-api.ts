@@ -12,7 +12,7 @@ export function createBumblebeeConfigurationRoutes(sql:SQL,options:{allowLoopbac
  const secure=(request:Request)=>{const u=new URL(request.url);if(u.protocol!=='https:'&&!(options.allowLoopbackFixture===true&&u.protocol==='http:'&&u.hostname==='127.0.0.1')){throw new BumblebeeConfigurationError('forbidden');}};
  return [
  {path:'/api/bumblebee/roots/fingerprint',method:'POST',identity:'human',action:'workspace:grants:manage',handle:async c=>{secure(c.request);selected(c.request);c.signal.throwIfAborted();if(!options.redaction){throw new BumblebeeConfigurationError('unknown');}return fingerprintBumblebeeRoots(sql,c.identity,c.scope,c.body,options.redaction);}},
- {path:'/api/bumblebee/inventory',method:'GET',identity:'human',action:'evidence:read',handle:c=>readBumblebeeInventory(sql,c.identity,c.scope,selected(c.request,true))},
+ {path:'/api/bumblebee/inventory',method:'GET',identity:'human',action:'evidence:read',handle:c=>readBumblebeeInventory(sql,c.identity,c.scope,selected(c.request,true),c.authority)},
  {path:'/api/bumblebee/runner/issue',method:'POST',identity:'human',action:'workspace:grants:manage',handle:async c=>{secure(c.request);selected(c.request);c.signal.throwIfAborted();return issueBumblebeeRunner(sql,c.identity,c.scope,c.body);}},
  {path:'/api/bumblebee/runner/revoke',method:'POST',identity:'human',action:'workspace:grants:manage',handle:async c=>{secure(c.request);selected(c.request);c.signal.throwIfAborted();return revokeBumblebeeRunner(sql,c.identity,c.scope,c.body);}},
  {path:'/api/bumblebee/source',method:'GET',identity:'human',action:'evidence:read',handle:c=>readBumblebeeSource(sql,c.identity,c.scope,selected(c.request,true))},

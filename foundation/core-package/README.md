@@ -2,6 +2,22 @@
 
 This is the current rebuilt core, not the historical deployed service or UI. Runtime is exactly Bun 1.3.14 / Node 24.19.0 on supported Linux with pinned native RuVector/ONNX dependencies, PostgreSQL 16.15 and either the pinned local 384-dimensional MiniLM model or explicitly selected external OpenAI embeddings. The source package name remains the private foundation workspace; the distribution contract is `allura-core-release-v1`. It is not an npm publication.
 
+## Start here for a new private team
+
+**Choose the installation path before running any initializer.** Both paths occupy the target. They cannot be combined or repeated.
+
+| Intended use | One permitted path after verification |
+| --- | --- |
+| First workspace with a team | Follow [One-time private workspace creation](#one-time-private-workspace-creation). Confirm each person's consent and login before committing the installation. |
+| Empty disposable service for separate provisioning tests | Use the empty initializer only when the approved test explicitly requires zero people. |
+| Existing, restored, partly initialized or uncertain target | Stop. Preserve the volume, roles and migration ledger. Ask the deployment owner to verify compatibility and reconcile any prior attempt before continuing. |
+
+Obtain the approved **private** Compose kit and its release record from the deployment owner. Match the exact Git revision, immutable Core, consumer and PostgreSQL image digests, configuration digest and target identity. The Core archive alone does not provide a Compose deployment or an identity provider. Keep public hosting and distribution out of this procedure.
+
+Before installation, the identity administrator supplies the approved HTTPS sign-in entry point, trusted host login adapter, verification keys and private account mappings. Each participant sees the workspace name, tenant namespace, workspace UUID, their own account, role, requested actions and audience. Once the new cluster and database have been identified, obtain separate acceptance of the exact final plan from each person before initializing the workspace. Stop on refusal, a missing adapter or a mismatched account. Never ask a person to sign an assertion, copy a cookie, paste a proof or disclose a device secret.
+
+The operator verifies the Linux host, Compose project, PostgreSQL cluster and database identities, volume identity and evidence that the new volume is genuinely unused. A database with no application tables cannot establish that a volume is unused. Keep writes fenced until authorized functional and recovery checks pass.
+
 ## Package integrity limits and rebuild compatibility
 
 The producer verifies its completed staging directory with the same `verifyCoreRelease` used by consumers, before writing the tarball or pack receipt. The manifest has exactly the seven documented envelope fields and one `inputs` object; duplicate decoded keys at either level (including escaped equivalents) are rejected, even when values agree. Ordinary JSON spaces, tabs, CR/LF and pretty-printed producer output remain accepted. All failures from the verifier expose only `core_release_integrity`.
@@ -16,7 +32,7 @@ Verify the archive SHA256 against the pack receipt from the trusted source check
 
 Run `bun run install:frozen`, then `bun run prepare:model`. The latter explicitly downloads the pinned public model revision and exercises CPU inference; it refuses model-token environment variables. Default MiniLM inference is offline and fails closed if preparation is absent; explicit OpenAI mode instead requires the external provider described below. Installation does not copy pre-existing node_modules or substitute stub vectors. Model files and ONNX/native dependencies require local disk and memory; production sizing is not established by fixture tests.
 
-Provision a new, isolated, empty PostgreSQL 16.15 instance and database on loopback. An authorized operator runs `bun run init:empty` once with these values injected through a private environment.
+Provision a new, isolated, empty PostgreSQL 16.15 instance and database on loopback. Both installation paths use the three secrets below. For a team, continue to [One-time private workspace creation](#one-time-private-workspace-creation). Only the separate zero-person test uses `bun run init:empty`. Inject the values privately for the single chosen initializer.
 
 | Initialization variable | Value |
 | --- | --- |
@@ -24,9 +40,98 @@ Provision a new, isolated, empty PostgreSQL 16.15 instance and database on loopb
 | `ALLURA_INIT_APP_PASSWORD` | A fresh 32-byte random secret encoded as 64 lowercase hexadecimal characters. |
 | `ALLURA_INIT_STARTUP_PASSWORD` | Another independently generated secret with the same format. All three passwords must differ. |
 
-Keep secrets out of source, arguments, public configuration and logs. Initialization checks the connected server and empty target, reserves both restricted roles with login disabled, applies the 35 shipped migrations, sets the verifier grants and enables the logins in one transaction. It refuses template databases regardless of name, large objects, existing application or verifier roles, user schemas, public tables, functions, types and nonstandard extensions. Each password is converted locally to a PostgreSQL SCRAM-SHA-256 verifier with an independent random salt and 4,096 iterations. Role statements contain only the verifier. Treat database statement logs as sensitive because they can include those values. Initialization creates no people, workspace grants, memory or approved knowledge. Keep it away from shared or production databases. After a lost acknowledgement, verify the result independently before taking further action. A second initialization refuses an occupied target.
+Keep secrets out of source, arguments, public configuration and logs. Initialization checks the connected server and empty target, reserves both restricted roles with login disabled, applies the 35 shipped migrations, sets the verifier grants and enables the logins in one transaction. It refuses template databases regardless of name, large objects, existing application or verifier roles, user schemas, public tables, functions, types and nonstandard extensions. Each password is converted locally to a PostgreSQL SCRAM-SHA-256 verifier with an independent random salt and 4,096 iterations. Role statements contain only the verifier. Treat database statement logs as sensitive because they can include those values. The empty initializer creates no people, workspace grants, memory or approved knowledge. Keep it away from shared or production databases. After a lost acknowledgement, verify the result independently before taking further action. A second initialization refuses an occupied target.
 
 Remove all initialization variables before starting the service. Inject `ALLURA_DATABASE_URL` for the restricted `allura_app` loopback connection, `ALLURA_STARTUP_PASSWORD` for the separate `allura_startup` login and `ALLURA_CURSOR_KEY` as 32 random bytes encoded in canonical base64url. Keep the cursor key stable across restarts and rotate it explicitly. Never supply the owner credential to the server. The verifier uses the application URL's host, port and database. There is no separate verifier endpoint or owner fallback.
+
+### One-time private workspace creation
+
+Choose `init:private` **instead of** `init:empty` only for a separately approved, verified new cluster with an unused data volume. Both commands share the empty-target checks, advisory locks, 35 migrations and restricted role setup. The private command also refuses additional databases or non-system roles. It provisions the named humans in that same transaction and exposes no onboarding listener. It must never run on the existing service, a restored volume or an initialized database.
+
+1. Record the authorized host, fresh volume identity and exact package receipt. Keep PostgreSQL on loopback. Independently record the system identifier from `pg_control_system()`, connected database name and database OID from `pg_database` on this target. Verify the unchanged cluster and database identity immediately before use.
+2. Prepare the public human Core configuration below with TLS, a fixed nonzero port separate from PostgreSQL, the approved HTTPS origin, issuer, audience and trusted signing keys. This initial profile uses local MiniLM and excludes optional integrations. Create a private plan with exactly the fields shown below. Both files must be regular canonical absolute paths, without symlinks or group or other write permission, at most 65,536 bytes each. Use UTF-8 JSON with ordinary JSON.stringify spellings and unique keys. Pin the SHA256 of the exact configuration bytes in lowercase hexadecimal.
+3. Verify each named participant's independent consent to the exact plan, including their subject, principal UUID, workspace name, scope and role. Maintain that consent record privately. A signed session verifies a login. It cannot establish consent to a role plan by itself. The owner can administer this workspace and cannot approve memory. The reviewer can approve memory and cannot administer the workspace. If an agent owner must be independent of both, add a third `contributor` object with a different approved subject and principal UUID, `role` set to `curator` and `reviewApprove` set to `false`. No one receives organization administration or workspace creation rights.
+4. Keep `first.json` owned by the installer UID with mode `0400` or `0600`, no hard links or symlinks. Startup refuses inherited CREATE on the database or public schema and customized default privileges. On the isolated host, use the three initialization variables above. The trusted host login adapter invokes `bun src/core-init.ts --private /run/allura/core.json /run/allura/first.json` with a fresh, bounded anonymous stdin pipe. Send one JSON object with an entry for each plan role. Each entry has only `assertion`, the current signed proof obtained by that user's approved login process, and `acceptedPlanSha256`, the lowercase SHA256 of the exact accepted plan bytes. Close the pipe. Linux must expose anonymous pipes or unnamed connected Unix streams in procfs. With Compose use `-T` and an in-container anonymous pipe from the trusted adapter if the runtime presents a named FIFO. Never put proofs in arguments, files, environment variables, a terminal, receipts or logs. The packed script alias is `init:private`.
+5. Check the returned `initialized` receipt, plan digest, scope and all principal IDs. Require `private_pair` or `private_trio` as planned. The operation creates no knowledge or device secret. Verify actual grants, ledger, schema and empty records independently before starting Core with the matching configuration and restricted credentials. Verify the two sign-ins and the optional contributor through the authenticated dashboard. After an uncertain exit, preserve the target and reconcile identity, ledger and grants before any further action. Reinitialization is forbidden.
+
+The following plan illustrates field types. Replace placeholders with the separately authorized values. Use a private owner-readable file for account subjects.
+
+```json
+{
+  "systemIdentifier": "<decimal string>",
+  "database": "<approved database>",
+  "databaseOid": "<decimal string>",
+  "configSha256": "<64 lowercase hexadecimal characters>",
+  "groupId": "<approved tenant namespace>",
+  "workspaceId": "<workspace UUID>",
+  "workspaceName": "<approved name>",
+  "owner": {"subject":"<owner subject>","principalId":"<owner UUID>","role":"workspace_admin","reviewApprove":false},
+  "reviewer": {"subject":"<reviewer subject>","principalId":"<reviewer UUID>","role":"curator","reviewApprove":true}
+}
+```
+
+### Optional private workspace name
+
+For a new private installation, the operator can show participants the approved workspace name beside its routing IDs. Decide before accepting the plan. Without this option the dashboard shows IDs only. This does not create a directory, change a grant or select a workspace.
+
+1. Use the exact `groupId`, lowercase `workspaceId` and `workspaceName` intended for `first.json`. Use a single line of at most 200 UTF-8 bytes with no surrounding whitespace, control characters or hidden formatting. Privately encode `JSON.stringify(["allura-private-workspace-v1",groupId,workspaceId,workspaceName])` as UTF-8 with no final newline. The three variables stand for their actual string values.
+2. Set `workspaceLabelSha256` in `core.json` to the lowercase SHA-256 hex digest of these bytes. Place the same bytes, encoded as unpadded base64url, in `ALLURA_WORKSPACE_LABEL_B64URL` only in Core's restricted `app.env`. The encoding is reversible. Keep it out of relay plans, shell arguments, Compose interpolation, client configuration and logs.
+3. Recalculate `configSha256` over the final bytes of `core.json` for the installation and both relay plans. Verify exact agreement before collecting consent. Initialization rejects a mismatch with the accepted name or routing IDs. The serving process rejects missing or inconsistent counterparts. Preserve the approved files and verify their hashes again on every restart and restore.
+
+### First sign-in and role check
+
+The identity administrator gives each participant a private card with the approved sign-in entry point, workspace name, tenant namespace, workspace UUID, their own principal UUID and role. Keep other people's subjects and the bootstrap file off the card. If configured, the name appears after access is verified. Compare it with the card and check both routing IDs. Stop if an expected name is missing or different. Never infer membership from a name alone.
+
+1. Complete the approved sign-in in your own account. Open `/dashboard` at the verified HTTPS origin. Enter **Tenant namespace** and **Workspace UUID** or paste the two values together, separated by a space. Choose **Open workspace**.
+2. Check **Active scope**, **Identity** and **Current role** against the card before starting work. A missing grant, changed identity or verification failure means stop and contact the identity administrator. Closing or hiding the workspace clears unsaved work. Keep your own approved references available privately.
+3. The workspace owner administers access and can submit a proposal. Only the separately entitled reviewer can approve it. A contributor pairs their own agent using the trusted login host. The contributor and reviewer can both show `curator`. The approval action requires its own grant.
+
+### Pair a contributor's agent
+
+Use the trusted host's start action for `device-begin` from the packed consumer's **Pair from a trusted Linux login host** procedure. The dashboard's approval screen cannot start pairing. The contributor confirms the workspace, device label and exact requested actions before starting. Use a distinct administrator for approval.
+
+1. Privately hand the administrator the authenticated requester identity, workspace name and IDs, enrollment UUID, revision and requested actions. Verify the requester's identity independently. The enrollment UUID alone does not identify its owner.
+2. In **Devices & agents**, find **Approve an enrollment**, enter the UUID and select **Read enrollment**. Check the status, expiry, revision and requested actions. Compare each with the handoff. Confirm only the approved subset. Stop on conflict, expiry or a missing identity check. The initial enrollment window is ten minutes.
+3. The contributor resumes on the same trusted host and profile with a fresh login. Record the issued device ID, expiry and generation. Confirm access to the intended scope and denial outside it. A pending request grants no agent access.
+
+### From an agent capture to independent review
+
+Use the same authorized device, tenant and workspace to check the capture receipt by its `receipt_id`. Verify the `event_id`, device principal, digest and accepted state. A lost reply requires reconciliation under the original key and unchanged payload. Never turn an uncertain result into a second capture.
+
+The device has a separate identity. Its human owner may lack access to the raw evidence. After checking the receipt, the capture operator can hand off a single event reference to an already entitled proposer through the approved private channel. Agree on the intended audience and reason for review. Keep the receipt with the device operator and stop on uncertain delivery.
+
+In **Choose evidence**, paste only `allura-evidence-v1 <group_id> <workspace_id> <event_id>` with those three values replaced from the verified receipt. Use single spaces, lowercase UUIDs and no brackets. Select **Check evidence**, verify the event, source and audience, then choose **Use this event**. Check any shortened excerpt against the full authorized source. If the source cannot be verified, stop. For manual entry use the **event UUID**. A receipt UUID cannot substitute for the event UUID.
+
+Before either submission, verify the full source and metadata with the authorized capture operator. The preview omits metadata. Everyone with `review:read` in this workspace, including ordinary curators, can inspect linked captures, metadata and source authors immediately upon submission. Confirm that audience in the dialog. Stop if any of the evidence is unsuitable or cannot be verified.
+
+* **New knowledge.** Open **Review changes** and use **Draft a proposal**. This form has no base record.
+* **Correction to an existing policy.** Open **Company Knowledge**, select the current record and use **Propose a correction**. Enter the corrected text, evidence and reason. Verify the selected base ID and version under **Review correction** before submission. Stop if the record has changed.
+
+Record the proposal ID, exact version, proposed change, current status and any current base version for a correction. The independent reviewer checks the exact version and linked evidence before deciding. The service compares source actor IDs. A human who controlled a linked device must defer to a different eligible reviewer even when the service enables the decision. Verify the decision receipt and the resulting authorized retrieval. Never infer approval from capture or indexing.
+
+If the initial response is lost, keep the current session open. Select **Check matching submissions** for a read-only comparison with your own original text, kind and exact evidence set. It shows up to two candidates, including cases already approved or rejected. Check the IDs, versions, audience and current state with the authorized operator. A match cannot identify an individual request conclusively. An empty result cannot prove rollback. Do not resubmit an uncertain request.
+
+An uncertain correction or decision can offer an **exact retry**. Check the original request first. A retry can complete that original write. A receipt may describe an earlier state, so verify the current proposal and head separately. Review submissions stay paused during uncertainty. Closing or hiding the page clears the local request. If access changes or the original request is lost, stop and reconcile with an authorized operator before resuming.
+
+### Lost access and restart checks
+
+* **Locked local store.** A device read can return `unauthenticated` while the store is locked. This alone cannot confirm revocation. A locked store before dispatch of enrollment, rotation or revocation returns `unavailable`. The enrolled Linux account holder unlocks their own Secret Service through the OS session. Keep the original profile. If a request may have reached Core, reconcile the exact pending operation before starting another. Follow the consumer's recovery procedure.
+* **Owner cannot sign in.** Use the approved issuer's recovery procedure for the same account. Confirm the bound identity, current grants and previous denials after sign-in. An active owner with a lost login does not make the workspace orphaned.
+* **No active administrator.** None of the initial roles has organization administration. Preserve current grants, consent and revocations. Escalate to the separately authorized governance process. Stop if no such process exists. Never rerun an initializer or grant yourself recovery authority.
+* **Service restart.** Keep the write fence and stop dependent consumers. Recheck release digests, volume, cluster, database, configuration, stable cursor key, role restrictions and all 35 ordered migration digests. Start the matching services and verify a fresh relay receipt and both socket pins as described below. Stop if socket ownership is uncertain. A `private_relay_failed` message warrants checking the exact files, mount, ownership and pins before proceeding. Never bypass the relay or publish a port.
+* **Authenticated readiness.** Sign in again and confirm identity and scope. The authorized owner inspects **Search settings** for PostgreSQL, embeddings and RuVector, then checks missing semantic and event vectors and every queued, processing, retrying or failed job. Use **Audit & Operations** to reconcile ambiguous work. Verify prior receipts, approved search, graph links, revocation and tenant denials. A liveness response or one idle device cannot prove recovery. Record elapsed time and unresolved work. Keep writes closed until the approved go-ahead.
+
+### Optional private TLS transport
+
+Use the packed Linux command `bun src/core-relay.ts /run/allura/core.json /run/allura/relay.json` (alias `relay`). Each adapter verifies its release and the exact configuration digest. Supply the same public Core configuration, a separate relay plan and a minimal environment with no `ALLURA_*` variables. Mount no private keys, application credentials or database volumes in the adapters. They forward TLS unchanged. Core alone terminates TLS. The approved client must trust the issuing CA and verify the certificate for the exact HTTPS origin.
+
+Keep PostgreSQL listening only on its own isolated loopback. The server adapter shares Core's network namespace, where it can reach only the configured Core listener at `127.0.0.1` through this transport. Publish no ports on the host. Provide a dedicated short socket directory as a shared bind mount with mode `0700`, owned by the same effective UID at each end. No symlinks. The server needs write access and the inverse client can mount this directory read-only. Use a new empty directory for each run. Its absolute path must fit in 88 bytes. Each plan has exactly these fields.
+
+1. Start the server with `{"configSha256":"<digest>","socketPath":"/run/relay/core.sock"}`. Choose the absolute socket location explicitly, within 107 bytes. The server creates a `0600` socket without replacing an existing entry. Check its `relay_listening` receipt for `unix-server`. Compare `socketDevice` and `socketInode` with `stat -Lc '%d %i' /run/relay/core.sock` on the shared mount.
+2. In the client namespace, start the inverse with `{"mode":"unix-client","configSha256":"<digest>","socketPath":"/run/relay/core.sock","socketDevice":"<decimal>","socketInode":"<decimal>"}`. It listens only on the approved `https://127.0.0.1:<port>` origin. Use an explicit unprivileged port different from the Core listener and PostgreSQL. Confirm the `unix-client` receipt. The adapter checks socket identity at startup and before passing bytes on each connection. After a server restart review the new receipt and restart the inverse with the new pins.
+3. Verify authenticated access and denials through the actual client. Stop the inverse before the server. If the socket name is occupied or changed, investigate the owner and receipt before cleanup. Never reuse a stale pin or relax TLS verification.
+
+A separately reviewed internal container bridge can use a single server adapter with `{"configSha256":"<digest>","listenAddress":"<approved RFC1918 IPv4>","listenPort":<approved integer>,"peerAddress":"<approved RFC1918 IPv4>"}`. Use distinct static addresses on an isolated private network with no host publishing or external routing. Only the exact peer is admitted. A private address alone does not establish isolation. Keep the Core origin pinned and approve the bridge independently. The Unix transport test supplies no bridge deployment evidence.
 
 ### Checking an existing database
 
@@ -47,7 +152,7 @@ SIGTERM/SIGINT stop the server and close database connections with a five-second
 
 ### Private Docker and Compose checks
 
-For a disposable Compose instance, share the database network namespace with `network_mode: service:db` so the loopback connection reaches PostgreSQL. Publish no ports. Wait for the database health check to pass. Run `init:empty` only as a separate, explicit step on a new empty target.
+For a disposable Compose instance, share the database network namespace with `network_mode: service:db` so the loopback connection reaches PostgreSQL. Publish no ports. Wait for the database health check to pass. Use the [installation choice](#start-here-for-a-new-private-team) above for a separate, one-time action on a verified new target. Never add an initializer to the service startup command or restart policy.
 
 Set the working directory to the extracted package and launch the server directly as the container process, without a shell or package-script wrapper. Use the exec form `command: ["bun", "src/core-server.ts", "/run/allura/config.json"]` with the mounted configuration path. Verify exit code 0 after stopping the container. In a local Compose check with the same package, the direct command exited 0 on SIGTERM and `bun run start` exited 139. The cause of that failure remains unconfirmed.
 
@@ -80,6 +185,14 @@ Browser testing and human approvals are unavailable in machine-only mode: `/dash
 POST `/api/agent/index/drain?group_id=allura-…&workspace_id=…` with `Content-Type: application/json`, an opaque machine `Authorization: Bearer …` credential, and exactly `{}` (an empty JSON object, not a zero-byte body). Both `proposal:write` and `memory:read` must be present in current authority AND the credential ceiling. No human cookie/assertion is accepted, and query scope cannot override credential scope. Credentials, expiry, revocation, current grants, transaction locks, RLS, own-evidence rules and existing lease/fencing checks still apply.
 
 Each explicit request attempts at most ONE eligible candidate through the existing drain library and configured embedding provider. The response is `{"jobs":[{"kind":"event|semantic","id":"…","state":"…"}]}`, or `{"jobs":[]}` when none are currently eligible. No source ID, batch limit, principal, approval or grant override is accepted. Another actor's raw evidence still requires existing evidence authority. No SQL/owner connection is exposed. This operation never approves memory, mints grants, schedules work or indexes imports automatically. A timeout or post-work authority change yields unknown outcome, not proof of rollback. Inspect returned job state and authorized retrieval/health; an empty batch does not establish backlog completion.
+
+### Supervised device indexing with the local model
+
+The separate opt-in consumer process sends one POST to `/api/agent/index/supervised-drain` per iteration. It requires the same credential and query scope checks, an empty JSON object and `X-Allura-Device-Id` matching the authenticated device. Only a paired device with `memory:read` and `proposal:write` can use this route. The only permitted extra action is `memory:capture`. The server requires the pinned local MiniLM model. Older servers reject the path. Manual drain routes retain their original contract. The core starts no worker.
+
+Before each claim, the server checks the local model with a synthetic input outside the transaction. An HTTP 200 result of `{"outcome":"local_model_unavailable","claimed":false}` confirms that the probe failed before a claim. The same explicit `claimed:false` result with `index_capacity_busy` means the probe could not start. With `lease_busy`, another device already holds the lease. The worker can back off and perform a new discovery for these confirmed cases. A job response with state `processing` alone cannot establish who took the lease. Other errors after dispatch can have an unknown outcome. The normal result contains at most one job. Empty results mean only that this device sees no eligible work now. Current device and owner authority, grants and read permission are checked again under lock at claim and finish. A device can process eligible semantic versions and its own eligible capture events. It cannot process another author's private evidence, corrections or restoration events.
+
+Run one supervisor per explicitly paired profile. Stop on a denial, uncertain outcome or unsuccessful job and investigate using authorized diagnostics before any manual restart. Never reset job state, modify leases or reissue a claim to infer completion. See the private consumer package for process setup.
 
 ## Explicit TLS and Bumblebee scanner runtime (local implementation)
 
@@ -124,6 +237,18 @@ Open `/dashboard/graph` after verifying an authorized workspace. Optional `?focu
 The service returns at most40 semantic nodes and20 source evidence nodes, with explicit truncation. Search and relationship filters narrow only this loaded slice. Edges are persisted `supersedes`, `exact_text` or authorized `evidence` links; layout position/distance is not similarity. Selecting a node reauthorizes the graph; semantic details then use a fresh exact-ID read. Source nodes show explicitly labelled graph excerpts, not an invented full-source response. The inspector receives keyboard focus and offers a bounded selected neighborhood read.
 
 Graph and List show the same selected slice and relationship facts; phone defaults to List. Native buttons remain readable independently of zoom. Drag background, use named pan/zoom controls, or focus the canvas for arrows, +/− and Home. **Fit width** restores the readable horizontal frame, not an unreadably shrunk whole-population fit. Large slices require pan or List. There is no physics simulation or unbounded browser traversal. Denial clears the graph/inspector; invalid, missing and unknown states do not retain stale success. Tests use real signed HTTPS requests and restricted disposable PostgreSQL, with malformed-response injection only for negative containment tests. Automated browser evidence is not actual-human or deployed acceptance.
+
+## Browser proposal precondition
+
+Keep the approved private sign-in adapter on the configured HTTPS origin. Use a dedicated connection per HTTP/1.1 request on both legs. Disable automatic retries, speculative delivery and redirects. Close each completed connection, including the browser-facing connection, and test a dropped acknowledgement. A browser can redeliver a POST on a reused connection even when the page called fetch once. The packaged Unix adapters forward TLS bytes unchanged. Configure HTTP handling at the approved sign-in boundary.
+
+Forward `Origin`, Fetch Metadata, `X-Allura-Expected-Principal` and `X-Allura-Proposal-Revision` unchanged. Preserve the revision response header. Reject missing required headers, duplicates and malformed values at the browser boundary. Keep these headers, request bodies and responses out of logs and caches. Keep direct API callers separate. Removing all browser markers would make a request indistinguishable from a direct API request.
+
+1. Immediately before an initial submission, the dashboard checks `GET /api/dashboard/context` for its selected scope. It sends the current principal and `X-Allura-Proposal-Revision: prepare`. The 200 response contains the unchanged context JSON and a revision header of 64 lowercase hex characters. Missing or invalid revisions stop the submit.
+2. The dashboard sends the same principal and echoes that revision on `POST /api/review/submit`. Core verifies the actor and workspace, serializes the write against this actor's other guarded submissions and compares the number of immutable first versions. Any new first version for that actor in that workspace invalidates the prior condition, even for different text. A stale condition returns HTTP 503 with an unknown outcome. Use the read-only check described above.
+3. A revision cannot identify a receipt or grant access. Never fetch another revision to retry an uncertain submission. Only after reconciliation can a human explicitly choose to start a new submission. The new submission can contain identical text and evidence.
+
+Initial browser submissions require both application headers and current `memory:read`, `review:read` and `proposal:write` access. An unmarked direct API submission retains the existing contract below and has no automatic duplicate protection. Clients opting into the principal pin on initial submission must also use the precondition. Exact-version edits and keyed corrections and decisions retain their own concurrency rules.
 
 ## Human proposal submission and manual indexing
 

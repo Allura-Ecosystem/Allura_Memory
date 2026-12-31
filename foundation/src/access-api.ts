@@ -14,6 +14,6 @@ export function createAccessGateway(sql: SQL, human: HumanConfig, origin: string
 }
 export function createAccessRoutes(sql:SQL):Route[]{return [{
     path: '/api/access', method: 'POST', identity: 'human', action: 'tenant:member',
-    handle: ({identity, scope, body}) => accessCommand(sql, identity, scope.groupId, scope.workspaceId, body!),
+    handle: ({identity, scope, body, authority}) => accessCommand(sql, identity, scope.groupId, scope.workspaceId, body!, authority),
   }];
 }

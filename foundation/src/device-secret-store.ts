@@ -1,11 +1,13 @@
-import {spawn} from 'node:child_process';
+import {spawn,execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {createHash} from 'node:crypto';
 import {constants} from 'node:fs';
 import {mkdir,lstat,open} from 'node:fs/promises';
 import {join,isAbsolute} from 'node:path';
 
+const execute=promisify(execFile);
 export type DeviceStoreScope=Readonly<{endpoint:string;groupId:string;workspaceId:string;profileId:string}>;
-export class SecretStoreError extends Error{constructor(code:'invalid'|'unavailable'|'busy'){super(`secure_store_${code}`);this.name='SecretStoreError';}}
+export class SecretStoreError extends Error{constructor(readonly code:'invalid'|'unavailable'|'busy'){super(`secure_store_${code}`);this.name='SecretStoreError';}}
 // Linux Secret Service only. No plaintext/in-memory substitute and no shell.
 export class LinuxDeviceSecretStore{
  private readonly slot:string;private readonly environment:NodeJS.ProcessEnv;
@@ -41,6 +43,34 @@ export class LinuxDeviceSecretStore{
   });
  }
  async read():Promise<string|null>{const value=await this.invoke('lookup');if(value!==null&&Buffer.byteLength(value)>8192){throw new SecretStoreError('unavailable');}return value;}
+ // A locked item can look just like a missing one to secret-tool. Only
+ // enrollment mutations need this check. Inspect metadata for the exact
+ // default collection and slot, without asking for an unlock or any secret.
+ async readForMutation():Promise<string|null>{
+  const service='/org/freedesktop/secrets';
+  const query=async(path:string,method:string,...args:string[])=>{
+   try{
+    const result=await execute('/usr/bin/gdbus',['call','--session','--dest','org.freedesktop.secrets',
+     '--object-path',path,'--method',method,...args],{env:this.environment,timeout:3000,killSignal:'SIGKILL',maxBuffer:4096,encoding:'utf8'});
+    if(result.stderr){throw new Error();}
+    return result.stdout.trimEnd();
+   }catch{throw new SecretStoreError('unavailable');}
+  };
+  const alias=await query(service,'org.freedesktop.Secret.Service.ReadAlias','default');
+  const collection=/^\(objectpath '(\/org\/freedesktop\/secrets\/collection\/[A-Za-z0-9_]+)',\)$/.exec(alias)?.[1];
+  if(!collection){throw new SecretStoreError('unavailable');}
+  const [locked,items]=await Promise.all([
+   query(collection,'org.freedesktop.DBus.Properties.Get','org.freedesktop.Secret.Collection','Locked'),
+   query(service,'org.freedesktop.Secret.Service.SearchItems',"{'application':'allura-memory-device-v1','slot':'"+this.slot+"'}")
+  ]);
+  if(locked!=='(<false>,)'){throw new SecretStoreError('unavailable');}
+  const present=items!=='(@ao [], @ao [])';
+  const match=/^\(\[objectpath '(\/org\/freedesktop\/secrets\/collection\/[A-Za-z0-9_]+)\/[A-Za-z0-9_]+'\], @ao \[\]\)$/.exec(items);
+  if(present&&match?.[1]!==collection){throw new SecretStoreError('unavailable');}
+  const value=await this.read();
+  if((value!==null)!==present){throw new SecretStoreError('unavailable');}
+  return value;
+ }
  async write(value:string):Promise<void>{if(typeof value!=='string'||!value||Buffer.byteLength(value)>8192||value.includes('\0')){throw new SecretStoreError('invalid');}await this.invoke('store',value);if(await this.read()!==value){throw new SecretStoreError('unavailable');}}
  async clear():Promise<void>{await this.invoke('clear');if(await this.read()!==null){throw new SecretStoreError('unavailable');}}
 }

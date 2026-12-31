@@ -5,6 +5,8 @@ import {capture} from '../src/capture.ts';
 import {submitProposal,getProposal} from '../src/proposals.ts';
 import {decideProposal} from '../src/decisions.ts';
 import {deleteMemory,knowledgeHistory} from '../src/lifecycle.ts';
+import {drainIndexBatch} from '../src/indexing.ts';
+import {EMBEDDING,OPENAI_EMBEDDING,type Embedder} from '../src/embedding.ts';
 import {submitRestoration} from '../src/restoration.ts';
 import {submitCorrection} from '../src/corrections.ts';
 import {createReviewGateway} from '../src/review-api.ts';
@@ -20,6 +22,20 @@ test('restoration copies exact history into pending proposal with current permis
   const base=await deleted(),request=input(base.semantic_version_id),bytes=await submitRestoration(f.app,f.identities.curator,f.scope,request),receipt=JSON.parse(bytes);
   expect(receipt.status).toBe('pending_review');expect(await submitRestoration(f.app,f.identities.curator,f.scope,request)).toBe(bytes);
   expect((await knowledgeHistory(f.app,f.identities.viewer,f.scope,base.knowledge_id))[0]?.lifecycle).toBe('deprecated');
+  // Only a real, scoped receipt can fill spare local capacity. The reviewer
+  // can drain the semantic version but cannot discover the submitter's event.
+  const model:Embedder={identity:EMBEDDING,embed:async()=>[1,...Array<number>(383).fill(0)]};
+  const semantic={kind:'semantic',id:base.semantic_version_id,state:'succeeded'} as const;
+  expect(await drainIndexBatch(f.app,f.identities.reviewer,f.scope,model)).toEqual([semantic]);
+  expect(await drainIndexBatch(f.app,f.identities.curator,f.scope,{...model,identity:OPENAI_EMBEDDING})).toEqual([semantic]);
+  let duringLease:unknown;
+  const local:Embedder={...model,embed:async(text,signal)=>{
+   duringLease=await drainIndexBatch(f.app,f.identities.curator,f.scope,model,1,signal);
+   return model.embed(text,signal);
+  }};
+  expect(await drainIndexBatch(f.app,f.identities.curator,f.scope,local,1)).toEqual([{kind:'event',id:receipt.evidence_event_id,state:'succeeded'}]);
+  expect(duringLease).toEqual([]);
+  expect(await drainIndexBatch(f.app,f.identities.curator,f.scope,model)).toEqual([]);
   const p=await getProposal(f.app,f.identities.reviewer,f.scope,receipt.proposal_id);expect(p.summary).toBe('Historical content');expect(p.correction).toMatchObject({restoration:{sourceMemoryId:base.semantic_version_id,expectedHeadRevision:2}});
   await expect(submitRestoration(f.app,f.identities.curator,f.scope,{...request,rationale:'changed'})).rejects.toThrow('conflict');
   await expect(submitRestoration(f.app,f.identities.curator,f.scope,{...request,content:'forged content'})).rejects.toThrow('invalid');

@@ -4,7 +4,7 @@ import {createGateway,type Route} from './gateway.ts';
 import {DatabaseStore} from './persistence.ts';
 import {type Embedder} from './embedding.ts';
 import {listOperations,scopedHealth} from './operations.ts';
-import {drainIndexBatch} from './indexing.ts';
+import {drainIndexBatch,drainLocalDeviceJob} from './indexing.ts';
 import {DecisionError} from './decisions.ts';
 import {type Scope} from './authority.ts';
 export function createOperationsGateway(sql:SQL,human:HumanConfig,origin:string,provider:Embedder):(request:Request)=>Promise<Response>{
@@ -18,7 +18,14 @@ export function createOperationsRoutes(sql:SQL,provider:Embedder,projectionConfi
  );}
  for(const identity of ['human','machine'] as const){routes.push({path:identity==='human'?'/api/index/drain':'/api/agent/index/drain',method:'POST',identity,action:'proposal:write',additionalActions:()=>identity==='machine'?['memory:read']:[],handle:async context=>{
   if(!context.body||Object.keys(context.body).length!==0){throw new DecisionError('invalid');}
-  return {jobs:await drainIndexBatch(sql,context.identity,context.scope,provider,1,context.signal)};
+  return {jobs:await drainIndexBatch(sql,context.identity,context.scope,provider,1,context.signal,context.authority)};
  }});}
+ // A separate path prevents an older server from silently treating a
+ // supervised request as a manual drain using its configured provider.
+ routes.push({path:'/api/agent/index/supervised-drain',method:'POST',identity:'machine',action:'proposal:write',additionalActions:()=>['memory:read'],handle:async context=>{
+  if(!context.body||Object.keys(context.body).length!==0){throw new DecisionError('invalid');}
+  if(context.identity.kind!=='device'||context.request.headers.get('X-Allura-Device-Id')!==context.authority.principalId){throw new DecisionError('forbidden');}
+  return drainLocalDeviceJob(sql,context.identity,context.scope,provider,context.signal,context.authority);
+ }});
  return routes;
 }

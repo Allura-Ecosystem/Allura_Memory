@@ -1,4 +1,45 @@
-import {type Action} from './authority.ts';
+import {type Action,type Scope} from './authority.ts';
+// A stale browser can't act as a different signed-in person. This assertion
+// only narrows a server-authenticated request. It never supplies an identity.
+export const DASHBOARD_EXPECTED_PRINCIPAL='X-Allura-Expected-Principal';
+export const PROPOSAL_REVISION='X-Allura-Proposal-Revision';
+export function validProposalRevision(value:unknown):value is string{
+ return typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
+}
+// Labels are displayed next to immutable IDs. Reject hidden direction
+// changes, control characters, invalid scalars and invisible line breaks.
+export function validWorkspaceName(value:unknown):value is string{
+ return typeof value==='string'&&value.length>0&&value.length<=200&&value===value.trim()&&
+  !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)&&new TextEncoder().encode(value).length<=200;
+}
+const commands=new Set([
+ '/api/access','/api/apps/configure','/api/devices/command','/api/index/drain','/api/memory/delete',
+ '/api/projection/authorize','/api/projection/process','/api/projection/revoke',
+ '/api/review/submit','/api/review/correction','/api/review/restoration','/api/review/decision',
+]);
+const getRoutes=new Set(['/api/access/identity','/api/apps','/api/dashboard/context','/api/health','/api/evidence','/api/projection/configuration']);
+const postReads=new Set(['/api/apps/view','/api/dashboard/proposals','/api/dashboard/source','/api/dashboard/submission-check','/api/memory/list','/api/memory/get','/api/memory/search','/api/memory/graph','/api/memory/history','/api/review/proposal','/api/review/evidence','/api/operations']);
+export function dashboardRoute(path:string):'command'|'read'|'get'|undefined{
+ return commands.has(path)?'command':postReads.has(path)?'read':getRoutes.has(path)?'get':undefined;
+}
+export function validPrincipalId(value:unknown):value is string{
+ return typeof value==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+}
+// This is an explicit selection, never a credential. It must match the open
+// workspace before the client sends it and before the server reads an event.
+export function evidenceReference(raw:unknown,scope:Scope):string|null{
+ if(typeof raw!=='string'||raw.length>192){return null;}
+ const parts=raw.split(' ');
+ return parts.length===4&&parts[0]==='allura-evidence-v1'&&parts[1]===scope.groupId&&parts[2]===scope.workspaceId&&
+  validPrincipalId(parts[3])?parts[3]:null;
+}
+export function validSubmissionCheck(body:Record<string,unknown>,scope:Scope):boolean{
+ const {groupId,workspaceId,summary,assertionKind,evidenceIds}=body;
+ return Object.keys(body).length===5&&groupId===scope.groupId&&workspaceId===scope.workspaceId&&
+  (assertionKind==='observation'||assertionKind==='inference')&&typeof summary==='string'&&!!summary.trim()&&
+  new TextEncoder().encode(summary).length<=12000&&!/\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(summary)&&
+  Array.isArray(evidenceIds)&&evidenceIds.length>0&&evidenceIds.length<=32&&new Set(evidenceIds).size===evidenceIds.length&&evidenceIds.every(validPrincipalId);
+}
 // Navigation hints only: the server resolves current human authority on every request.
 export const DASHBOARD_ROUTES=Object.freeze([
  {page:'overview',path:'/dashboard',label:'Home',action:'memory:read'},

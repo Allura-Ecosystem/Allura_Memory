@@ -21,6 +21,23 @@ test('operator route viewport matrix has named readable controls and no document
     if(width===390){await expect(page.getByText('Menu',{exact:true})).toBeVisible();if(route.page==='graph'){await expect(page.getByRole('button',{name:'List',exact:true})).toHaveAttribute('aria-pressed','true');}}
     const scan=await new AxeBuilder({page}).withTags(['wcag2a','wcag2aa','wcag21a','wcag21aa','wcag22aa']).analyze();await fs.writeFile(path.join(data.evidence,`axe-${width}-${route.page}.json`),JSON.stringify(scan,null,2));expect(scan.violations.map(v=>({id:v.id,nodes:v.nodes.map(n=>({target:n.target,summary:n.failureSummary}))}))).toEqual([]);expect(scan.passes.length).toBeGreaterThan(0);
     const screenshot=`surface-${width}-${route.page}.png`;await page.screenshot({path:path.join(data.evidence,screenshot),fullPage:true});observations.push({page:route.page,width,buttons:count,screenshot,axePasses:scan.passes.length,axeIncomplete:scan.incomplete.map(v=>v.id)});
+    if(width===1440&&route.page==='memories'){
+     // Reflow the populated view, then check the whole focus ring after
+     // native keyboard navigation, without scrolling the fields ourselves.
+     await page.setViewportSize({width:640,height:480});
+     const tenant=page.getByLabel('Tenant namespace',{exact:true}),workspace=page.getByLabel('Workspace UUID',{exact:true});
+     await workspace.focus();
+     for(const target of [tenant,workspace]){
+      await page.keyboard.press(target===tenant?'Shift+Tab':'Tab');
+      expect(await target.evaluate(el=>{
+       const doc=el.ownerDocument,view=doc.defaultView!,style=view.getComputedStyle(el),rect=el.getBoundingClientRect();
+       const width=parseFloat(style.outlineWidth),pad=width+Math.max(0,parseFloat(style.outlineOffset));
+       return doc.activeElement===el&&el.matches(':focus-visible')&&width>=2&&
+        rect.top>=pad&&rect.bottom+pad<=view.innerHeight+0.5&&rect.left>=pad&&rect.right+pad<=doc.documentElement.clientWidth+0.5;
+      })).toBe(true);
+     }
+     await page.setViewportSize({width,height:1000});
+    }
    }}
    expect(observations.length).toBe(data.routes.length*data.widths.length);expect(new Set(observations.map(x=>`${x.page}/${x.width}`)).size).toBe(observations.length);await fs.writeFile(path.join(data.evidence,'surface-observations.json'),JSON.stringify({kind:'local-synthetic-browser-evidence',humanAcceptance:false,observations},null,2));
   });expect(checks).toBeGreaterThanOrEqual(DASHBOARD_ROUTES.length*3*5);

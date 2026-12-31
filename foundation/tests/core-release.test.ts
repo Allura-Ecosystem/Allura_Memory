@@ -22,8 +22,8 @@ import {submitProposal} from '../src/proposals.ts';
 import {decideProposal} from '../src/decisions.ts';
 let target:RecoveryTarget,directory:string,environment:Record<string,string>,f:Awaited<ReturnType<typeof fixture>>,child:ReturnType<typeof Bun.spawn>|undefined,endpoint:string,credential:string,scannerEvidenceId:string;
 async function run(args:string[],env=environment,timeout=180000){const p=Bun.spawn(args,{cwd:directory,env,stdout:'pipe',stderr:'pipe',timeout});const [stdout,stderr,exit]=await Promise.all([new Response(p.stdout).text(),new Response(p.stderr).text(),p.exited]);return {stdout,stderr,exit};}
-async function start(protocol='http:'){
- const p=Bun.spawn([process.execPath,'src/core-server.ts','config.json'],{cwd:directory,env:environment,stdout:'pipe',stderr:'pipe'});child=p;const reader=p.stdout.getReader();let text='';const timeout=setTimeout(()=>p.kill(),35000);
+async function start(protocol='http:',runtime=environment,file='config.json'){
+ const p=Bun.spawn([process.execPath,'src/core-server.ts',file],{cwd:directory,env:runtime,stdout:'pipe',stderr:'pipe'});child=p;const reader=p.stdout.getReader();let text='';const timeout=setTimeout(()=>p.kill(),35000);
  try{while(!text.includes('\n')){const next=await reader.read();if(next.done){throw new Error('Core did not report readiness');}text+=new TextDecoder().decode(next.value);if(text.length>4096){throw new Error('Core readiness overflow');}}const ready=JSON.parse(text.split('\n')[0]!);expect(ready.event).toBe('listening');expect(ready.host).toBe('127.0.0.1');endpoint=`${protocol}//127.0.0.1:${ready.port}/mcp`;return p;
  }finally{clearTimeout(timeout);reader.releaseLock();}
 }
@@ -140,17 +140,253 @@ test('packed DOC-J01 through DOC-J06 journey preserves review atomicity replay p
   const second=new AlluraClient({endpoint,groupId:f.scope.groupId,workspaceId:f.scope.workspaceId,token:async()=>credential,allowLoopback:true});try{await second.connect();expect(await second.get({id:approved.semantic_version_id})).toMatchObject({id:approved.semantic_version_id,content:refreshed.summary,lifecycle:'current'});}finally{await second.close();}
   const correction=await value(await human('curator','/api/review/correction',{baseMemoryId:approved.semantic_version_id,expectedBaseVersion:'1',content:'Journey cobalt regulator setting three',rationale:'Revised interpretation of original evidence',evidenceIds:[receipt.event_id],operationKey:'journey-correction'}));const corrected=await value(await human('reviewer','/api/review/decision',{...request,proposalId:correction.proposal_id,reviewedProposalVersion:1,operationKey:'journey-correction-decision'}));
   await expect(agent.get({id:approved.semantic_version_id})).rejects.toThrow('not_found');expect((await agent.get({id:approved.semantic_version_id,history:true})).lifecycle).toBe('superseded');
-  const current=await agent.get({id:String(corrected.semantic_version_id)});expect(current.content).toBe('Journey cobalt regulator setting three');expect((await human('viewer','/api/memory/get',{id:corrected.semantic_version_id},f.foreignWorkspace)).status).toBe(403);for(let i=0;i<3;i++){await value(await human('curator','/api/index/drain',{}));}const updated=await value(await human('viewer','/api/memory/search',{query:'cobalt regulator',mode:'vector',limit:10}));expect(updated.used).toContain('vector');const currentIds=(updated.results as {id:string}[]).map(r=>r.id);expect(currentIds).toContain(String(corrected.semantic_version_id));expect(currentIds).not.toContain(approved.semantic_version_id);
+  const current=await agent.get({id:String(corrected.semantic_version_id)});expect(current.content).toBe('Journey cobalt regulator setting three');expect((await human('viewer','/api/memory/get',{id:corrected.semantic_version_id},f.foreignWorkspace)).status).toBe(403);
+  // Keep the ordinary semantic job first, then fill an otherwise empty drain
+  // with just the correction author's local evidence. Never repeat either job.
+  for(const expected of [
+   [{kind:'semantic',id:corrected.semantic_version_id,state:'succeeded'}],
+   [{kind:'event',id:correction.evidence_event_id,state:'succeeded'}],
+   []
+  ]){
+   const drained=await value(await human('curator','/api/index/drain',{}));
+   expect(drained.jobs).toEqual(expected);
+  }
+  const updated=await value(await human('viewer','/api/memory/search',{query:'cobalt regulator',mode:'vector',limit:10}));expect(updated.used).toContain('vector');const currentIds=(updated.results as {id:string}[]).map(r=>r.id);expect(currentIds).toContain(String(corrected.semantic_version_id));expect(currentIds).not.toContain(approved.semantic_version_id);
   const removed=await value(await human('author','/api/memory/delete',{memoryId:corrected.semantic_version_id,expectedHeadRevision:2,reason:'Journey fixture lifecycle validation',operationKey:'journey-delete'}));expect(removed.outcome).toBe('deprecated');await expect(agent.get({id:String(corrected.semantic_version_id)})).rejects.toThrow('not_found');expect((await agent.get({id:String(corrected.semantic_version_id),history:true})).lifecycle).toBe('deprecated');expect(await agent.get({kind:'receipt',id:String(receipt.receipt_id)})).toEqual(receipt);
   expect((await agent.search({query:'cobalt'})).results).toEqual([]);
  }finally{await agent.close();await stop();await f.owner`UPDATE allura.workspace_grants SET review_approve=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.author}::uuid`;}
 },120000);
+async function verifyRelayAssets(socketPath:string,configPath:string,base:Record<string,string>){
+ // Use the pinned independent Node client with only the synthetic CA and
+ // public profile. Exercise the Unix leg alone and the full adapter pair.
+ const result=await run(['node','--input-type=module','-e',String.raw`
+import {get} from 'node:https';
+import {readFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+const [socketPath,configPath]=process.argv.slice(1);
+const {origin,tls}=JSON.parse(await readFile(configPath,'utf8'));
+const ca=await readFile(tls.certificateFile);
+const files=['allura-lettermark.png','app.js','app.css'];
+const rows=[];
+for(const direct of [true,false]){
+ const request=file=>new Promise((resolve,reject)=>{
+  const options={agent:false,ca,rejectUnauthorized:true,headers:{Connection:'close'},...(direct?{socketPath}:{})};
+  get(new URL('/assets/'+file,origin),options,response=>{
+   response.once('error',reject);
+   if(!response.socket.authorized||response.statusCode!==200){reject(new Error('unverified asset'));return;}
+   response.pause();resolve(response);
+  }).once('error',reject);
+ });
+ const digest=async response=>{
+  const hash=createHash('sha256');let length=0;
+  for await(const chunk of response){hash.update(chunk);length+=chunk.length;}
+  if(!response.complete||String(length)!==response.headers['content-length']){throw new Error('incomplete asset');}
+  return hash.digest('hex');
+ };
+ // Hold the larger streams behind a complete, independently verified
+ // response. This creates backpressure without relying on a sleep.
+ const waiting=await Promise.all(files.map(request));
+ const control=await digest(await request('app.css'));
+ rows.push([...await Promise.all(waiting.map(digest)),control]);
+}
+console.log(JSON.stringify(rows));
+`,socketPath,configPath],base,5000);
+ expect(result.exit).toBe(0);expect(result.stderr).toBe('');
+ const {inputs}=await verifyCoreRelease(directory);
+ const expected=['allura-lettermark.png','app.js','app.css','app.css'].map(name=>inputs['dashboard/'+name]);
+ expect(JSON.parse(result.stdout)).toEqual([expected,expected]);
+}
+async function verifyPrivateRelay(configPath:string,configSha256:string,base:Record<string,string>,assertContext:()=>Promise<void>){
+ const folder=await mkdtemp(join(tmpdir(),'rl-')),socketPath=join(folder,'core.sock'),planPath=join(folder,'relay.json');
+ const args=[process.execPath,'src/core-relay.ts',configPath,planPath],serverPlan={configSha256,socketPath};
+ const write=(plan:object)=>writeFile(planPath,JSON.stringify(plan),{mode:0o600});
+ const spawn=()=>Bun.spawn(args,{cwd:directory,env:base,stdin:'ignore',stdout:'pipe',stderr:'pipe'});
+ const processes:ReturnType<typeof spawn>[]=[];
+ async function listen(plan:object){
+  await write(plan);
+  const p=spawn();processes.push(p);
+  const reader=p.stdout.getReader(),timeout=setTimeout(()=>p.kill('SIGKILL'),5000);
+  try{
+   let line='';
+   while(!line.includes('\n')){
+    const next=await reader.read();
+    if(next.done||line.length+next.value.length>4096){throw new Error('Relay readiness failed');}
+    line+=new TextDecoder().decode(next.value);
+   }
+   if(line.indexOf('\n')!==line.length-1){throw new Error('Extra relay output');}
+   return JSON.parse(line);
+  }finally{clearTimeout(timeout);reader.releaseLock();}
+ }
+ async function refuse(plan:object){
+  await write(plan);const failure=await run(args,base,3000);
+  expect(failure.exit).toBe(1);expect(failure.stdout).toBe('');
+  expect(JSON.parse(failure.stderr)).toEqual({outcome:'unavailable',reason:'private_relay_failed'});
+ }
+ try{
+  await refuse({...serverPlan,configSha256:'0'.repeat(64)});
+  await chmod(folder,0o755);
+  try{await refuse(serverPlan);}finally{await chmod(folder,0o700);}
+  const alias=join(folder,'alias');await symlink(planPath,alias);
+  await refuse({...serverPlan,socketPath:alias});
+  const server=await listen(serverPlan),socket=await stat(socketPath,{bigint:true});
+  expect(socket.isSocket()).toBe(true);expect(socket.mode&0o777n).toBe(0o600n);
+  const pin={socketDevice:String(socket.dev),socketInode:String(socket.ino)};
+  expect(server).toEqual({event:'relay_listening',mode:'unix-server',...pin});
+  await refuse(serverPlan);
+  const inverse={...serverPlan,mode:'unix-client',...pin};
+  await refuse({...inverse,socketInode:'0'});
+  await refuse({...inverse,socketDevice:'0'});
+  await refuse({...inverse,listenAddress:'127.0.0.2'});
+  expect(await listen(inverse)).toEqual({event:'relay_listening',mode:'unix-client'});
+  await verifyRelayAssets(socketPath,configPath,base);
+  await assertContext();
+ }finally{
+  const outcomes=await Promise.all(processes.reverse().map(async p=>{
+   const timeout=setTimeout(()=>p.kill('SIGKILL'),5000);
+   try{
+    p.kill('SIGTERM');
+    const [exit,next,errors]=await Promise.all([p.exited,p.stdout.getReader().read(),new Response(p.stderr).text()]);
+    return {exit,silent:next.done&&!errors};
+   }finally{clearTimeout(timeout);}
+  }));
+  const socketGone=await stat(socketPath).then(()=>false,(error:NodeJS.ErrnoException)=>error.code==='ENOENT');
+  await rm(folder,{recursive:true,force:true});
+  expect(socketGone).toBe(true);
+  for(const result of outcomes){expect(result).toEqual({exit:0,silent:true});}
+ }
+}
+async function verifyPrivateInstall(){
+ // This has its own isolated cluster. The separate init:empty fixture and its
+ // zero-principal assertions must remain untouched.
+ const fresh=await createRecoveryTarget();
+ let db:SQL|undefined;
+ try{
+  const root=await recoveryConnection(fresh),app=new URL(root);
+  const application=randomBytes(32).toString('hex'),startup=randomBytes(32).toString('hex');
+  const base={PATH:environment.PATH!,HOME:directory,TMPDIR:tmpdir()};
+  const init={...base,ALLURA_INIT_DATABASE_URL:root,ALLURA_INIT_APP_PASSWORD:application,ALLURA_INIT_STARTUP_PASSWORD:startup};
+  db=new SQL(root,{max:1});
+  const [target]=await db`SELECT d.datname AS database,d.oid::text AS "databaseOid",c.system_identifier::text AS "systemIdentifier"
+   FROM pg_database d CROSS JOIN pg_control_system() c WHERE d.datname=current_database()`;
+  const configPath=join(directory,'private-core.json'),planPath=join(directory,'first.json');
+  const cert=join(directory,'private-cert.pem'),key=join(directory,'private-key.pem');
+  expect(Bun.spawnSync(['openssl','req','-x509','-newkey','rsa:2048','-nodes','-keyout',key,'-out',cert,'-days','1','-subj','/CN=127.0.0.1','-addext','subjectAltName=IP:127.0.0.1'],{stdout:'pipe',stderr:'pipe'}).exitCode).toBe(0);
+  await chmod(key,0o600);
+  const held=()=>Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>new Response(null,{status:404})});
+  const core=held(),client=held();
+  const origin=`https://127.0.0.1:${client.port}`;
+  const hash=(text:string)=>createHash('sha256').update(text).digest('hex');
+  const groupId='allura-private-'+randomUUID(),workspaceId=randomUUID(),workspaceName='Private installation';
+  const label=JSON.stringify(['allura-private-workspace-v1',groupId,workspaceId,workspaceName]);
+  const profile=JSON.stringify({origin,port:core.port,issuer:f.humanConfig.issuer,audience:f.humanConfig.audience,workspaceLabelSha256:hash(label),
+   keys:[{kid:'key',pem:f.humanConfig.keys.get('key')!.export({type:'spki',format:'pem'})}],tls:{certificateFile:cert,privateKeyFile:key}});
+  await core.stop(true);await client.stop(true);
+  await writeFile(configPath,profile,{mode:0o600});
+  const plan={...target,configSha256:hash(profile),groupId,workspaceId,workspaceName,
+   owner:{subject:f.scope.groupId+':author',principalId:randomUUID(),role:'workspace_admin',reviewApprove:false},
+   reviewer:{subject:f.scope.groupId+':reviewer',principalId:randomUUID(),role:'curator',reviewApprove:true}};
+  const digest=hash(JSON.stringify(plan)),owner=f.jwt('author'),reviewer=f.jwt('reviewer');
+  const proofs=(sha:string)=>({owner:{assertion:owner,acceptedPlanSha256:sha},reviewer:{assertion:reviewer,acceptedPlanSha256:sha}});
+  async function install(values:Record<string,unknown>=plan,custom?:string){
+   const text=JSON.stringify(values);await writeFile(planPath,text,{mode:0o600});
+   const processChild=Bun.spawn([process.execPath,'src/core-init.ts','--private',configPath,planPath],{cwd:directory,env:init,stdin:'pipe',stdout:'pipe',stderr:'pipe',timeout:10000});
+   processChild.stdin.write(custom??JSON.stringify(proofs(hash(text))));processChild.stdin.end();
+   const [stdout,stderr,exit]=await Promise.all([new Response(processChild.stdout).text(),new Response(processChild.stderr).text(),processChild.exited]);
+   expect([owner,reviewer,application,startup,new URL(root).password,plan.owner.subject,plan.reviewer.subject].some(secret=>(stdout+stderr).includes(secret))).toBe(false);
+   if(exit!==0){expect(stdout).toBe('');expect(JSON.parse(stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});}
+   return {exit,stdout};
+  }
+  await writeFile(planPath,JSON.stringify(plan),{mode:0o600});
+  await chmod(planPath,0o644);
+  try{expect((await install()).exit).toBe(1);}finally{await chmod(planPath,0o600);}
+  // Keep an empty named FIFO open at both ends. The installer must
+  // refuse the descriptor immediately, before attempting to read a proof.
+  const fifo=join(directory,'private-named-fifo');
+  expect((await run(['mkfifo','-m','600',fifo],base,3000)).exit).toBe(0);
+  try{
+   const denied=await run(['sh','-c','exec 0<>"$1"; shift; exec "$@"','-',fifo,process.execPath,'src/core-init.ts','--private',configPath,planPath],init,3000);
+   expect(denied.exit).toBe(1);expect(denied.stdout).toBe('');
+   expect(JSON.parse(denied.stderr)).toEqual({outcome:'unavailable',reason:'core_initialization_failed'});
+  }finally{await rm(fifo);}
+  const valid=proofs(digest);
+  // Even an installation that displays only immutable IDs must reject
+  // invisible direction changes in its consent-bound workspace name.
+  const withoutLabel=JSON.stringify({...JSON.parse(profile),workspaceLabelSha256:undefined});
+  await writeFile(configPath,withoutLabel,{mode:0o600});
+  try{
+   expect((await install({...plan,configSha256:hash(withoutLabel),workspaceName:'Private\u202e installation'})).exit).toBe(1);
+  }finally{await writeFile(configPath,profile,{mode:0o600});}
+  const trio={...plan,contributor:{subject:f.scope.groupId+':curator',principalId:randomUUID(),role:'curator',reviewApprove:false}};
+  const three=proofs(hash(JSON.stringify(trio)));
+  expect((await install(trio)).exit).toBe(1);
+  expect((await install(trio,JSON.stringify({...three,contributor:three.reviewer}))).exit).toBe(1);
+
+  for(const denied of [{...plan,databaseOid:'0'},{...plan,systemIdentifier:'0'},{...plan,configSha256:'0'.repeat(64)},
+   {...plan,workspaceName:'Different name'},{...plan,workspaceId:randomUUID()},{...plan,groupId:'allura-other'},
+   {...plan,reviewer:{...plan.reviewer,subject:plan.owner.subject}},{...plan,owner:{...plan.owner,reviewApprove:true}},
+   {...plan,reviewer:{...plan.reviewer,subject:f.scope.groupId+':viewer'}}]){
+   expect((await install(denied)).exit).toBe(1);
+  }
+  for(const denied of [{owner:valid.owner},{...valid,reviewer:valid.owner},{owner:valid.reviewer,reviewer:valid.owner},
+   {...valid,reviewer:{...valid.reviewer,acceptedPlanSha256:'0'.repeat(64)}}]){
+   expect((await install(plan,JSON.stringify(denied))).exit).toBe(1);
+  }
+  expect((await install(plan,'{"owner":{},'+JSON.stringify(valid).slice(1))).exit).toBe(1);
+  expect((await db`SELECT to_regnamespace('allura') IS NULL AND NOT EXISTS
+    (SELECT FROM pg_roles WHERE rolname IN ('allura_app','allura_startup')) AS untouched`)[0].untouched).toBe(true);
+  await db.unsafe('CREATE TABLE public.occupied(id integer)');
+  expect((await install()).exit).toBe(1);
+  await db.unsafe('DROP TABLE public.occupied');
+  const database=target.database as string;
+  if(!/^[a-z][a-z0-9_]{0,62}$/.test(database)){throw new Error();}
+  for(const object of ['SCHEMA public','DATABASE "'+database+'"']){
+   await db.unsafe('GRANT CREATE ON '+object+' TO PUBLIC');
+   try{
+    expect((await install()).exit).toBe(1);
+    expect((await db`SELECT to_regnamespace('allura') IS NULL AND NOT EXISTS
+     (SELECT FROM pg_roles WHERE rolname IN ('allura_app','allura_startup')) AS untouched`)[0].untouched).toBe(true);
+   }finally{await db.unsafe('REVOKE CREATE ON '+object+' FROM PUBLIC');}
+  }
+  const installed=await install();expect(installed.exit).toBe(0);
+  expect(JSON.parse(installed.stdout)).toEqual({event:'initialized',knowledge:'empty',authority:'private_pair',planSha256:digest,
+   groupId:plan.groupId,workspaceId:plan.workspaceId,ownerId:plan.owner.principalId,reviewerId:plan.reviewer.principalId});
+  expect((await install()).exit).toBe(1);
+  expect((await db`SELECT (SELECT count(*) FROM allura.principals)=2
+   AND (SELECT count(*) FROM allura.workspace_grants)=2 AND (SELECT count(*) FROM allura.schema_migrations)=35
+   AND NOT EXISTS(SELECT FROM allura.memberships WHERE org_admin OR workspace_create)
+   AND NOT EXISTS(SELECT FROM allura.events) AND NOT EXISTS(SELECT FROM allura.machine_credentials) AS isolated`)[0].isolated).toBe(true);
+  app.username='allura_app';app.password=application;
+  await start('https:',{...base,ALLURA_DATABASE_URL:app.href,ALLURA_STARTUP_PASSWORD:startup,ALLURA_CURSOR_KEY:randomBytes(32).toString('base64url'),
+   ALLURA_WORKSPACE_LABEL_B64URL:Buffer.from(label).toString('base64url')},configPath);
+  const tls={ca:await readFile(cert,'utf8'),rejectUnauthorized:true},query=new URLSearchParams({group_id:plan.groupId,workspace_id:plan.workspaceId});
+  const context=(token:string)=>fetch(new URL('/api/dashboard/context?'+query,endpoint),{tls,headers:{'Cf-Access-Jwt-Assertion':token}});
+  for(const [token,actor] of [[owner,plan.owner],[reviewer,plan.reviewer]] as const){
+   const response=await context(token);expect(response.status).toBe(200);
+   const identity=await response.json() as {principalId:string;role:string;actions:string[];workspaceName:string};
+   expect(identity.workspaceName).toBe(plan.workspaceName);
+   expect(identity.principalId).toBe(actor.principalId);expect(identity.role).toBe(actor.role);
+   expect(identity.actions.includes('review:approve')).toBe(actor.reviewApprove);
+   expect(identity.actions.includes('workspace:grants:manage')).toBe(!actor.reviewApprove);
+  }
+  expect((await context(f.jwt('viewer'))).status).toBe(403);
+  await verifyPrivateRelay(configPath,plan.configSha256,base,async()=>{
+   const destination=new URL('/api/dashboard/context?'+query,origin);
+   const request=(token:string)=>fetch(destination,{tls,keepalive:false,headers:{'Cf-Access-Jwt-Assertion':token}});
+   const response=await request(owner);
+   expect(response.status).toBe(200);
+   expect((await response.json() as {principalId:string}).principalId===plan.owner.principalId).toBe(true);
+   expect((await request(f.jwt('viewer'))).status).toBe(403);
+   expect((await fetch(destination,{tls,keepalive:false})).status).toBe(401);
+  });
+ }finally{await stop();await db?.close();await closeRecoveryTarget(fresh);}
+}
 test('clean packed core initializes without seed knowledge and survives real server and database restarts',async()=>{
  await start();const options=()=>({endpoint,groupId:f.scope.groupId,workspaceId:f.scope.workspaceId,token:async()=>credential,allowLoopback:true});const a=new AlluraClient(options());await a.connect();const receipt=await a.add({content:'Packaged orchid system observation',idempotency_key:'core-restart'});await a.close();
  const proposal=await submitProposal(f.app,f.identities.machine,f.scope,{summary:'Approved orchid system knowledge',assertionKind:'observation',evidenceIds:[String(receipt.event_id)]});const approved=JSON.parse(await decideProposal(f.app,f.identities.reviewer,f.scope,{proposalId:proposal.id,reviewedProposalVersion:1,decision:'approve',rationale:'Independent fixture decision',evidenceIds:[receipt.event_id],operationKey:'core-approve'}));
  await stop();await f.close();await restartRecoveryTarget(target);const ownerUrl=await recoveryConnection(target),appUrl=new URL(f.appUrl);appUrl.port=new URL(ownerUrl).port;environment.ALLURA_DATABASE_URL=appUrl.href;f.owner=new SQL(ownerUrl);f.app=new SQL(appUrl.href);await start();
  const b=new AlluraClient(options());try{await b.connect();expect(await b.get({kind:'receipt',id:String(receipt.receipt_id)})).toEqual(receipt);expect((await b.get({id:approved.semantic_version_id})).content).toBe('Approved orchid system knowledge');await f.owner`UPDATE allura.workspace_grants SET active=false WHERE group_id=${f.scope.groupId} AND principal_id=${f.ids.machine}::uuid`;await expect(b.list()).rejects.toThrow('forbidden');}finally{await b.close();}
  await stop();
+ await verifyPrivateInstall();
 },60000);
 // Hash every synthetic user-table row, the schema and grants without putting
 // any of the source values in an assertion failure or a test report.

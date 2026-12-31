@@ -2,6 +2,7 @@ import {SQL} from 'bun';
 import {readFile,lstat} from 'node:fs/promises';
 import {fileURLToPath} from 'node:url';
 import {parseCoreConfig} from './core-config.ts';
+import {privateJson} from './private-plan.ts';
 import {verifyCoreRelease} from './core-release.ts';
 import {createCoreGateway} from './core-api.ts';
 import {createDashboardHandler} from './dashboard-server.ts';
@@ -19,9 +20,12 @@ async function main(){
  try{
   if(process.argv.length!==3||Bun.version!=='1.3.14'){throw new Error();}const release=await verifyCoreRelease(root),metadata=await lstat(process.argv[2]!);if(!metadata.isFile()||metadata.isSymbolicLink()||metadata.size>65536){throw new Error();}
   const {withVerifiedStartup}=await import('./core-startup.ts');
-  const config=parseCoreConfig(JSON.parse(await readFile(process.argv[2]!,'utf8')),process.env),tls=config.tls?await loadCoreTls(config.tls):undefined;sql=new SQL(config.databaseUrl,{max:16,connectionTimeout:5,idleTimeout:30});
+  const bytes=await readFile(process.argv[2]!),raw:unknown=JSON.parse(bytes.toString('utf8'));
+  // A pinned profile must use the same unambiguous JSON as the approved plan.
+  const pinned=raw!==null&&typeof raw==='object'&&Object.hasOwn(raw,'workspaceLabelSha256');
+  const config=parseCoreConfig(pinned?privateJson(bytes):raw,process.env),tls=config.tls?await loadCoreTls(config.tls):undefined;sql=new SQL(config.databaseUrl,{max:16,connectionTimeout:5,idleTimeout:30});
   const oauthProvider=config.oauth?new LocalOAuthProvider(sql,config.oauth):undefined;
-  const provider=await createEmbedder(config.embedding,process.env),handler=await createDashboardHandler(createCoreGateway(sql,config.human,config.origin,config.cursorKey,provider,undefined,config.scanner,config.mode,oauthProvider,config.workCapability),join(root,'dashboard'),config.mode);
+  const provider=await createEmbedder(config.embedding,process.env),handler=await createDashboardHandler(createCoreGateway(sql,config.human,config.origin,config.cursorKey,provider,undefined,config.scanner,config.mode,oauthProvider,config.workCapability,config.workspaceLabel),join(root,'dashboard'),config.mode);
   let ready=false;
   await withVerifiedStartup(sql,config.databaseUrl,process.env.ALLURA_STARTUP_PASSWORD,async app=>{
     const schema=await app`SELECT to_regclass('allura.events') IS NOT NULL

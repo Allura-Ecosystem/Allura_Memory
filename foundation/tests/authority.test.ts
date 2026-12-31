@@ -1,7 +1,9 @@
 import { test, expect } from 'bun:test';
+import type { SQL } from 'bun';
+import { scopedTransaction } from '../src/persistence.ts';
 import { generateKeyPairSync, sign, createHash } from 'node:crypto';
 import { authenticateHuman, authenticateMachine, safeReturnTarget, requireSameOrigin } from '../src/authentication.ts';
-import { resolveAuthority, AuthorityError, type AuthorityStore, type AuthorityRecord } from '../src/authority.ts';
+import { requireAdmission, resolveAuthority, resolveForReader, AuthorityError, type AuthorityStore, type AuthorityRecord } from '../src/authority.ts';
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const other = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -28,6 +30,43 @@ test('signed human resolves stable principal and exact workspace action', async 
   expect(authority.workspaceId).toBe(selector.workspaceId);
   expect(authority.action).toBe('memory:read');
   expect(Object.isFrozen(authority)).toBe(true);
+  const current=await resolveAuthority(identity,selector,'memory:read',store());
+  expect(current).not.toBe(authority);
+  expect(()=>requireAdmission(authority,current)).not.toThrow();
+  const review=await resolveForReader(identity,selector,'review:read',store(),authority);
+  expect(Object.isFrozen(review)).toBe(true);
+  expect(review).toEqual({...authority,action:'review:read'});
+  await expect(resolveForReader(identity,selector,'review:read',store(),review)).rejects.toThrow('forbidden');
+  await expect(resolveForReader(identity,selector,'workspace:grants:manage',store(),authority)).rejects.toThrow('forbidden');
+  const otherScope={...selector,workspaceId:'33333333-3333-4333-8333-333333333333'};
+  await expect(resolveForReader(identity,otherScope,'review:read',store({...record,...otherScope}),authority)).rejects.toThrow('forbidden');
+  for(const different of [
+    Object.freeze({...authority}),
+    await resolveAuthority(identity,selector,'proposal:write',store()),
+    await resolveAuthority(identity,otherScope,'memory:read',store({...record,...otherScope})),
+    await resolveAuthority(identity,selector,'memory:read',store({...record,principalId:otherScope.workspaceId})),
+  ]){expect(()=>requireAdmission(different,current)).toThrow('forbidden');}
+  const trace:string[]=[];
+  const tx=async(parts:TemplateStringsArray)=>{
+    const text=parts.join('?');
+    if(text.includes('allura.resolve_authority(')){trace.push('resolve');return [{authority:record}];}
+    if(text.includes('allura.lock_authority(')){trace.push('lock');}
+    if(text.includes("set_config('allura.principal'")){trace.push('context');}
+    return [];
+  };
+  const sql={begin:async(callback:(connection:typeof tx)=>Promise<unknown>)=>{
+    const result=await callback(tx);trace.push('commit');return result;
+  }} as unknown as SQL;
+  for(const admission of [authority,undefined]){
+    trace.length=0;
+    await scopedTransaction(sql,identity,selector,'memory:read',async(_,actor)=>{
+      trace.push('work');expect(Object.isFrozen(actor)).toBe(true);expect(actor).toEqual(authority);
+    },admission);
+    expect(trace).toEqual(['resolve','lock','resolve','context','work','resolve','commit']);
+  }
+  trace.length=0;
+  await expect(scopedTransaction(sql,identity,selector,'proposal:write',async()=>trace.push('work'),authority)).rejects.toThrow('forbidden');
+  expect(trace).toEqual(['resolve']);
 });
 
 test('invalid signed identity is rejected before authority work', () => {

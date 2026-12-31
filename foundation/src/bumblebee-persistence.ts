@@ -1,7 +1,7 @@
 import {type SQL} from 'bun';
 import {createHash} from 'node:crypto';
 import {type Identity} from './authentication.ts';
-import {AuthorityError,type Scope} from './authority.ts';
+import {AuthorityError,type Authority,type Scope} from './authority.ts';
 import {scopedTransaction} from './persistence.ts';
 import {BumblebeeConfigurationError,type BumblebeeSourceView} from './bumblebee-configuration.ts';
 import {populationDigest} from './bumblebee-contract.ts';
@@ -33,11 +33,11 @@ export function createBumblebeePersistence(sql:SQL,options:{redactionKey:Uint8Ar
  }});
 }
 export type BumblebeeInventory=Readonly<{source:BumblebeeSourceView;sourceId:string;current:Readonly<{leaseId:string;generation:number;populationDigest:string;packages:readonly SanitizedPackage[];packageCount:number;packagesTruncated:boolean;freshness:'fresh'|'stale'}>|null;alertCount:number;alertsTruncated:boolean;alerts:readonly Readonly<{alertKey:string;catalogEntryId:string;ecosystem:'npm'|'pypi';name:string;version:string;simulation:Readonly<{mode:'simulation';text:string}>}>[]}>;
-export async function readBumblebeeInventory(sql:SQL,identity:Identity,scope:Scope,sourceId:string):Promise<BumblebeeInventory>{
+export async function readBumblebeeInventory(sql:SQL,identity:Identity,scope:Scope,sourceId:string,admitted?:Authority):Promise<BumblebeeInventory>{
  if(typeof sourceId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(sourceId)){throw new BumblebeeConfigurationError('invalid');}
  return safe(()=>scopedTransaction(sql,identity,scope,'evidence:read',async tx=>{
   await tx`SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(${scope.groupId}::text,${scope.workspaceId}::uuid,${sourceId}::uuid)::text,10103))`;
   const [row]=await tx`SELECT allura.read_bumblebee_source(${scope.groupId},${scope.workspaceId}::uuid,${sourceId}::uuid) AS source`,source=row.source as BumblebeeSourceView;
   const [data]=await tx`SELECT allura.read_bumblebee_inventory(${scope.groupId},${scope.workspaceId}::uuid,${sourceId}::uuid,${populationDigest(source.source)}) AS inventory`;return {...data.inventory,source} as BumblebeeInventory;
- }));
+ },admitted));
 }

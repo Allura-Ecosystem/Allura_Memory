@@ -1,6 +1,15 @@
 import { test, expect } from 'bun:test';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createGateway, SerializedJsonReply, GatewayReply } from '../src/gateway.ts';
+import { bindDashboardPrincipal, createDashboardRoutes } from '../src/dashboard-api.ts';
+import { createReviewRoutes } from '../src/review-api.ts';
+import { createAppModulesRoutes } from '../src/app-modules-api.ts';
+import { createAccessRoutes } from '../src/access-api.ts';
+import { createDeviceRoutes } from '../src/device-api.ts';
+import { createRetrievalRoutes } from '../src/retrieval-api.ts';
+import { createOperationsRoutes } from '../src/operations-api.ts';
+import { EMBEDDING } from '../src/embedding.ts';
+import type { SQL } from 'bun';
 import type { AuthorityRecord, AuthorityStore } from '../src/authority.ts';
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const config = { issuer: 'https://fixture.cloudflareaccess.com', audience: 'fixture', keys: new Map([['key', publicKey]]) };
@@ -84,6 +93,85 @@ test('gateway rejects mixed identity on human routes before authority body or ha
     }
     expect(authorityCalls).toBe(0); expect(machineCalls).toBe(0); expect(handlerCalls).toBe(0);
   }
+
+  let writes = 0, admitted = 0;
+  const guarded = createGateway({ human: config, origin, store: {resolve: async () => ({...row, reviewApprove: true})}, machineLookup: async () => null, routes: [
+    bindDashboardPrincipal({ path: '/api/review/decision', method: 'POST', identity: 'human', action: 'review:approve',
+      admission: async () => { admitted++; }, handle: async () => { writes++; return {}; } }),
+  ] });
+  const command = (extra: Record<string,string>) => new Request(origin + '/api/review/decision' + query, { method:'POST', headers:{...headers,...extra}, body:'{}' });
+  const browser = {'Sec-Fetch-Dest':'empty'};
+  for (const extra of [browser, {...browser,'X-Allura-Expected-Principal':scope.workspaceId}, {'X-Allura-Expected-Principal':scope.workspaceId}] as Record<string,string>[]) {
+    const request = command(extra);
+    expect((await guarded(request)).status).toBe(403); expect(request.bodyUsed).toBe(false);
+  }
+  expect(writes).toBe(0); expect(admitted).toBe(0);
+  expect((await guarded(command({...browser,'X-Allura-Expected-Principal':row.principalId}))).status).toBe(200);
+  expect((await guarded(command({}))).status).toBe(200);
+  expect(writes).toBe(2); expect(admitted).toBe(2);
+  // Grantless access commands bind the same tenant member through commit,
+  // taking the tenant lock before the binding and no workspace grant lock.
+  const trace:string[]=[];
+  const member={principalId:row.principalId,groupId:scope.groupId,active:true};
+  const tx=async(parts:TemplateStringsArray,...values:unknown[])=>{
+    const text=parts.join('?');
+    if(text.includes('allura.resolve_member(')){trace.push('member');return [{member}];}
+    if(text.includes('pg_advisory_xact_lock(')){trace.push('tenant');expect(values).toEqual([scope.groupId]);}
+    if(text.includes('allura.lock_authority(')){trace.push('binding');expect(text).toContain('NULL::uuid');expect(values).toEqual([member.principalId,scope.groupId]);}
+    if(text.includes('allura.access_command(')){trace.push('command');return [{result:{workspaceId:scope.workspaceId}}];}
+    return [];
+  };
+  const sql={begin:async(callback:(connection:typeof tx)=>Promise<unknown>)=>{
+    const result=await callback(tx);trace.push('commit');return result;
+  }} as unknown as SQL;
+  const access=createGateway({human:config,origin,store:{resolve:async()=>null,resolveMember:async()=>member},
+    machineLookup:async()=>null,routes:createAccessRoutes(sql).map(bindDashboardPrincipal)});
+  const metadata=await access(new Request(origin+'/api/access'+query,{method:'POST',headers,body:JSON.stringify({op:'metadata'})}));
+  expect(metadata.status).toBe(200);
+  expect(trace).toEqual(['member','tenant','binding','member','command','member','commit']);
+  // Each command retains its exact action. A device approval and each
+  // embedded read use an independently authorized action for the same reader.
+  const actions:unknown[]=[],sourceId=scope.workspaceId;
+  let additional=0;
+  const commandTx=async(parts:TemplateStringsArray,...values:unknown[])=>{
+    const text=parts.join('?');
+    if(text.includes('allura.resolve_authority(')){return [{authority:row}];}
+    if(text.includes("set_config('allura.principal'")){
+      expect(values.slice(0,4)).toEqual([row.principalId,row.kind,scope.groupId,scope.workspaceId]);actions.push(values[4]);
+    }
+    if(text.includes('allura.device_command(')){return [{result:{outcome:'succeeded'}}];}
+    if(text.includes('allura.configure_app_module(')){return [{receipt:'{"revision":1}'}];}
+    if(text.includes('allura.read_app_modules(')){return [{apps:[{id:'bumblebee',version:'1.0.0',enabled:true,revision:1,configuration:{sourceId}}]}];}
+    if(text.includes('allura.read_bumblebee_source(')){return [{source:{source:{sourceId,endpointId:row.principalId,
+      profile:'baseline',roots:[{kind:'user_package_root',digest:'1'.repeat(64)}],ecosystems:['npm'],catalogRevisionId:null}}}];}
+    if(text.includes('allura.read_bumblebee_inventory(')){return [{inventory:{sourceId,current:null}}];}
+    if(text.includes('allura.index_candidates(')){return [{id:sourceId,kind:'event'}];}
+    if(text.includes('allura.claim_index(')){return [{claim:{state:'claimed',leaseId:sourceId,content:'Fixture'}}];}
+    if(text.includes('allura.finish_index(')){expect(values[6]).toBe(true);return [{state:'succeeded'}];}
+    return [];
+  };
+  const db=Object.assign(async()=>{additional++;return [{authority:row}];},{
+    begin:(callback:(connection:typeof commandTx)=>Promise<unknown>)=>callback(commandTx),
+  }) as unknown as SQL;
+  const local={identity:EMBEDDING,embed:async()=>[1,...Array<number>(383).fill(0)]};
+  const commands=createGateway({human:config,origin,store,machineLookup:async()=>null,
+    routes:[...createDeviceRoutes(db),...createAppModulesRoutes(db),...createOperationsRoutes(db,local)].map(bindDashboardPrincipal)});
+  const send=async(path:string,body?:object)=>{
+    const response=await commands(new Request(origin+path+query,{headers:{...headers,'X-Allura-Expected-Principal':row.principalId},
+      ...(body?{method:'POST',body:JSON.stringify(body)}:{})}));
+    expect({path,status:response.status}).toEqual({path,status:200});return response.json();
+  };
+  await send('/api/devices/command',{kind:'list'});
+  await send('/api/devices/command',{kind:'approve',enrollmentId:sourceId,expectedRevision:1,actions:['memory:read']});
+  expect(additional).toBe(1);
+  await send('/api/apps/configure',{appId:'memory-review',version:'1.0.0',enabled:true,configuration:{},
+    expectedRevision:0,rationale:'Review',evidenceIds:[sourceId],operationKey:'configure'});
+  await send('/api/apps');
+  expect(await send('/api/apps/view',{appId:'bumblebee'})).toMatchObject({state:'available',data:{sourceId,current:null}});
+  expect(additional).toBe(3);
+  expect(actions).toEqual(['memory:read','workspace:grants:manage','workspace:grants:manage','memory:read','memory:read','evidence:read','memory:read']);
+  expect(await send('/api/index/drain',{})).toEqual({jobs:[{id:sourceId,kind:'event',state:'succeeded'}]});
+  expect(actions.slice(-3)).toEqual(['proposal:write','proposal:write','proposal:write']);
 });
 
 test('gateway bounds streamed body rejects malformed JSON and cross-site', async () => {
@@ -126,12 +214,123 @@ test('gateway rechecks revocation before disclosure and redacts service errors',
   const gateway = createGateway({ human: config, origin, store: live, machineLookup: async () => null, routes: [{ path: '/read', method: 'GET', identity: 'human', action: 'memory:read', handle: async () => { current = { ...row, grantActive: false }; return { secret: 'should not escape' }; } }, { path: '/error', method: 'GET', identity: 'human', action: 'memory:read', handle: async () => { throw new Error('private database detail'); } }] });
   const denied = await gateway(new Request(`${origin}/read${query}`, { headers }));
   expect(denied.status).toBe(403); expect(await denied.text()).not.toContain('secret');
+  // Keep the actual admission and disclosure contracts. Simulate a result
+  // becoming private between the handler and the final grant check.
+  const db={} as SQL,provider={identity:EMBEDDING,embed:async()=>{throw new Error('unexpected embedding');}};
+  const manifest=[...createDashboardRoutes(db),...createReviewRoutes(db),
+    ...createRetrievalRoutes(db,new Uint8Array(32),provider),...createOperationsRoutes(db,provider)];
+  for(const path of ['/api/dashboard/proposals','/api/memory/list','/api/memory/get','/api/memory/search',
+    '/api/memory/graph','/api/memory/history','/api/review/proposal','/api/review/evidence','/api/operations']){
+    current=row;
+    const read=manifest.find(r=>r.path===path&&r.method==='POST'&&r.identity==='human')!;
+    const guarded=bindDashboardPrincipal({...read,handle:async()=>{
+      current=path==='/api/memory/graph'?{...row,role:'viewer'}:{...row,grantActive:false};
+      return {private:'withheld'};
+    }});
+    const send=createGateway({human:config,origin,store:live,machineLookup:async()=>null,routes:[guarded]});
+    const response=await send(new Request(origin+path+query,{method:'POST',headers:{...headers,'X-Allura-Expected-Principal':row.principalId},
+      body:JSON.stringify(path==='/api/memory/graph'?{includeEvidence:true}:{})}));
+    expect({path,status:response.status,body:await response.json()}).toEqual({path,status:403,body:{outcome:'forbidden'}});
+  }
   current = row;
   const error = await gateway(new Request(`${origin}/error${query}`, { headers }));
   expect(error.status).toBe(503); expect(await error.text()).not.toContain('private');
   current=row;
   const extra=createGateway({human:config,origin,store:live,machineLookup:async()=>null,routes:[{path:'/graph',method:'POST',identity:'human',action:'memory:read',additionalActions:()=>['evidence:read'],handle:async()=>{current={...row,role:'viewer'};return {rawEvidence:'must not escape'};}}]});
   const restricted=await extra(new Request(`${origin}/graph${query}`,{method:'POST',headers,body:'{}'}));expect(restricted.status).toBe(503);expect(await restricted.text()).not.toContain('rawEvidence');
+  // A remapped identity may still be entitled to every requested action.
+  // Check both sides of the handler, including the very last disclosure read.
+  for(const change of ['before','after']){
+    let calls=0,handled=false,checked=false;
+    const remap=createGateway({human:config,origin,store:{resolve:async()=>{
+      calls++;
+      return calls===(change==='before'?4:7)?{...row,principalId:scope.workspaceId}:row;
+    }},machineLookup:async()=>null,routes:[{path:'/private',method:'POST',identity:'human',action:'proposal:write',
+      additionalActions:()=>['memory:read','review:read'],admission:async()=>{},
+      disclosure:async()=>{checked=true;},handle:async()=>{handled=true;return {matches:['private']};}}]});
+    const withheld=await remap(new Request(`${origin}/private${query}`,{method:'POST',headers,body:'{}'}));
+    expect(calls).toBe(change==='before'?4:7);expect(handled).toBe(change==='after');expect(checked).toBe(handled);
+    expect(withheld.status).toBe(403);expect(await withheld.json()).toEqual({outcome:'forbidden'});
+  }
+  // Model a same-permission remap at each transaction check. The HTTP
+  // binding is back to its original value by the final gateway check.
+  const id=scope.workspaceId,second='33333333-3333-4333-8333-333333333333';
+  const change={evidenceIds:[id],operationKey:'original',rationale:'An independent check'};
+  const bodies:Record<string,object>={
+    '/api/review/submit':{summary:'New knowledge',assertionKind:'observation',evidenceIds:[id]},
+    '/api/review/correction':{...change,baseMemoryId:id,expectedBaseVersion:'1',content:'Corrected'},
+    '/api/review/restoration':{...change,sourceMemoryId:id,expectedHeadId:second,expectedHeadRevision:2},
+    '/api/review/decision':{...change,proposalId:id,reviewedProposalVersion:1,decision:'approve'},
+    '/api/memory/delete':{memoryId:id,expectedHeadRevision:1,reason:'Retired',operationKey:'original'},
+    '/api/memory/history':{knowledgeId:id},'/api/review/proposal':{proposalId:id},
+    '/api/review/evidence':{proposalId:id,version:1,eventId:second},'/api/dashboard/proposals':{},
+  };
+  for(const [path,body] of Object.entries(bodies)){
+    for(const at of path==='/api/review/submit'?[1,2,3]:[1,2]){
+      let reads=0,locks=0,work=0,commits=0;
+      const original={...row,reviewApprove:true};
+      let guarded=false;
+      const key=JSON.stringify(['dashboard-proposal-v1',scope.groupId,scope.workspaceId,original.principalId]);
+      const revision=createHash('sha256').update(key).update(':0').digest('hex');
+      const tx=async(parts:TemplateStringsArray)=>{
+        const text=parts.join('?');
+        if(text.includes('allura.resolve_authority(')){return [{authority:++reads>=at?{...original,principalId:second}:original}];}
+        if(text.includes('allura.lock_authority(')){locks++;return [];}
+        if(text.includes('transaction_isolation')){return [{actor:original.principalId,isolation:'read committed',original:'proposal:write',reviewer:true,proposer:true,reader:true}];}
+        if(text.includes('pg_advisory_xact_lock(')){guarded=true;return [];}
+        if(text.includes('first_versions')){return [{readable:guarded,first_versions:'0'}];}
+        if(text.includes('set_config(')){return [];}
+        work++;return [{proposal:{id}}];
+      };
+      const sql={begin:async (callback:(connection:typeof tx)=>Promise<unknown>)=>{
+        const result=await callback(tx);commits++;return result;
+      }} as unknown as SQL;
+      const route=[...createReviewRoutes(sql),...createDashboardRoutes(sql)].find(candidate=>candidate.path===path)!;
+      const handler=createGateway({human:config,origin,store:{resolve:async()=>original},machineLookup:async()=>null,routes:[bindDashboardPrincipal(route)]});
+      const rejected=await handler(new Request(origin+path+query,{method:'POST',headers:{...headers,'X-Allura-Expected-Principal':original.principalId,...(path==='/api/review/submit'?{'X-Allura-Proposal-Revision':revision}:{})},body:JSON.stringify(body)}));
+      expect(guarded).toBe(at===3);
+      expect({path,at,status:rejected.status,reads,locks,work,commits}).toEqual({path,at,status:403,reads:at,locks:at>1?1:0,work:at===3?1:0,commits:0});
+      expect(await rejected.json()).toEqual({outcome:'forbidden'});
+    }
+  }
+  // App admission checks memory:read. Only the available embedded queue
+  // can use review:read, with the same actor from discovery to disclosure.
+  for(const phase of ['allowed','viewer','disabled','catalog','delegate','queue','recheck','remap','downgrade']){
+    const original={...row,role:phase==='viewer'?'viewer':'curator'},replacement={...original,principalId:second};
+    const app={id:'memory-review',version:'1.0.0',enabled:phase!=='disabled',revision:1,configuration:{}};
+    let transaction=0,delegations=0,queueReads=0;
+    const resolve=async()=>{
+      delegations++;
+      const changed=(phase==='delegate'&&delegations===1)||(phase==='remap'&&delegations===2);
+      return [{authority:changed?replacement:phase==='downgrade'&&delegations===2?{...original,role:'viewer'}:original}];
+    };
+    const tx=async(parts:TemplateStringsArray,...params:unknown[])=>{
+      const text=parts.join('?');
+      if(text.includes('allura.resolve_authority(')){
+        const changed=transaction===({catalog:1,queue:2,recheck:3} as Record<string,number>)[phase];
+        return [{authority:changed?replacement:original}];
+      }
+      if(text.includes('allura.read_app_modules(')){return [{apps:[app]}];}
+      if(text.includes('FROM allura.proposal_state')){
+        queueReads++;return [{id,summary:'Scoped review item'}];
+      }
+      if(text.includes("set_config('allura.action'")){expect(params).toContain(transaction===2?'review:read':'memory:read');}
+      return [];
+    };
+    const sql=Object.assign(resolve,{begin:async (callback:(connection:typeof tx)=>Promise<unknown>)=>{
+      transaction++;return callback(tx);
+    }}) as unknown as SQL;
+    const handler=createGateway({human:config,origin,store:{resolve:async()=>original},machineLookup:async()=>null,routes:createAppModulesRoutes(sql).map(bindDashboardPrincipal)});
+    const response=await handler(new Request(origin+'/api/apps/view'+query,{method:'POST',headers:{...headers,'X-Allura-Expected-Principal':original.principalId},body:JSON.stringify({appId:app.id})}));
+    if(phase==='allowed'){
+      expect(response.status).toBe(200);expect(await response.json()).toMatchObject({state:'available',data:{items:[{id,summary:'Scoped review item'}],hasMore:false}});
+    }else if(phase==='viewer'||phase==='disabled'){
+      expect(response.status).toBe(200);expect(await response.json()).toEqual({state:'unavailable',data:null});expect(delegations).toBe(0);
+    }else{
+      expect({phase,status:response.status}).toEqual({phase,status:403});expect(await response.json()).toEqual({outcome:'forbidden'});
+    }
+    expect(queueReads).toBe(['allowed','recheck','remap','downgrade'].includes(phase)?1:0);
+  }
 });
 
 test('post-commit revocation returns unknown rather than a false no-write denial', async () => {

@@ -1,7 +1,7 @@
 import { type SQL } from 'bun';
 import { createHash } from 'node:crypto';
 import { type Identity,isAuthenticated } from './authentication.ts';
-import { AuthorityError,type Scope,validScope } from './authority.ts';
+import { AuthorityError,type Scope,type Authority,validScope } from './authority.ts';
 import { scopedTransaction } from './persistence.ts';
 export class DecisionError extends Error {
   constructor(public readonly code:'invalid'|'forbidden'|'not_found'|'conflict'|'unknown'){super(code);this.name='DecisionError';}
@@ -15,7 +15,7 @@ function normalize(scope:Scope,input:Record<string,unknown>):Record<string,unkno
     !Array.isArray(input.evidenceIds)||input.evidenceIds.length<1||input.evidenceIds.length>32||Array.from(input.evidenceIds).some(v=>!id(v))||new Set(input.evidenceIds).size!==input.evidenceIds.length){throw new DecisionError('invalid');}
   return {proposalId:input.proposalId,reviewedProposalVersion:input.reviewedProposalVersion,operationKey:input.operationKey,decision:input.decision,rationale:input.rationale,evidenceIds:[...input.evidenceIds].sort()};
 }
-export async function decideProposal(sql:SQL,identity:Identity,scope:Scope,request:Record<string,unknown>):Promise<string>{
+export async function decideProposal(sql:SQL,identity:Identity,scope:Scope,request:Record<string,unknown>,admitted?:Authority):Promise<string>{
   if(!isAuthenticated(identity)){throw new AuthorityError('unauthenticated');}
   if(identity.kind!=='human'){throw new AuthorityError('forbidden');}
   const input=normalize(scope,request);
@@ -25,7 +25,7 @@ export async function decideProposal(sql:SQL,identity:Identity,scope:Scope,reque
       const digest=createHash('sha256').update(JSON.stringify(['decision-v1',scope.groupId,scope.workspaceId,row.principal,input.proposalId,input.reviewedProposalVersion,input.decision,input.rationale,input.evidenceIds])).digest('hex');
       const [result]=await tx`SELECT allura.decide_proposal(${scope.groupId},${scope.workspaceId}::uuid,${input}::jsonb,${digest}) AS receipt`;
       return result.receipt as string;
-    });
+    },admitted);
   }catch(error){
     if(error instanceof AuthorityError||error instanceof DecisionError){throw error;}
     const message=error instanceof Error?error.message:'';

@@ -1,7 +1,7 @@
 import { type SQL, type TransactionSQL } from 'bun';
 import { createHash } from 'node:crypto';
 import { type Identity } from './authentication.ts';
-import { AuthorityError,type Scope,validScope } from './authority.ts';
+import { AuthorityError,type Scope,type Authority,validScope } from './authority.ts';
 import { DecisionError } from './decisions.ts';
 import { scopedTransaction } from './persistence.ts';
 function normalizeCorrection(scope:Scope,request:Record<string,unknown>){
@@ -24,10 +24,10 @@ export async function submitCorrectionInTransaction(tx:TransactionSQL,scope:Scop
       const [row]=await tx`SELECT allura.submit_correction(${scope.groupId},${scope.workspaceId}::uuid,${input}::jsonb,${digest}) AS receipt`;
       return row.receipt as string;
 }
-export async function submitCorrection(sql:SQL,identity:Identity,scope:Scope,request:Record<string,unknown>):Promise<string>{
+export async function submitCorrection(sql:SQL,identity:Identity,scope:Scope,request:Record<string,unknown>,admitted?:Authority):Promise<string>{
   const input=normalizeCorrection(scope,request);
   try{
-    return await scopedTransaction(sql,identity,scope,'proposal:write',tx=>submitCorrectionInTransaction(tx,scope,input));
+    return await scopedTransaction(sql,identity,scope,'proposal:write',tx=>submitCorrectionInTransaction(tx,scope,input),admitted);
   }catch(error){
     if(error instanceof AuthorityError||error instanceof DecisionError){throw error;}
     const message=error instanceof Error?error.message:'';

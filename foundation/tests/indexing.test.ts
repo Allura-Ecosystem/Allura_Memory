@@ -6,7 +6,8 @@ import {submitProposal} from '../src/proposals.ts';
 import {decideProposal} from '../src/decisions.ts';
 import {EMBEDDING,loadLocalEmbedder,validateVector,type Embedder} from '../src/embedding.ts';
 import {captureIndex,drainIndexBatch} from '../src/indexing.ts';
-import {searchIndex} from '../src/retrieval-index.ts';
+import {searchIndex,semanticVectorWindow,nativeSearch} from '../src/retrieval-index.ts';
+import {searchFederated} from '../src/retrieval-federation.ts';
 import {scopedTransaction,appendEvent} from '../src/persistence.ts';
 import {deleteMemory} from '../src/lifecycle.ts';
 let f:Awaited<ReturnType<typeof fixture>>,embedder:Embedder,event:string,memory:string;
@@ -20,9 +21,34 @@ afterAll(async()=>{if(f){await f.close();}});
 
 test('real pinned offline model produces normalized vectors and native semantic retrieval',async()=>{
   const v=await embedder.embed('A domestic cat');expect(v).toHaveLength(384);expect(()=>validateVector(v)).not.toThrow();
+  const incomplete=await searchIndex(f.app,f.identities.viewer,f.scope,{query:'feline',mode:'vector',limit:5},embedder);
+  expect(incomplete).toMatchObject({degraded:true,reason:'index_incomplete',used:['text']});
+  expect(incomplete.results[0]).toMatchObject({id:memory,scoreKind:'lexical_rank'});
+  const federated=await searchFederated(f.app,f.identities.machine,f.scope,{query:'feline',status:'approved'},embedder);
+  expect(federated).toMatchObject({degraded:true,outcome:'partial',storesUsed:['postgres']});
+  expect(federated.paths).toContainEqual({path:'vector',state:'skipped'});
   expect((await captureIndex(f.app,f.identities.machine,f.scope,'semantic',memory,embedder)).state).toBe('succeeded');
   const results=await searchIndex(f.app,f.identities.viewer,f.scope,{query:'pet feline',mode:'vector',limit:5},embedder);
   expect(results.used).toEqual(['vector']);expect(results.results[0]?.id).toBe(memory);expect(results.results[0]!.score).toBeGreaterThan(0);expect(results.degraded).toBe(false);
+
+  // A projected ranking fixture, independent of model quality. The only four
+  // matches straddle the old newest-256 cut and include the very oldest row.
+  const query=[1,...Array<number>(383).fill(0)];
+  const selected=await f.owner<{id:string;embedding:number[];missing:boolean}[]>`
+    WITH scores AS (
+      SELECT n,CASE n WHEN 1000 THEN 1.0 WHEN 257 THEN 0.95 WHEN 256 THEN 0.90 WHEN 255 THEN 0.85 ELSE 0 END AS score
+      FROM generate_series(1,1000) AS positions(n)
+    ), eligible AS (
+      SELECT n::text AS id,now()-n*interval '1 second' AS created_at,
+        CASE WHEN n<>999 THEN ARRAY[score::real,sqrt(1-score*score)::real]||array_fill(0::real,ARRAY[382]) END AS embedding
+      FROM scores ORDER BY created_at DESC
+    ) ${semanticVectorWindow(f.owner,query)}`;
+  const expected=['1000','257','256','255'];
+  expect(selected).toHaveLength(257);
+  expect(selected[0]?.missing).toBe(true);
+  expect(selected.slice(0,4).map(row=>row.id)).toEqual(expected);
+  const nearest=await nativeSearch(selected.slice(0,256),query,5);
+  expect(nearest.map(hit=>hit.id)).toEqual(expected);
 });
 
 test('index current scope and raw source entitlement deny before provider work',async()=>{
@@ -84,6 +110,9 @@ test('index revocation after embedding cannot publish and search rechecks lifecy
   expect(await f.owner`SELECT * FROM allura.source_vectors WHERE group_id=${f.scope.groupId} AND source_id=${source}`).toHaveLength(0);
   const deleting:Embedder={identity:EMBEDDING,embed:async text=>{await deleteMemory(f.app,f.identities.author,f.scope,{memoryId:memory,expectedHeadRevision:1,reason:'Withdraw during retrieval',operationKey:randomUUID()});return embedder.embed(text);}};
   const result=await searchIndex(f.app,f.identities.viewer,f.scope,{query:'feline',mode:'vector',limit:5},deleting);expect(result.results).toEqual([]);
+  const empty=await searchFederated(f.app,f.identities.machine,f.scope,{query:'feline',status:'approved'},embedder);
+  expect(empty).toMatchObject({results:[],degraded:false,outcome:'succeeded',storesUsed:['postgres']});
+  expect(empty.paths).toContainEqual({path:'vector',state:'skipped'});
 });
 
 test('index cancellation avoids pre-aborted claims and never publishes late provider success',async()=>{

@@ -1,0 +1,83 @@
+# One-shot PostgreSQL creation only. Never merge this file into serving.
+services:
+  prepare:
+    profiles: [fresh-volume]
+    platform: linux/amd64
+    image: "${ALLURA_PG_REPOSITORY:?set approved PostgreSQL repository}@sha256:${ALLURA_PG_SHA256:?set exact PostgreSQL manifest hash}"
+    pull_policy: never
+    restart: "no"
+    user: "70:70"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    labels:
+      allura.run: "${COMPOSE_PROJECT_NAME:?choose a dedicated Compose project with -p}"
+    pids_limit: 128
+    cpus: 1
+    mem_limit: 1g
+    tmpfs:
+      - /var/run/postgresql:uid=70,gid=70,mode=0700,size=8m
+      - /tmp:mode=1777,size=16m
+    volumes:
+      - type: volume
+        source: data
+        target: /var/lib/postgresql/data
+        # Only the approved new allocation may inherit the empty PGDATA
+        # directory's ownership from the pinned Alpine image.
+        volume:
+          nocopy: false
+      - type: bind
+        source: "${ALLURA_PRIVATE_DIR:?set the absolute operator directory}/dbpass"
+        target: /run/allura/dbpass
+        read_only: true
+        bind:
+          create_host_path: false
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        umask 077
+        export LC_ALL=C
+        data=/var/lib/postgresql/data
+        socket=/var/run/postgresql
+        password=/run/allura/dbpass
+        database=$$1
+        case "$$database" in
+          ''|postgres|template0|template1|[!a-z]*|*[!a-z0-9_]*) exit 1 ;;
+        esac
+        [ "$${#database}" -le 63 ]
+        [ "$$(id -u):$$(id -g)" = 70:70 ]
+        [ "$$(/usr/local/bin/postgres --version)" = 'postgres (PostgreSQL) 16.15' ]
+        [ -d "$$data" ] && [ ! -L "$$data" ] || exit 1
+        [ -r "$$data" ] && [ -w "$$data" ] && [ -x "$$data" ] || exit 1
+        [ "$$(stat -c '%u:%g' "$$data")" = 70:70 ]
+        grep -q ' /var/lib/postgresql/data ' /proc/self/mountinfo
+        for entry in "$$data"/* "$$data"/.[!.]* "$$data"/..?*; do
+          if [ -e "$$entry" ] || [ -L "$$entry" ]; then
+            echo 'Refusing occupied PostgreSQL volume' >&2
+            exit 1
+          fi
+        done
+        [ -f "$$password" ] && [ ! -L "$$password" ] || exit 1
+        [ "$$(stat -c '%u:%g:%a' "$$password")" = 70:70:400 ]
+        [ "$$(wc -c < "$$password")" -eq 64 ]
+        grep -Eq '^[0-9a-f]{64}$$' "$$password"
+        /usr/local/bin/initdb -D "$$data" --no-clean --username=postgres --pwfile="$$password" \
+          --encoding=UTF8 --auth-local=peer --auth-host=scram-sha-256
+        printf '%s\n' 'local all postgres peer' > "$$data/pg_hba.conf"
+        printf 'host "%s" postgres,allura_app,allura_startup 127.0.0.1/32 scram-sha-256\n' "$$database" >> "$$data/pg_hba.conf"
+        /usr/local/bin/pg_ctl -D "$$data" -w -t 20 \
+          -o "-p 5432 -c listen_addresses='' -c unix_socket_directories=$$socket -c unix_socket_permissions=0700" start
+        trap '/usr/local/bin/pg_ctl -D "$$data" -w -t 20 -m fast stop' 0
+        trap 'exit 1' HUP INT TERM
+        /usr/local/bin/createdb -w -h "$$socket" -p 5432 -U postgres -- "$$database"
+        /usr/local/bin/pg_ctl -D "$$data" -w -t 20 -m fast stop
+        trap - 0 HUP INT TERM
+        echo 'Private PostgreSQL volume prepared'
+      - allura-new-volume
+      - "${ALLURA_DATABASE_NAME:?set approved database name}"
+
+volumes:
+  data:
+    name: "${ALLURA_PG_VOLUME:?set the verified external volume name}"
+    external: true

@@ -6,6 +6,7 @@ import { SelectedClientError } from './selected-client.ts';
 import { MemoryShareError } from './memory-shares.ts';
 import { DecisionError } from './decisions.ts';
 import { ProposalError } from './proposals.ts';
+import { dashboardRoute,PROPOSAL_REVISION,validProposalRevision } from './dashboard-contract.ts';
 import { CaptureError } from './capture.ts';
 import { DeviceError } from './devices.ts';
 import { ProjectionError } from './projection-contract.ts';
@@ -18,6 +19,11 @@ const ceilings: Limits = { bodyBytes: 65536, responseBytes: 131072, targetChars:
 type Context = Readonly<{ identity: Identity; authority: Authority; scope: Scope; body: Record<string, unknown> | null; signal: AbortSignal; request:Request; params: Readonly<Record<string,string>> }>;
 // Only trusted in-process routes can create this envelope, not parsed user JSON.
 export class GatewayReply {constructor(readonly status:number,readonly body:unknown){if(![200,202,400,405,406,415].includes(status)){throw new Error('invalid response status');}}}
+// No user-defined response headers. Only the authorized context read can
+// carry a proposal precondition, and its JSON stays unchanged.
+export class ProposalContextReply extends GatewayReply {
+  constructor(body:unknown,readonly revision:string){super(200,body);}
+}
 export class SerializedJsonReply { constructor(readonly body:string,readonly status:200|201=200) {if(status!==200&&status!==201){throw new Error('invalid response status');}} }
 export type Route = Readonly<{ dynamic?:boolean; parseBody?:(text:string)=>Record<string,unknown>; admission?:(context:Context)=>Promise<void>; disclosure?:(context:Context)=>Promise<void>; timeoutStatus?:503; path: string; method: 'GET' | 'POST'; identity: 'human' | 'machine'; action: Action; additionalActions?: (body:Record<string,unknown>|null,context:Context)=>readonly Action[]|Promise<readonly Action[]>; handle: (context: Context) => Promise<unknown> }>;
 type Options = { mode?: 'human'|'machine-only'; human?: HumanConfig; origin: string; store: AuthorityStore; machineLookup: (digest: string) => Promise<MachineCredential | null>; routes: readonly Route[]; limits?: Partial<Limits> };
@@ -111,22 +117,42 @@ export function createGateway(options: Options): (request: Request) => Promise<R
       if(route.dynamic){try{route.path.split('/').forEach((p,i)=>{if(p.startsWith(':')){params[p.slice(1)]=decodeURIComponent(segments[i]!);}});}catch{throw new GatewayError(400,'invalid');}}
       const admitted=Object.freeze({identity,authority,scope,body:null,signal:abort.signal,request,params:Object.freeze(params)});
       await route.admission?.(admitted);
-      const recheck=async()=>{const current=await resolveAuthority(identity,scope,route.action,options.store);if(route.admission&&current.principalId!==authority.principalId){throw new AuthorityError('forbidden');}};
+      // A binding can change to an equally entitled principal. Every action
+      // must still belong to the identity admitted for this exact request.
+      const recheck=async(action:Action=route.action)=>{
+        const current=await resolveAuthority(identity,scope,action,options.store);
+        if(current.principalId!==authority.principalId){throw new AuthorityError('forbidden');}
+      };
       if (abort.signal.aborted) { throw new GatewayError(504, 'unknown'); }
       const body = route.method === 'POST' ? await readObject(request, limits.bodyBytes, abort.signal, route.parseBody) : null;
       if (abort.signal.aborted) { throw new GatewayError(504, 'unknown'); }
       await recheck();
       const context=Object.freeze({...admitted,body});
       const additional=await route.additionalActions?.(body,context)??[];
-      for(const action of additional){await resolveAuthority(identity,scope,action,options.store);}
+      for(const action of additional){await recheck(action);}
       const result = await route.handle(context);
-      try { await recheck();await route.disclosure?.(context);for(const action of additional){await resolveAuthority(identity,scope,action,options.store);} }
-      catch (error) { if (route.method === 'POST' && !route.disclosure) { throw new GatewayError(503, 'unknown'); } throw error; }
+      try {
+        await recheck();
+        await route.disclosure?.(context);
+        for(const action of additional){await recheck(action);}
+      }
+      catch (error) {
+        // A dashboard query uses POST to keep selectors out of URLs. A
+        // disclosure denial must clear its view. Writes may have committed.
+        const read=route.identity==='human'&&dashboardRoute(route.path)==='read';
+        if (route.method === 'POST' && !route.disclosure && !read) { throw new GatewayError(503, 'unknown'); }
+        throw error;
+      }
       if (abort.signal.aborted) { throw new GatewayError(504, 'unknown'); }
       const status=result instanceof GatewayReply||result instanceof SerializedJsonReply?result.status:200;
       const encoded = result instanceof SerializedJsonReply?result.body:JSON.stringify(result instanceof GatewayReply?result.body:result);
       if (encoded === undefined || Buffer.byteLength(encoded) > limits.responseBytes) { throw new GatewayError(503, 'unknown'); }
-      return new Response(status===202?null:encoded, { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } });
+      const headers=new Headers({ 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      if(result instanceof ProposalContextReply){
+        if(route.method!=='GET'||route.path!=='/api/dashboard/context'||!validProposalRevision(result.revision)){throw new GatewayError(503,'unknown');}
+        headers.set(PROPOSAL_REVISION,result.revision);
+      }
+      return new Response(status===202?null:encoded, { status, headers });
     })();
     // Do not free admission on timeout until actual service work settles.
     const tracked = work.finally(() => { active--; request.signal.removeEventListener('abort', clientAbort); });
