@@ -408,6 +408,7 @@ test('real operator drafts correction and exports only freshly authorized audit 
    await expect(page.getByRole('region',{name:'Correction composer'}).getByText('Proposal not accepted.')).toBeFocused();
    await expect(page.getByLabel('Correction text',{exact:true})).toHaveValue('Operator corrected knowledge');
    await expect(page.getByLabel('Correction reason',{exact:true})).toHaveValue('More precise interpretation');
+   await expect(page.getByRole('textbox',{name:'Correction reason',exact:true})).toBeEditable();
    await expect(page.getByLabel('Correction evidence UUIDs',{exact:true})).toHaveValue(data.eventId);
    await page.getByRole('button',{name:'Review correction',exact:true}).click();
    await expect(page.getByRole('button',{name:'Confirm decision',exact:true})).toBeDisabled();
